@@ -44,7 +44,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
   msrv:
     name: MSRV
@@ -66,7 +66,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --locked --all-targets --all-features
+      - run: cargo check --workspace --locked --all-targets --all-features
 
   deny:
     name: Deny
@@ -97,7 +97,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --no-deps --all-features
+        run: cargo doc --workspace --locked --no-deps --all-features
+
+  architecture:
+    name: Architecture
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/check_architecture.py --self-test
+      - run: python3 .github/scripts/check_architecture.py
 
   no-inline-comments:
     name: No Inline Comments
@@ -152,7 +164,7 @@ jobs:
             echo "No Rust source changes in PR diff; skipping mutation testing."
             exit 0
           fi
-          cargo mutants --in-diff pr.diff --all-features --cargo-arg=--locked
+          cargo mutants --in-diff pr.diff --workspace --all-features --cargo-arg=--locked
       - name: Upload mutant report on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -183,7 +195,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --all-targets --all-features -- --list --ignored > head_ignored.txt
+          cargo test --workspace --locked --all-targets --all-features -- --list --ignored > head_ignored.txt
           python3 .github/scripts/check_test_integrity.py check-ignored head_ignored.txt
       - name: Check PR test-deletion ratchet
         if: github.event_name == 'pull_request'
@@ -192,14 +204,14 @@ jobs:
           ALLOW_TEST_REMOVAL: ${{ contains(github.event.pull_request.labels.*.name, 'allow-test-removal') }}
         run: |
           set -euo pipefail
-          cargo test --locked --all-targets --all-features -- --list > head_tests.txt
+          cargo test --workspace --locked --all-targets --all-features -- --list > head_tests.txt
           BASE_DIR=$(mktemp -d)
           cleanup() {
             git worktree remove --force "${BASE_DIR}" >/dev/null 2>&1 || rm -rf "${BASE_DIR}"
           }
           trap cleanup EXIT
           git worktree add --detach "${BASE_DIR}" "origin/${GITHUB_BASE_REF}"
-          (cd "${BASE_DIR}" && CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --all-targets --all-features -- --list) > base_tests.txt
+          (cd "${BASE_DIR}" && CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --workspace --locked --all-targets --all-features -- --list) > base_tests.txt
           ARGS=(base_tests.txt head_tests.txt)
           if [[ "${ALLOW_TEST_REMOVAL}" == "true" ]]; then
             ARGS+=(--allow-removal)
@@ -223,4 +235,4 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --all-targets --all-features
+      - run: cargo test --workspace --locked --all-targets --all-features

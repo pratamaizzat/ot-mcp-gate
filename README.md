@@ -23,6 +23,8 @@ Production industrial MCP deployments also face two hard operational realities:
 
 ## Architecture
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the Hexagonal Cargo Workspace boundaries (`gate-core`, `gate-inbound`, `gate-outbound`, and root `ot-mcp-gate`) and automated enforcement rules.
+
 ```text
 +-----------------------+
 |  MCP-Compatible Agent |
@@ -160,13 +162,13 @@ cargo install --path . --locked
 cargo fmt --all -- --check
 
 # Lint with Clippy
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
 # Run tests
-cargo test --locked --all-targets --all-features
+cargo test --workspace --locked --all-targets --all-features
 
 # Check rustdoc builds without warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
 
 # Check dependency advisories, bans, and licenses (requires cargo-deny)
 cargo deny check
@@ -176,11 +178,14 @@ python3 .github/scripts/check_no_inline_comments.py
 
 # Verify no #[ignore] or #[cfg(any())]/#[cfg(false)] test-disabling attributes
 python3 .github/scripts/check_test_integrity.py scan-attrs
+
+# Verify Hexagonal workspace boundaries and gate-core purity
+python3 .github/scripts/check_architecture.py
 ```
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), our engineering rules in [AGENTS.md](AGENTS.md), and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), our architecture rules in [ARCHITECTURE.md](ARCHITECTURE.md), our engineering rules in [AGENTS.md](AGENTS.md), and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
 
 ## Security
 

@@ -6,6 +6,8 @@
 /tests/ @pratamaizzat
 /Cargo.toml @pratamaizzat
 /Cargo.lock @pratamaizzat
+/crates/*/Cargo.toml @pratamaizzat
+/ARCHITECTURE.md @pratamaizzat
 /deny.toml @pratamaizzat
 /clippy.toml @pratamaizzat
 /SECURITY.md @pratamaizzat

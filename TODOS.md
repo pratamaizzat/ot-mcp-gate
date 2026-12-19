@@ -17,6 +17,7 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
   - `Test (ubuntu-latest)`
   - `Test (macos-latest)`
   - `Test (windows-latest)`
+- [ ] **Add `Architecture` to Required Status Checks on `main`:** Add the new `Architecture` CI check (`.github/scripts/check_architecture.py`) to the GitHub branch protection / ruleset on `main`.
 - [x] **Create `allow-test-removal` Label:** Add a GitHub label named `allow-test-removal` (used as the maintainer-only escape hatch when intentionally removing or renaming tests in a PR).
 - [x] **GitHub Actions Security:** In **Settings → Actions → General**, enable **"Require actions to be pinned to a full-length commit SHA"** and set default `GITHUB_TOKEN` permissions to read-only.
 - [x] **Code Security Features:** Enable **Private vulnerability reporting**, **Dependabot alerts**, **Dependabot security updates**, and **Secret scanning + push protection**.
@@ -33,6 +34,7 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
   - End-to-end tests (`tests/e2e_*.rs`) exercising the compiled `ot-mcp-gate` binary against mock OPC-UA / Modbus / MQTT targets, MCP tool calls, and the embedded Web UI
 - [ ] **Doctests in CI:** Add `cargo test --doc --locked --all-features` once a library target (`src/lib.rs`) is introduced.
 - [ ] **Property-Based & Fuzz Testing:** Add `proptest` suites and `cargo-fuzz` targets for ISA-95 path parsing, YAML policy evaluation, and industrial protocol decoders.
+- [ ] **Re-evaluate Blanket `clippy::nursery = "warn"`:** Currently using explicitly cherry-picked high-signal nursery lints in `Cargo.toml` to avoid experimental false positives and the `redundant_pub_crate` vs `unreachable_pub` conflict. Revisit enabling blanket `nursery = "warn"` if/when Clippy stabilizes the nursery group.
 
 ## 3. Packaging & Distribution (Before `v0.1.0` Release)
 
