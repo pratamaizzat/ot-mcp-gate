@@ -12,3 +12,4 @@
 /clippy.toml @pratamaizzat
 /SECURITY.md @pratamaizzat
 /AGENTS.md @pratamaizzat
+/crates/*/AGENTS.md @pratamaizzat
