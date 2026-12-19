@@ -4,7 +4,7 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
 
 ## 1. Post-Push GitHub Repository Settings (Before First Feature PR)
 
-- [ ] **Branch Protection / Ruleset on `main`:** Require pull requests, disallow force-push and branch deletion, and require all CI status checks:
+- [x] **Branch Protection / Ruleset on `main`:** Require pull requests, disallow force-push and branch deletion, and require all CI status checks:
   - `Format`
   - `Clippy`
   - `MSRV`
@@ -17,10 +17,10 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
   - `Test (ubuntu-latest)`
   - `Test (macos-latest)`
   - `Test (windows-latest)`
-- [ ] **Create `allow-test-removal` Label:** Add a GitHub label named `allow-test-removal` (used as the maintainer-only escape hatch when intentionally removing or renaming tests in a PR).
-- [ ] **GitHub Actions Security:** In **Settings → Actions → General**, enable **"Require actions to be pinned to a full-length commit SHA"** and set default `GITHUB_TOKEN` permissions to read-only.
-- [ ] **Code Security Features:** Enable **Private vulnerability reporting**, **Dependabot alerts**, **Dependabot security updates**, and **Secret scanning + push protection**.
-- [ ] **Dry-Run Release Workflow:** Run **Actions → Release → Run workflow (`workflow_dispatch`)** to verify `x86_64` musl/deb/rpm, `aarch64` musl/deb/rpm (`ubuntu-24.04-arm`), and Windows `.zip` packaging before writing feature code.
+- [x] **Create `allow-test-removal` Label:** Add a GitHub label named `allow-test-removal` (used as the maintainer-only escape hatch when intentionally removing or renaming tests in a PR).
+- [x] **GitHub Actions Security:** In **Settings → Actions → General**, enable **"Require actions to be pinned to a full-length commit SHA"** and set default `GITHUB_TOKEN` permissions to read-only.
+- [x] **Code Security Features:** Enable **Private vulnerability reporting**, **Dependabot alerts**, **Dependabot security updates**, and **Secret scanning + push protection**.
+- [x] **Dry-Run Release Workflow:** Run **Actions → Release → Run workflow (`workflow_dispatch`)** to verify `x86_64` musl/deb/rpm, `aarch64` musl/deb/rpm (`ubuntu-24.04-arm`), and Windows `.zip` packaging before writing feature code.
 - [ ] **Optional Git History Cleanup:** Decide before public launch whether to squash/amend commit `d7d70b4` so the personal Gmail address removed from `CODE_OF_CONDUCT.md` is also erased from git history.
 
 ## 2. Testing & Quality Gates (Activate on First Feature PR / `v0.1.0` Milestone 1)
