@@ -176,29 +176,39 @@ def _is_forbidden_attr(payload: str, is_inner: bool) -> str | None:
     stripped = _strip_non_code_from_payload(payload)
     norm = re.sub(r"\s+", "", stripped)
 
-    if is_inner and (norm.startswith("expect(") or norm.startswith("allow(")):
+    if is_inner and (
+        norm.startswith("expect(")
+        or norm.startswith("allow(")
+        or (norm.startswith("cfg_attr(") and re.search(r",(?:expect|allow)\(", norm))
+    ):
         return "Forbidden crate/file-wide `#![expect(...)]` / `#![allow(...)]` attribute."
 
     if (
         norm == "ignore"
         or norm.startswith("ignore=")
         or norm.startswith("ignore(")
-        or re.search(r"(?:^|,)ignore(?:$|[,=(])", norm)
+        or re.fullmatch(
+            r"(?:::)?(?:core|std)::prelude::[^:]+::ignore(?:=.*|\(.*\))?", norm
+        )
     ):
         return "Forbidden `#[ignore]` attribute: tests must not be ignored."
 
-    if "cfg(any())" in norm or "cfg(false)" in norm or "cfg(not(all()))" in norm:
-        return "Forbidden `#[cfg(any())]` / `#[cfg(false)]` / `#[cfg(not(all()))]` attribute: do not compile out tests."
+    always_false_cfg_re = re.compile(
+        r"cfg\((?:any\(\)|false|not\(all\(\)\)|all\(false\)|any\(false\)|not\(true\))\)"
+    )
+    if always_false_cfg_re.search(norm):
+        return "Forbidden always-false `#[cfg(...)]` attribute: do not compile out tests."
 
     if norm.startswith("cfg_attr(") and (
-        ",ignore" in norm or "any()" in norm or "false" in norm or "not(all())" in norm
+        ",ignore" in norm or "any()" in norm or "false" in norm or "not(all())" in norm or "not(true)" in norm
     ):
         if re.search(r",ignore(?:$|[),=])", norm):
             return "Forbidden `#[cfg_attr(..., ignore)]` attribute: tests must not be ignored."
-        if re.search(r",cfg\((?:any\(\)|false|not\(all\(\)\))\)", norm) or re.search(
-            r",not\(all\(\)\)", norm
-        ):
-            return "Forbidden `#[cfg_attr(..., cfg(any()/false/not(all())))]` attribute."
+        if re.search(
+            r",cfg\((?:any\(\)|false|not\(all\(\)\)|all\(false\)|any\(false\)|not\(true\))\)",
+            norm,
+        ) or re.search(r",(?:all\(false\)|any\(false\)|not\(all\(\)\)|not\(true\))", norm):
+            return "Forbidden `#[cfg_attr(..., cfg(always-false))]` attribute."
 
     return None
 
@@ -360,6 +370,7 @@ def run_self_test() -> int:
 mod tests {
     #[test]
     #[allow_ignored_field]
+    #[some_macro(a, ignore, b)]
     #[expect(clippy::unwrap_used, reason = "do not, ignore = true")]
     fn ok_test() {
         let _s = "#[ignore]";
@@ -379,11 +390,17 @@ mod tests {
 #[cfg_attr(unix, ignore)]
 #[cfg(not(all()))]
 #![expect(clippy::unwrap_used, reason = "file-wide")]
+#![cfg_attr(all(), expect(clippy::unwrap_used, reason = "bypass"))]
+#![cfg_attr(unix, allow(dead_code))]
+#[cfg(all(false))]
+#[cfg(any(false))]
+#[cfg(not(true))]
+#[core::prelude::v1::ignore]
 fn bad() {}
 """
     found = scan_attrs_source(forbidden, "forbidden.rs")
-    if [v.line for v in found] != [1, 2, 3, 4, 5, 6, 7, 8]:
-        print(f"SELF-TEST FAILED: expected lines [1..8], got {found}", file=sys.stderr)
+    if [v.line for v in found] != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]:
+        print(f"SELF-TEST FAILED: expected lines [1..14], got {found}", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory() as tmp:

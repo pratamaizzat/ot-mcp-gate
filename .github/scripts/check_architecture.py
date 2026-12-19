@@ -62,8 +62,61 @@ INHERITED_PACKAGE_KEYS: tuple[str, ...] = (
     "license",
 )
 
+FORBIDDEN_SUBCRATE_CONFIG_FILES: frozenset[str] = frozenset(
+    {"clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deny.toml"}
+)
+
+LINT_SEVERITY_RANK: dict[str, int] = {
+    "allow": 0,
+    "warn": 1,
+    "deny": 2,
+    "forbid": 3,
+}
+
+REQUIRED_WORKSPACE_RUST_LINTS: dict[str, str] = {
+    "unsafe_code": "forbid",
+    "unused_must_use": "deny",
+    "unused_doc_comments": "deny",
+    "let_underscore_drop": "deny",
+    "missing_docs": "warn",
+}
+
+REQUIRED_WORKSPACE_CLIPPY_LINTS: dict[str, str] = {
+    "allow_attributes": "forbid",
+    "allow_attributes_without_reason": "forbid",
+    "cfg_not_test": "forbid",
+    "dbg_macro": "forbid",
+    "todo": "forbid",
+    "unimplemented": "forbid",
+    "exit": "forbid",
+    "mem_forget": "forbid",
+    "assertions_on_result_states": "forbid",
+    "unnecessary_safety_comment": "forbid",
+    "unwrap_used": "deny",
+    "expect_used": "deny",
+    "panic": "deny",
+    "panic_in_result_fn": "deny",
+    "unwrap_in_result": "deny",
+    "get_unwrap": "deny",
+    "indexing_slicing": "deny",
+    "string_slice": "deny",
+    "wildcard_enum_match_arm": "deny",
+    "as_conversions": "deny",
+    "arithmetic_side_effects": "deny",
+    "unused_result_ok": "deny",
+    "map_err_ignore": "deny",
+    "let_underscore_must_use": "deny",
+    "print_stdout": "deny",
+    "print_stderr": "deny",
+    "fallible_impl_from": "deny",
+}
+
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 OUTER_ATTR_RE = re.compile(r"#\s*\[")
+PATH_ATTR_RE = re.compile(r"#\s*\[\s*path\s*=")
+INCLUDE_MACRO_RE = re.compile(r"(?<![A-Za-z0-9_])include\s*!")
+STD_ALIAS_USE_RE = re.compile(r"(?<![A-Za-z0-9_])use\s+(?:::\s*)?std\s+as\b")
+STD_EXTERN_CRATE_RE = re.compile(r"(?<![A-Za-z0-9_])extern\s+crate\s+std\b")
 
 
 class Violation(NamedTuple):
@@ -326,20 +379,18 @@ def _split_top_level_braced_items(group_body: str) -> list[tuple[str, int]]:
     return items
 
 
-def find_submodule_references(
+def _find_prefixed_submodule_references(
     sanitized_src: str,
-    root_ident: str,
+    prefix_regex: str,
     forbidden_submodules: frozenset[str],
 ) -> list[tuple[int, int, str]]:
-    """Find references to `<root_ident>::<forbidden>` or `<root_ident>::{..., <forbidden>, ...}`."""
     if not forbidden_submodules:
         return []
 
     hits: list[tuple[int, int, str]] = []
-    escaped_root = re.escape(root_ident)
 
     direct_re = re.compile(
-        rf"(?<![A-Za-z0-9_])(?:::)?{escaped_root}::([A-Za-z_][A-Za-z0-9_]*)\b"
+        rf"(?<![A-Za-z0-9_]){prefix_regex}([A-Za-z_][A-Za-z0-9_]*)\b"
     )
     for m in direct_re.finditer(sanitized_src):
         sub = m.group(1)
@@ -347,7 +398,7 @@ def find_submodule_references(
             line, col = _line_col_at(sanitized_src, m.start(1))
             hits.append((line, col, sub))
 
-    group_re = re.compile(rf"(?<![A-Za-z0-9_])(?:::)?{escaped_root}::\{{")
+    group_re = re.compile(rf"(?<![A-Za-z0-9_]){prefix_regex}\{{")
     for m in group_re.finditer(sanitized_src):
         open_brace = m.end() - 1
         close_after = _skip_balanced_brackets(sanitized_src, open_brace, "{", "}")
@@ -360,6 +411,33 @@ def find_submodule_references(
                 hits.append((line, col, ident))
 
     return hits
+
+
+def find_submodule_references(
+    sanitized_src: str,
+    root_ident: str,
+    forbidden_submodules: frozenset[str],
+) -> list[tuple[int, int, str]]:
+    """Find references to `<root_ident>::<forbidden>` or `<root_ident>::{..., <forbidden>, ...}`."""
+    escaped_root = re.escape(root_ident)
+    prefix_regex = rf"(?:::\s*)?{escaped_root}\s*::\s*"
+    return _find_prefixed_submodule_references(
+        sanitized_src, prefix_regex, forbidden_submodules
+    )
+
+
+def find_super_chain_references(
+    sanitized_src: str,
+    super_count: int,
+    forbidden_submodules: frozenset[str],
+) -> list[tuple[int, int, str]]:
+    """Find references to `(super::){super_count}<forbidden>` or grouped `{...}` forms."""
+    if super_count < 1:
+        return []
+    prefix_regex = rf"(?:super\s*::\s*){{{super_count}}}"
+    return _find_prefixed_submodule_references(
+        sanitized_src, prefix_regex, forbidden_submodules
+    )
 
 
 def _load_toml(path: Path) -> tuple[dict[str, object] | None, str | None]:
@@ -452,6 +530,43 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                 "Root Cargo.toml must define [workspace.lints.rust] and [workspace.lints.clippy].",
             )
         )
+    else:
+        def _lint_level(raw: object) -> str | None:
+            if isinstance(raw, str):
+                return raw
+            if isinstance(raw, dict) and isinstance(raw.get("level"), str):
+                return raw["level"]
+            return None
+
+        def _check_lint_baseline(
+            table: dict[str, object], section: str, required: dict[str, str]
+        ) -> None:
+            for lint_name, min_level in required.items():
+                actual_level = _lint_level(table.get(lint_name))
+                if actual_level is None or actual_level not in LINT_SEVERITY_RANK:
+                    violations.append(
+                        Violation(
+                            root_rel,
+                            1,
+                            1,
+                            f"[{section}] is missing required baseline lint `{lint_name} = \"{min_level}\"`.",
+                        )
+                    )
+                    continue
+                if LINT_SEVERITY_RANK[actual_level] < LINT_SEVERITY_RANK[min_level]:
+                    violations.append(
+                        Violation(
+                            root_rel,
+                            1,
+                            1,
+                            f"[{section}].{lint_name} is `{actual_level}`, below required minimum `{min_level}`.",
+                        )
+                    )
+
+        _check_lint_baseline(ws_lints["rust"], "workspace.lints.rust", REQUIRED_WORKSPACE_RUST_LINTS)
+        _check_lint_baseline(
+            ws_lints["clippy"], "workspace.lints.clippy", REQUIRED_WORKSPACE_CLIPPY_LINTS
+        )
 
     root_pkg = root_data.get("package")
     ws_pkg = workspace.get("package")
@@ -522,6 +637,37 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                                 f"Member crate `{crate_name}` must inherit `{key}.workspace = true`.",
                             )
                         )
+                if crate_name == "gate-core" and "build" in pkg:
+                    violations.append(
+                        Violation(
+                            rel,
+                            1,
+                            1,
+                            "Member crate `gate-core` must not configure `[package].build`.",
+                        )
+                    )
+            lib_tbl = data.get("lib")
+            if isinstance(lib_tbl, dict) and "path" in lib_tbl:
+                violations.append(
+                    Violation(
+                        rel,
+                        1,
+                        1,
+                        f"Member crate `{crate_name}` must not override `[lib].path`.",
+                    )
+                )
+            bin_tbls = data.get("bin")
+            if isinstance(bin_tbls, list):
+                for bin_entry in bin_tbls:
+                    if isinstance(bin_entry, dict) and "path" in bin_entry:
+                        violations.append(
+                            Violation(
+                                rel,
+                                1,
+                                1,
+                                f"Member crate `{crate_name}` must not override `[[bin]].path`.",
+                            )
+                        )
 
         allowed_internal = ALLOWED_INTERNAL_DEPS.get(crate_name)
         if allowed_internal is None:
@@ -560,6 +706,77 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                         )
                     )
 
+    return violations
+
+
+def check_no_subcrate_config_overrides(repo_root: Path) -> list[Violation]:
+    violations: list[Violation] = []
+    crates_dir = repo_root / "crates"
+    if not crates_dir.is_dir():
+        return violations
+
+    for path in sorted(crates_dir.rglob("*")):
+        if path.is_file() and path.name in FORBIDDEN_SUBCRATE_CONFIG_FILES:
+            rel = path.relative_to(repo_root).as_posix()
+            violations.append(
+                Violation(
+                    rel,
+                    1,
+                    1,
+                    f"Per-crate config override `{path.name}` is forbidden under `crates/`; "
+                    f"all crates must use the root workspace configuration.",
+                )
+            )
+    return violations
+
+
+def check_no_path_or_include_smuggling(repo_root: Path) -> list[Violation]:
+    violations: list[Violation] = []
+    search_roots = [repo_root / "src"]
+    crates_dir = repo_root / "crates"
+    if crates_dir.is_dir():
+        for child in sorted(crates_dir.iterdir()):
+            src_dir = child / "src"
+            if src_dir.is_dir():
+                search_roots.append(src_dir)
+
+    core_build_rs = repo_root / "crates" / "gate-core" / "build.rs"
+    if core_build_rs.exists():
+        violations.append(
+            Violation(
+                "crates/gate-core/build.rs",
+                1,
+                1,
+                "`crates/gate-core/build.rs` is forbidden; `gate-core` must remain zero-I/O.",
+            )
+        )
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for rs_file in sorted(root.rglob("*.rs")):
+            rel = rs_file.relative_to(repo_root).as_posix()
+            stripped = strip_strings_and_comments(rs_file.read_text(encoding="utf-8"))
+            for m in PATH_ATTR_RE.finditer(stripped):
+                line, col = _line_col_at(stripped, m.start())
+                violations.append(
+                    Violation(
+                        rel,
+                        line,
+                        col,
+                        "`#[path = ...]` is forbidden across workspace crates to prevent boundary bypasses.",
+                    )
+                )
+            for m in INCLUDE_MACRO_RE.finditer(stripped):
+                line, col = _line_col_at(stripped, m.start())
+                violations.append(
+                    Violation(
+                        rel,
+                        line,
+                        col,
+                        "`include!(...)` is forbidden across workspace crates to prevent boundary bypasses.",
+                    )
+                )
     return violations
 
 
@@ -640,12 +857,24 @@ def check_gate_core_purity_and_layers(repo_root: Path) -> list[Violation]:
                 )
             )
 
+        for pattern, msg in (
+            (
+                STD_ALIAS_USE_RE,
+                "Aliasing `std` (`use std as ...`) is forbidden in `gate-core` production code.",
+            ),
+            (
+                STD_EXTERN_CRATE_RE,
+                "`extern crate std` is forbidden in `gate-core` production code.",
+            ),
+        ):
+            for m in pattern.finditer(prod_only):
+                line, col = _line_col_at(prod_only, m.start())
+                violations.append(Violation(rel_to_repo, line, col, msg))
+
         parts = rel_to_src.parts
         top_layer: str | None = None
-        is_top_file = False
         if len(parts) == 1 and parts[0] != "lib.rs":
             top_layer = rs_file.stem
-            is_top_file = True
         elif len(parts) > 1:
             top_layer = parts[0]
 
@@ -660,16 +889,17 @@ def check_gate_core_purity_and_layers(repo_root: Path) -> list[Violation]:
                         f"Layer violation in `gate-core::{top_layer}`: cannot reference `crate::{target}`.",
                     )
                 )
-            if is_top_file:
-                for line, col, target in find_submodule_references(stripped, "super", forbidden):
-                    violations.append(
-                        Violation(
-                            rel_to_repo,
-                            line,
-                            col,
-                            f"Layer violation in `gate-core::{top_layer}`: cannot reference `super::{target}`.",
-                        )
+            for line, col, target in find_super_chain_references(
+                stripped, len(parts), forbidden
+            ):
+                violations.append(
+                    Violation(
+                        rel_to_repo,
+                        line,
+                        col,
+                        f"Layer violation in `gate-core::{top_layer}`: cannot reference `super::...::{target}`.",
                     )
+                )
 
     return violations
 
@@ -698,10 +928,8 @@ def check_sibling_adapter_isolation(repo_root: Path) -> list[Violation]:
                 if parts[0] in ("lib.rs", "main.rs"):
                     continue
                 owner = rs_file.stem
-                is_top_file = True
             else:
                 owner = parts[0]
-                is_top_file = False
 
             siblings = frozenset(a for a in adapters if a != owner)
             if not siblings:
@@ -720,17 +948,18 @@ def check_sibling_adapter_isolation(repo_root: Path) -> list[Violation]:
                         f"cannot reference `crate::{target}`.",
                     )
                 )
-            if is_top_file:
-                for line, col, target in find_submodule_references(stripped, "super", siblings):
-                    violations.append(
-                        Violation(
-                            rel_to_repo,
-                            line,
-                            col,
-                            f"Sibling adapter isolation violation in `{crate_dir_name}::{owner}`: "
-                            f"cannot reference `super::{target}`.",
-                        )
+            for line, col, target in find_super_chain_references(
+                stripped, len(parts), siblings
+            ):
+                violations.append(
+                    Violation(
+                        rel_to_repo,
+                        line,
+                        col,
+                        f"Sibling adapter isolation violation in `{crate_dir_name}::{owner}`: "
+                        f"cannot reference `super::...::{target}`.",
                     )
+                )
 
     return violations
 
@@ -738,6 +967,8 @@ def check_sibling_adapter_isolation(repo_root: Path) -> list[Violation]:
 def run_all_checks(repo_root: Path) -> list[Violation]:
     violations: list[Violation] = []
     violations.extend(check_workspace_and_manifests(repo_root))
+    violations.extend(check_no_subcrate_config_overrides(repo_root))
+    violations.extend(check_no_path_or_include_smuggling(repo_root))
     violations.extend(check_no_mod_rs(repo_root))
     violations.extend(check_gate_core_purity_and_layers(repo_root))
     violations.extend(check_sibling_adapter_isolation(repo_root))
@@ -768,9 +999,40 @@ license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+unused_doc_comments = "deny"
+let_underscore_drop = "deny"
+missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+allow_attributes = "forbid"
+allow_attributes_without_reason = "forbid"
+cfg_not_test = "forbid"
+dbg_macro = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
+exit = "forbid"
+mem_forget = "forbid"
+assertions_on_result_states = "forbid"
+unnecessary_safety_comment = "forbid"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+wildcard_enum_match_arm = "deny"
+as_conversions = "deny"
+arithmetic_side_effects = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+fallible_impl_from = "deny"
 
 [package]
 name = "ot-mcp-gate"
@@ -1022,6 +1284,135 @@ def run_self_test() -> int:
             "sibling_adapter_cross_import",
             sibling_adapter_cross_import,
             "Sibling adapter isolation violation in `gate-outbound::opcua`",
+        )
+    )
+
+    def subcrate_clippy_shadow(root: Path) -> None:
+        _write_file(root / "crates" / "gate-outbound" / "clippy.toml", "")
+
+    failures.extend(
+        _assert_case(
+            "subcrate_clippy_shadow",
+            subcrate_clippy_shadow,
+            "Per-crate config override `clippy.toml` is forbidden",
+        )
+    )
+
+    def lint_baseline_weakened(root: Path) -> None:
+        p = root / "Cargo.toml"
+        text = p.read_text(encoding="utf-8").replace(
+            'unsafe_code = "forbid"', 'unsafe_code = "warn"'
+        )
+        p.write_text(text, encoding="utf-8")
+
+    failures.extend(
+        _assert_case(
+            "lint_baseline_weakened",
+            lint_baseline_weakened,
+            "[workspace.lints.rust].unsafe_code",
+        )
+    )
+
+    def nested_domain_super_super_ports(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-core" / "src" / "domain" / "policy.rs",
+            "use super::super::ports;\n",
+        )
+
+    failures.extend(
+        _assert_case(
+            "nested_domain_super_super_ports",
+            nested_domain_super_super_ports,
+            "Layer violation in `gate-core::domain`",
+        )
+    )
+
+    def nested_adapter_super_super_sibling(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-outbound" / "src" / "opcua" / "client.rs",
+            "use super::super::modbus;\n",
+        )
+
+    failures.extend(
+        _assert_case(
+            "nested_adapter_super_super_sibling",
+            nested_adapter_super_super_sibling,
+            "Sibling adapter isolation violation in `gate-outbound::opcua`",
+        )
+    )
+
+    def path_attr_smuggling(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-inbound" / "src" / "mcp.rs",
+            '#[path = "../../gate-outbound/src/lib.rs"]\nmod smuggled;\n',
+        )
+
+    failures.extend(
+        _assert_case(
+            "path_attr_smuggling",
+            path_attr_smuggling,
+            "`#[path = ...]` is forbidden",
+        )
+    )
+
+    def include_macro_smuggling(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-inbound" / "src" / "mcp.rs",
+            'include!("../../gate-outbound/src/lib.rs");\n',
+        )
+
+    failures.extend(
+        _assert_case(
+            "include_macro_smuggling",
+            include_macro_smuggling,
+            "`include!(...)` is forbidden",
+        )
+    )
+
+    def include_str_is_allowed(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-inbound" / "src" / "mcp.rs",
+            'pub const X: &str = include_str!("x.txt");\n',
+        )
+
+    failures.extend(_assert_case("include_str_is_allowed", include_str_is_allowed, None))
+
+    def gate_core_build_rs(root: Path) -> None:
+        _write_file(root / "crates" / "gate-core" / "build.rs", "fn main() {}\n")
+
+    failures.extend(
+        _assert_case(
+            "gate_core_build_rs",
+            gate_core_build_rs,
+            "`crates/gate-core/build.rs` is forbidden",
+        )
+    )
+
+    def gate_core_std_alias(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-core" / "src" / "domain.rs",
+            "use std as s;\n",
+        )
+
+    failures.extend(
+        _assert_case(
+            "gate_core_std_alias",
+            gate_core_std_alias,
+            "Aliasing `std`",
+        )
+    )
+
+    def gate_core_multiline_std_fs(root: Path) -> None:
+        _write_file(
+            root / "crates" / "gate-core" / "src" / "domain.rs",
+            "pub fn f() { let _ = std\n    ::fs::read(\"x\"); }\n",
+        )
+
+    failures.extend(
+        _assert_case(
+            "gate_core_multiline_std_fs",
+            gate_core_multiline_std_fs,
+            "Forbidden `std::fs` usage in `gate-core`",
         )
     )
 

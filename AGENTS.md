@@ -19,13 +19,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full specification. Every change 
 - **Internal Layering & Sibling Isolation:** Inside `gate-core`, dependencies flow strictly `application -> ports -> domain` (and `ports -> domain`). Adapters inside `gate-inbound` and `gate-outbound` must never import sibling adapters.
 - **Pragmatic Manual DI:** Define port traits in `gate_core::ports` only at real I/O or swappable boundaries; use concrete structs/enums in `domain`; wire concrete adapters manually in the root `ot-mcp-gate` composition root (no DI frameworks or global mutable singletons).
 - **Modern Module Layout:** Use `foo.rs` + `foo/bar.rs`; `mod.rs` is forbidden.
+- **No Shadow Configs or Path Smuggling:** Per-crate `clippy.toml`/`rustfmt.toml`/`deny.toml` overrides, `#[path = ...]`, `include!()`, and `crates/gate-core/build.rs` are forbidden by `.github/scripts/check_architecture.py`.
 - **Never Weaken Architecture Checks:** Never bypass or relax `.github/scripts/check_architecture.py` or `[lints] workspace = true` inheritance.
 
 ## 3. Anti-Slop & Rust Lint Discipline
 
 - **Never Weaken Guardrails:** Do not relax `[lints.rust]`, `[lints.clippy]`, `clippy.toml`, `deny.toml`, or CI workflow checks to make code compile.
 - **No `unsafe`:** `unsafe_code` is forbidden (`"forbid"`).
-- **No Production Panics, Silent Swallowing, or Unchecked Indexing:** `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `get_unwrap`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `unused_result_ok`, `map_err_ignore`, `let_underscore_must_use`, `dbg_macro`, `todo`, `unimplemented`, `unreachable`, and `exit` are forbidden/denied in production code. Use proper error propagation (`Result`), `TryFrom`/`TryInto`, checked/saturating arithmetic, and safe indexing (`.get(...)`).
+- **No Production Panics, Silent Swallowing, or Unchecked Indexing:** `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `get_unwrap`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `unused_result_ok`, `map_err_ignore`, `let_underscore_must_use`, `fallible_impl_from`, `print_stdout`, `print_stderr`, `dbg_macro`, `todo`, `unimplemented`, `unreachable`, and `exit` (`"forbid"`) are forbidden/denied in production code. Use proper error propagation (`Result`), `TryFrom`/`TryInto`, checked/saturating arithmetic, and safe indexing (`.get(...)`). Public items must be documented (`missing_docs = "warn"`).
 - **No Silent `#[allow(...)]` or Blocking Calls:** `allow_attributes` and `allow_attributes_without_reason` are forbidden (`"forbid"`), as is `std::thread::sleep` via `clippy.toml`. Only use item-level `#[expect(lint_name, reason = "specific justification")]` when genuinely unavoidable (crate/file-wide `#![expect(...)]` is blocked in CI).
 - **Keep Functions Focused:** Respect `clippy.toml` thresholds (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 100`, `too-many-arguments-threshold = 6`). Extract well-named helpers instead of generating monolithic functions.
 

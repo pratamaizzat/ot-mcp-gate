@@ -95,8 +95,8 @@ Adapters inside `crates/gate-inbound` (e.g., `mcp`, `web_ui`) and `crates/gate-o
 | Guardrail | Enforced By |
 | --- | --- |
 | Crate-to-crate dependency isolation (`gate-inbound` cannot import `gate-outbound`) | Rust compiler (`Cargo.toml` DAG) + `.github/scripts/check_architecture.py` |
-| Workspace topology, `[lints] workspace = true`, root/workspace metadata parity | `.github/scripts/check_architecture.py` |
-| Fail-closed `gate-core` external dependency allowlist & `std::fs/net/env/process/os` ban | `.github/scripts/check_architecture.py` |
-| `gate-core` internal DAG (`domain` <- `ports` <- `application`) & sibling adapter isolation | `.github/scripts/check_architecture.py` |
-| Modern module layout (no `mod.rs`) | `.github/scripts/check_architecture.py` |
+| Workspace topology, `[lints] workspace = true`, root/workspace metadata parity, & non-negotiable `[workspace.lints]` baseline | `.github/scripts/check_architecture.py` |
+| Fail-closed `gate-core` external dependency allowlist, `std` aliasing/`std::fs/net/env/process/os` ban, & `build.rs` ban | `.github/scripts/check_architecture.py` |
+| `gate-core` internal DAG (`domain` <- `ports` <- `application`) & depth-aware `super::` / sibling adapter isolation | `.github/scripts/check_architecture.py` |
+| Modern module layout (no `mod.rs`), no per-crate config overrides, & no `#[path]` / `include!()` smuggling | `.github/scripts/check_architecture.py` |
 | Strict Rust/Clippy/doc/comment/test-integrity/supply-chain rules | `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, `deny.toml`, `.github/workflows/ci.yml` |

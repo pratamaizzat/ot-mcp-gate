@@ -103,11 +103,24 @@ trivial_numeric_casts = "warn"
 unreachable_pub = "warn"
 unused_lifetimes = "warn"
 unused_qualifications = "warn"
+missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
-nursery = { level = "warn", priority = -1 }
+
+# Cherry-picked high-signal nursery lints (blanket `nursery` deferred in TODOS.md while experimental)
+collection_is_never_read = "warn"
+debug_assert_with_mut_call = "warn"
+derive_partial_eq_without_eq = "warn"
+fallible_impl_from = "deny"
+future_not_send = "warn"
+mutex_integer = "warn"
+or_fun_call = "warn"
+significant_drop_in_scrutinee = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+use_self = "warn"
 
 # Attribute discipline
 allow_attributes = "forbid"
@@ -117,8 +130,11 @@ dbg_macro = "forbid"
 todo = "forbid"
 unimplemented = "forbid"
 unreachable = "deny"
-exit = "deny"
+exit = "forbid"
 tests_outside_test_module = "warn"
+# Protect MCP stdio JSON-RPC framing from accidental stdout/stderr writes
+print_stdout = "deny"
+print_stderr = "deny"
 
 # Anti-panic & OT reliability (relaxed in #[cfg(test)] via clippy.toml)
 unwrap_used = "deny"
