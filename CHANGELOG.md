@@ -10,9 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Initial project scaffolding, dual licensing (`MIT OR Apache-2.0`), CI workflow, and community documentation.
+- Strict Rust/Clippy safety and anti-slop lints (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `.editorconfig`), including `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `shadow_unrelated`, `assertions_on_result_states`, and `unnecessary_safety_comment`.
+- Hard CI gates for non-doc comment banning (`.github/scripts/check_no_inline_comments.py`), test-integrity ratchet & `#[ignore]`/`#[cfg(any())]` banning (`.github/scripts/check_test_integrity.py`), unused dependencies (`cargo-machete`), and PR diff mutation testing (`cargo-mutants --in-diff`).
+- `cargo-deny` v2 supply-chain policy (`deny.toml`) and CI checks for MSRV (`1.85`), `cargo-deny`, and `rustdoc`.
+- SHA-pinned GitHub Actions workflows, release tag/version verification, `aarch64-unknown-linux-musl` packaging, and build provenance attestations.
+- `AGENTS.md` engineering/OT-safety contract, `TODOS.md` deferred hardening backlog, `.github/CODEOWNERS`, and OT non-SIS safety disclaimers.
 
 <!-- When releasing v0.1.0, move Unreleased items under:
 ## [0.1.0] - YYYY-MM-DD
+and update the Unreleased link below to:
+[Unreleased]: https://github.com/pratamaizzat/ot-mcp-gate/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/pratamaizzat/ot-mcp-gate/releases/tag/v0.1.0
 -->
 
-[Unreleased]: https://github.com/pratamaizzat/ot-mcp-gate/compare/HEAD...main
+[Unreleased]: https://github.com/pratamaizzat/ot-mcp-gate/commits/main

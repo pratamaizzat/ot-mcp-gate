@@ -7,31 +7,139 @@ description = "Single-binary OT/IT DMZ security gate for MCP agents with an ISA-
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/pratamaizzat/ot-mcp-gate"
+documentation = "https://docs.rs/ot-mcp-gate"
 keywords = ["mcp", "industrial", "opc-ua", "modbus", "scada"]
-categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
+categories = [
+  "network-programming",
+  "web-programming::http-server",
+  "command-line-utilities",
+]
+exclude = [
+  ".github/",
+  "AGENTS.md",
+  "TODOS.md",
+  "deny.toml",
+  "clippy.toml",
+  "rustfmt.toml",
+  ".editorconfig",
+]
 
 [dependencies]
 
 [profile.release]
+# Keep default `panic = "unwind"` so an isolated task error does not abort a 24/7 DMZ daemon.
 strip = true
 lto = "thin"
 codegen-units = 1
 
 [package.metadata.deb]
+maintainer = "pratamaizzat <pratamaizzat@users.noreply.github.com>"
+copyright = "2026, pratamaizzat"
+license-file = ["LICENSE-MIT", "0"]
+extended-description = "Single-binary OT/IT DMZ security gate for MCP agents with an ISA-95 allowlist policy engine, PLC circuit breakers, HITL write approvals, and JSONL audit logs."
 section = "net"
 priority = "optional"
 depends = ""
 assets = [
-    ["target/release/ot-mcp-gate", "usr/bin/", "755"],
-    ["README.md", "usr/share/doc/ot-mcp-gate/README.md", "644"],
-    ["LICENSE-MIT", "usr/share/doc/ot-mcp-gate/LICENSE-MIT", "644"],
-    ["LICENSE-APACHE", "usr/share/doc/ot-mcp-gate/LICENSE-APACHE", "644"],
+  [
+    "target/release/ot-mcp-gate",
+    "usr/bin/",
+    "755",
+  ],
+  [
+    "README.md",
+    "usr/share/doc/ot-mcp-gate/README.md",
+    "644",
+  ],
+  [
+    "LICENSE-MIT",
+    "usr/share/doc/ot-mcp-gate/LICENSE-MIT",
+    "644",
+  ],
+  [
+    "LICENSE-APACHE",
+    "usr/share/doc/ot-mcp-gate/LICENSE-APACHE",
+    "644",
+  ],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
-    { source = "target/release/ot-mcp-gate", dest = "/usr/bin/ot-mcp-gate", mode = "0755" },
-    { source = "README.md", dest = "/usr/share/doc/ot-mcp-gate/README.md", mode = "0644", doc = true },
-    { source = "LICENSE-MIT", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-MIT", mode = "0644" },
-    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-APACHE", mode = "0644" },
+  { source = "target/release/ot-mcp-gate", dest = "/usr/bin/ot-mcp-gate", mode = "0755" },
+  { source = "README.md", dest = "/usr/share/doc/ot-mcp-gate/README.md", mode = "0644", doc = true },
+  { source = "LICENSE-MIT", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-MIT", mode = "0644" },
+  { source = "LICENSE-APACHE", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-APACHE", mode = "0644" },
 ]
+
+[lints.rust]
+unsafe_code = "forbid"
+future_incompatible = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_must_use = "deny"
+let_underscore_drop = "deny"
+macro_use_extern_crate = "deny"
+missing_debug_implementations = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Attribute discipline
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cfg_not_test = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+tests_outside_test_module = "warn"
+
+# Anti-panic & OT reliability (relaxed in #[cfg(test)] via clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+wildcard_enum_match_arm = "deny"
+
+# Error handling, memory & numeric correctness
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+assertions_on_result_states = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+mem_forget = "deny"
+empty_drop = "deny"
+float_cmp_const = "deny"
+fn_to_numeric_cast_any = "deny"
+lossy_float_literal = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+shadow_unrelated = "deny"
+suspicious_xor_used_as_pow = "deny"
+unnecessary_safety_comment = "deny"
+
+# Async, concurrency & maintainability
+clone_on_ref_ptr = "warn"
+cognitive_complexity = "warn"
+create_dir = "warn"
+empty_structs_with_brackets = "warn"
+filetype_is_file = "warn"
+infinite_loop = "warn"
+large_futures = "warn"
+mutex_atomic = "warn"
+needless_raw_strings = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+str_to_string = "warn"
+try_err = "warn"
+verbose_file_reads = "warn"

@@ -7,6 +7,9 @@ A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an 
 
 > **Status:** `v0.1.0` is in early active development. The architecture and policy examples below describe the target `v0.1.0` design.
 
+> [!CAUTION]
+> **Safety & Operational Disclaimer (Non-SIS / Non-SIL):** `ot-mcp-gate` is a software defense-in-depth proxy for OT/IT DMZ deployments—it is **not** a Safety Instrumented System (SIS) or SIL-rated control. Never use `ot-mcp-gate` to replace or bypass physical PLC/DCS hardware interlocks, emergency stops, or certified safety barriers. Prior to `v1.0.0`, treat this software as experimental and evaluate it only in isolated or non-critical testbeds.
+
 ## Why `ot-mcp-gate`?
 
 Letting AI agents query plant-floor telemetry from sensors, PLCs, SCADA, DCS, and event servers unlocks faster diagnostics and operational visibility—but exposing raw industrial protocols (Modbus, OPC-UA, MQTT) directly to an LLM is an OT security nightmare. A hallucinated write, an unthrottled polling loop, or unrestricted tag browsing can disrupt physical equipment.
@@ -82,7 +85,10 @@ assets:
 
 ## Deployment & Installation
 
-Download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
+> [!NOTE]
+> Prebuilt release artifacts (GitHub Releases) and `cargo install ot-mcp-gate` will become available starting with the `v0.1.0` release. Until `v0.1.0` is tagged, build from source using the instructions below.
+
+Once `v0.1.0` is released, download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
 
 ### Windows (Windows 10/11 IoT & Windows Server)
 
@@ -109,10 +115,12 @@ Download the release artifact for your platform from [GitHub Releases](https://g
   sudo dnf install ./ot-mcp-gate-*.rpm
   ```
 
-- **Generic Linux Static Binary (`x86_64-unknown-linux-musl`):** Works across Ubuntu, Debian, and RHEL without `glibc` version mismatches.
+- **Generic Linux Static Binary (`x86_64-unknown-linux-musl` & `aarch64-unknown-linux-musl`):** Works across Ubuntu, Debian, RHEL, and ARM64 industrial edge gateways without `glibc` version mismatches.
 
   ```sh
   tar -xzf ot-mcp-gate-*-x86_64-unknown-linux-musl.tar.gz
+  # Or for ARM64 edge gateways:
+  tar -xzf ot-mcp-gate-*-aarch64-unknown-linux-musl.tar.gz
   ```
 
 Run the same binary 24/7 via **`systemd`** or **Docker**, then open its Web UI securely from your Windows laptop over the OT/IT DMZ or an SSH tunnel:
@@ -122,10 +130,11 @@ ssh -L 8787:127.0.0.1:8787 user@dmz-host
 # Then open http://localhost:8787 in your browser
 ```
 
-### Verify Integrity (recommended for OT/DMZ transfers)
+### Verify Integrity & Build Provenance (recommended for OT/DMZ transfers)
 
 ```sh
 sha256sum -c SHA256SUMS.txt
+gh attestation verify ot-mcp-gate-* --owner pratamaizzat
 ```
 
 ### Build from Source / Cargo
@@ -155,11 +164,23 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 # Run tests
 cargo test --locked --all-targets --all-features
+
+# Check rustdoc builds without warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+
+# Check dependency advisories, bans, and licenses (requires cargo-deny)
+cargo deny check
+
+# Verify no non-doc comments exist in Rust source
+python3 .github/scripts/check_no_inline_comments.py
+
+# Verify no #[ignore] or #[cfg(any())]/#[cfg(false)] test-disabling attributes
+python3 .github/scripts/check_test_integrity.py scan-attrs
 ```
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), our engineering rules in [AGENTS.md](AGENTS.md), and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
 
 ## Security
 

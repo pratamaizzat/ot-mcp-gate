@@ -1,0 +1,12 @@
+# Default repository owner
+* @pratamaizzat
+
+# Security, supply-chain, CI/CD, tests, and engineering guardrails
+/.github/ @pratamaizzat
+/tests/ @pratamaizzat
+/Cargo.toml @pratamaizzat
+/Cargo.lock @pratamaizzat
+/deny.toml @pratamaizzat
+/clippy.toml @pratamaizzat
+/SECURITY.md @pratamaizzat
+/AGENTS.md @pratamaizzat

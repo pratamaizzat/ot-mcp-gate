@@ -1,7 +1,15 @@
 /target
+dist/
+mutants.out/
 .DS_Store
+Thumbs.db
 .env
 .env.local
+.env.*
+!.env.example
+*.log
+*.jsonl
 *.swp
+*~
 .idea/
 .vscode/

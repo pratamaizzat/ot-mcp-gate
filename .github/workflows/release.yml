@@ -6,35 +6,73 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux:
-    name: Build Linux (musl, deb, rpm)
-    runs-on: ubuntu-latest
+  verify-version:
+    name: Verify Tag Matches Cargo.toml
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          targets: x86_64-unknown-linux-musl
+          persist-credentials: false
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            echo "Non-tag trigger (${GITHUB_REF_NAME:-unknown}); skipping tag/version match check."
+            exit 0
+          fi
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          EXPECTED="v${CARGO_VER}"
+          if [[ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]]; then
+            echo "Error: tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${EXPECTED}'" >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${CARGO_VER}."
 
-      - uses: Swatinem/rust-cache@v2
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
+    needs: [verify-version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install packaging tools
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deb,cargo-generate-rpm
 
       - name: Build static musl binary
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package tarball, deb, and rpm
         shell: bash
@@ -45,33 +83,39 @@ jobs:
           else
             VERSION="dev"
           fi
-          STAGE="ot-mcp-gate-${VERSION}-x86_64-unknown-linux-musl"
+          STAGE="ot-mcp-gate-${VERSION}-${{ matrix.target }}"
           mkdir -p dist "${STAGE}"
-          cp target/x86_64-unknown-linux-musl/release/ot-mcp-gate README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/ot-mcp-gate" README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
-          cargo deb --target x86_64-unknown-linux-musl --no-build
-          cp target/x86_64-unknown-linux-musl/debian/*.deb dist/
+          cargo deb --target "${{ matrix.target }}" --no-build
+          cp "target/${{ matrix.target }}/debian/"*.deb dist/
 
-          cargo generate-rpm --target x86_64-unknown-linux-musl --auto-req disabled
-          cp target/x86_64-unknown-linux-musl/generate-rpm/*.rpm dist/
+          cargo generate-rpm --target "${{ matrix.target }}" --auto-req disabled
+          cp "target/${{ matrix.target }}/generate-rpm/"*.rpm dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linux-artifacts
+          name: linux-${{ matrix.target }}-artifacts
           path: dist/*
 
   build-windows:
     name: Build Windows (x86_64)
+    needs: [verify-version]
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build Windows binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
@@ -85,20 +129,22 @@ jobs:
           Copy-Item "target/x86_64-pc-windows-msvc/release/ot-mcp-gate.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE" -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-artifacts
           path: dist/*
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [verify-version, build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -106,10 +152,18 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           files: dist/*

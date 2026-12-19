@@ -6,8 +6,9 @@ Please note that this project is released with a [Code of Conduct](CODE_OF_CONDU
 
 ## Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) 1.85 or later (Edition 2024)
+- [Rust](https://www.rust-lang.org/tools/install) 1.85 or later (Edition 2024; MSRV `1.85`)
 - `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
+- Optional: `cargo-deny` (`cargo install cargo-deny --locked`) for local supply-chain checks
 
 ## Development Workflow
 
@@ -20,13 +21,19 @@ Please note that this project is released with a [Code of Conduct](CODE_OF_CONDU
 2. Make your changes, keeping pull requests small and focused on a single concern.
 3. Add or update tests for any new or changed behavior.
 4. Update [CHANGELOG.md](CHANGELOG.md) under `## [Unreleased]` for user-facing changes.
-5. Run the full local verification suite before pushing:
+5. Run the full local verification suite before pushing (see [AGENTS.md](AGENTS.md) for lint and OT-safety rules):
 
    ```sh
-   cargo fmt --all
+   cargo fmt --all -- --check
    cargo clippy --locked --all-targets --all-features -- -D warnings
    cargo test --locked --all-targets --all-features
+   RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+   python3 .github/scripts/check_no_inline_comments.py
+   python3 .github/scripts/check_test_integrity.py scan-attrs
+   cargo deny check # if cargo-deny is installed
    ```
+
+   Pull requests also automatically run `cargo-machete` (unused dependencies), `cargo-mutants --in-diff` (mutation testing on changed Rust lines), and the `Test Integrity` ratchet (rejecting `#[ignore]`, `#[cfg(any())]`, or deleted/renamed tests without the maintainer-applied `allow-test-removal` label).
 
 6. Open a pull request using the PR template and link any relevant issues.
 

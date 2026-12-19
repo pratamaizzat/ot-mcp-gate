@@ -41,10 +41,20 @@ body:
   - type: input
     id: environment
     attributes:
-      label: OS and Rust version
-      placeholder: e.g., macOS 15.x / Ubuntu 24.04, rustc 1.85.0
+      label: OS, architecture, and Rust version
+      placeholder: e.g., Ubuntu 24.04 (x86_64/arm64) / Windows 11 IoT, rustc 1.85.0
     validations:
       required: true
+  - type: input
+    id: protocol
+    attributes:
+      label: OT protocol / connector (if applicable)
+      placeholder: e.g., OPC-UA, Modbus TCP, MQTT (UNS), or N/A
+  - type: input
+    id: deployment
+    attributes:
+      label: Deployment mode (if applicable)
+      placeholder: e.g., CLI, Windows Service, systemd, Docker, or local dev
   - type: textarea
     id: logs
     attributes:
