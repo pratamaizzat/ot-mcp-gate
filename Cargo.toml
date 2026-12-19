@@ -2,5 +2,36 @@
 name = "ot-mcp-gate"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Single-binary OT/IT DMZ security gate for MCP agents with an ISA-95 allowlist policy engine, PLC circuit breakers, HITL write approvals, and JSONL audit logs"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pratamaizzat/ot-mcp-gate"
+keywords = ["mcp", "industrial", "opc-ua", "modbus", "scada"]
+categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
 
 [dependencies]
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[package.metadata.deb]
+section = "net"
+priority = "optional"
+depends = ""
+assets = [
+    ["target/release/ot-mcp-gate", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/ot-mcp-gate/README.md", "644"],
+    ["LICENSE-MIT", "usr/share/doc/ot-mcp-gate/LICENSE-MIT", "644"],
+    ["LICENSE-APACHE", "usr/share/doc/ot-mcp-gate/LICENSE-APACHE", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/ot-mcp-gate", dest = "/usr/bin/ot-mcp-gate", mode = "0755" },
+    { source = "README.md", dest = "/usr/share/doc/ot-mcp-gate/README.md", mode = "0644", doc = true },
+    { source = "LICENSE-MIT", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-MIT", mode = "0644" },
+    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-APACHE", mode = "0644" },
+]

@@ -1,0 +1,181 @@
+# ot-mcp-gate
+
+[![CI](https://github.com/pratamaizzat/ot-mcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/pratamaizzat/ot-mcp-gate/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
+A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an embedded Web UI (`rust-embed`) that sits between MCP-compatible AI agents and industrial OT data sources (OPC-UA, Modbus, MQTT/UNS).
+
+> **Status:** `v0.1.0` is in early active development. The architecture and policy examples below describe the target `v0.1.0` design.
+
+## Why `ot-mcp-gate`?
+
+Letting AI agents query plant-floor telemetry from sensors, PLCs, SCADA, DCS, and event servers unlocks faster diagnostics and operational visibility—but exposing raw industrial protocols (Modbus, OPC-UA, MQTT) directly to an LLM is an OT security nightmare. A hallucinated write, an unthrottled polling loop, or unrestricted tag browsing can disrupt physical equipment.
+
+Production industrial MCP deployments also face two hard operational realities:
+
+1. **24/7 DMZ Isolation:** The proxy must stay running 24/7 on a DMZ or data layer separate from the PLCs so AI clients never reach controllers directly.
+2. **Operator Visibility & Control:** Human operators still need a clear visual surface to inspect scoped permissions, review audit logs, and approve any proposed write actions.
+
+`ot-mcp-gate` solves both by bundling the MCP server, guardrail gate, and embedded Web UI (`:8787`) into a single binary built for **Windows 10/11 IoT**, **Windows Server**, and **Enterprise Linux (Ubuntu, Debian, RHEL)**.
+
+## Architecture
+
+```text
++-----------------------+
+|  MCP-Compatible Agent |
++-----------+-----------+
+            | MCP (tool calls)
+            v
++------------------------------------------------------------------+
+|  ot-mcp-gate (OT/IT DMZ · MCP Server + Gate · Web UI :8787)      |
+|                                                                  |
+|  1. ISA-95 Allowlist Policy Engine (read-only YAML default)      |
+|  2. PLC Circuit Breaker (rate-limiting & request coalescing)     |
+|  3. HITL Write Gate (pauses writes until operator approval)      |
+|  4. Immutable JSONL Audit Log (calls, tags, results, sign-off)   |
++-----------+--------------------------------------+---------------+
+            |                                      |
+            | Approved / throttled reads/writes    | Approval request
+            v                                      v
++-------------------------------+   +------------------------------+
+|  Plant Floor / OT Zone        |   |  Operator Approval           |
+|  (OPC-UA, Modbus, MQTT / UNS) |   |  (Web UI / integrated app)   |
++-------------------------------+   +------------------------------+
+```
+
+## Core Features
+
+- **ISA-95 Allowlist Policy Engine:** Read-only by default with declarative YAML policies (also editable via the embedded Web UI) mapped to ISA-95 asset hierarchies (`enterprise/site/area/work-center/work-unit`).
+- **PLC Protection Circuit Breaker:** Strict polling rate limits and request coalescing so a looping agent cannot DDoS a 15-year-old PLC.
+- **Human-in-the-Loop (HITL) Write Gate:** Intercepts any write or setpoint tool call and pauses execution until an operator approves via the embedded Web UI or an integrated approval app.
+- **Immutable JSONL Audit Logs:** Append-only JSONL records capturing every prompt tool call, resolved tag, response, and operator sign-off.
+- **Single-Binary + Embedded Web UI:** Self-contained Rust binary powered by `rust-embed`, designed for low-footprint deployment in the OT/IT DMZ.
+
+## Illustrative Policy Example
+
+*Illustrative target policy schema for `v0.1.0`:*
+
+```yaml
+default_mode: read_only
+
+circuit_breaker:
+  max_polls_per_second: 2
+  coalesce_window_ms: 500
+
+assets:
+  - path: acme/jakarta/packaging/line-1/filler-01
+    source: opcua://plc-filler-01.ot.local:4840
+    tags:
+      - name: line_speed_rpm
+        node: "ns=2;s=Filler01.SpeedRPM"
+        access: read
+      - name: target_setpoint_rpm
+        node: "ns=2;s=Filler01.TargetRPM"
+        access: write
+        approval: hitl_required
+```
+
+## Roadmap
+
+- **`v0.1.0` (Current Focus):** Bundled MCP server and guardrail gate in a single binary, embedded Web UI (`rust-embed` on `:8787`), Windows Service (`ot-mcp-gate service install`), `systemd`/Docker support, ISA-95 allowlist policy engine, PLC circuit breaker & request coalescing, HITL write gate, OPC-UA / Modbus / MQTT (UNS) connectors, and immutable JSONL audit logs.
+- **`v0.2.0` (Planned):** Native desktop operator experience built with **Tauri v2** (if `v0.1.0` gains community traction).
+
+## Deployment & Installation
+
+Download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
+
+### Windows (Windows 10/11 IoT & Windows Server)
+
+1. Download `ot-mcp-gate-*-x86_64-pc-windows-msvc.zip` and extract it.
+2. Double-click `ot-mcp-gate.exe` to run—or install it as a 24/7 Windows Service with one flag:
+
+   ```powershell
+   ot-mcp-gate service install
+   ```
+
+3. Open **`http://localhost:8787`** to manage everything visually: connection status, live tag browser, read-only/HITL policy toggles, and real-time MCP tool-call logs.
+
+### Linux (Ubuntu, Debian, RHEL & Enterprise Linux)
+
+- **Ubuntu / Debian (`.deb`):**
+
+  ```sh
+  sudo apt install ./ot-mcp-gate_*.deb
+  ```
+
+- **RHEL / Rocky / Alma (`.rpm`):**
+
+  ```sh
+  sudo dnf install ./ot-mcp-gate-*.rpm
+  ```
+
+- **Generic Linux Static Binary (`x86_64-unknown-linux-musl`):** Works across Ubuntu, Debian, and RHEL without `glibc` version mismatches.
+
+  ```sh
+  tar -xzf ot-mcp-gate-*-x86_64-unknown-linux-musl.tar.gz
+  ```
+
+Run the same binary 24/7 via **`systemd`** or **Docker**, then open its Web UI securely from your Windows laptop over the OT/IT DMZ or an SSH tunnel:
+
+```sh
+ssh -L 8787:127.0.0.1:8787 user@dmz-host
+# Then open http://localhost:8787 in your browser
+```
+
+### Verify Integrity (recommended for OT/DMZ transfers)
+
+```sh
+sha256sum -c SHA256SUMS.txt
+```
+
+### Build from Source / Cargo
+
+```sh
+cargo install ot-mcp-gate
+```
+
+### From source
+
+Requires Rust 1.85 or later (Edition 2024).
+
+```sh
+git clone https://github.com/pratamaizzat/ot-mcp-gate.git
+cd ot-mcp-gate
+cargo install --path . --locked
+```
+
+## Development
+
+```sh
+# Format check
+cargo fmt --all -- --check
+
+# Lint with Clippy
+cargo clippy --locked --all-targets --all-features -- -D warnings
+
+# Run tests
+cargo test --locked --all-targets --all-features
+```
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
+
+## Security
+
+To report a security vulnerability privately, please see [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
