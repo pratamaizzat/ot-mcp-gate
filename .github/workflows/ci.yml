@@ -152,7 +152,7 @@ jobs:
             echo "No Rust source changes in PR diff; skipping mutation testing."
             exit 0
           fi
-          cargo mutants --in-diff pr.diff --all-features -- --locked
+          cargo mutants --in-diff pr.diff --all-features --cargo-arg=--locked
       - name: Upload mutant report on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -199,7 +199,7 @@ jobs:
           }
           trap cleanup EXIT
           git worktree add --detach "${BASE_DIR}" "origin/${GITHUB_BASE_REF}"
-          (cd "${BASE_DIR}" && cargo test --locked --all-targets --all-features -- --list) > base_tests.txt
+          (cd "${BASE_DIR}" && CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --all-targets --all-features -- --list) > base_tests.txt
           ARGS=(base_tests.txt head_tests.txt)
           if [[ "${ALLOW_TEST_REMOVAL}" == "true" ]]; then
             ARGS+=(--allow-removal)

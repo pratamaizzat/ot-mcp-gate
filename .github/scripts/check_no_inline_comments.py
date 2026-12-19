@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""CI gate forbidding non-doc comments (`//` and `/* ... */`) in Rust source files.
+"""CI gate forbidding non-doc comments (`//` and all `/* ... */`) in Rust source files.
 
-Only rustdoc comments (`///`, `//!`, `/** ... */`, `/*! ... */`) are allowed.
+Only idiomatic line rustdoc comments (`///` and `//!`) are allowed.
 Uses a Rust-aware lexer so URLs in strings, raw strings, byte/C strings,
 char literals, and lifetimes (`'a`) are never misclassified as comments.
 """
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-DEFAULT_SCAN_DIRS = ("src", "tests", "benches", "examples")
+SKIP_DIR_NAMES = frozenset({"target", ".git", ".cargo"})
 
 
 class Violation(NamedTuple):
@@ -174,22 +174,14 @@ def scan_source(src: str, path: str) -> list[Violation]:
 
         if ch == "/" and i + 1 < n and src[i + 1] == "*":
             start_line, start_col = line, col
-            is_outer_doc = (
-                i + 2 < n
-                and src[i + 2] == "*"
-                and i + 3 < n
-                and src[i + 3] not in ("*", "/")
-            )
-            is_inner_doc = i + 2 < n and src[i + 2] == "!"
-            if not (is_outer_doc or is_inner_doc):
-                violations.append(
-                    Violation(
-                        path=path,
-                        line=start_line,
-                        col=start_col,
-                        message="Non-doc block comment (`/* ... */`) is forbidden; use `///` or `//!` rustdoc only.",
-                    )
+            violations.append(
+                Violation(
+                    path=path,
+                    line=start_line,
+                    col=start_col,
+                    message="Block comment (`/* ... */`) is forbidden; use `///` or `//!` rustdoc only.",
                 )
+            )
             advance(2)
             depth = 1
             while i < n and depth > 0:
@@ -210,7 +202,7 @@ def scan_source(src: str, path: str) -> list[Violation]:
 
 def collect_rust_files(targets: list[str]) -> list[Path]:
     files: list[Path] = []
-    roots = [Path(t) for t in targets] if targets else [Path(d) for d in DEFAULT_SCAN_DIRS]
+    roots = [Path(t) for t in targets] if targets else [Path(".")]
     for root in roots:
         if not root.exists():
             continue
@@ -219,7 +211,7 @@ def collect_rust_files(targets: list[str]) -> list[Path]:
                 files.append(root)
             continue
         for path in sorted(root.rglob("*.rs")):
-            if "target" in path.parts:
+            if any(part in SKIP_DIR_NAMES for part in path.parts):
                 continue
             files.append(path)
     return files
@@ -228,8 +220,6 @@ def collect_rust_files(targets: list[str]) -> list[Path]:
 def run_self_test() -> int:
     allowed_sample = """//! Crate doc comment.
 /// Outer doc comment.
-/** Block outer doc comment. */
-/*! Block inner doc comment. */
 fn demo<'a>(s: &'a str) -> &'static str {
     let _url = "opcua://plc-01.ot.local:4840";
     let _fake = "/* not a comment */";
@@ -258,9 +248,11 @@ fn demo<'a>(s: &'a str) -> &'static str {
 fn x() { let y = 1; // line 7: trailing comment
     let _ = y;
 }
+/** line 10: block outer doc is also forbidden */
+/*! line 11: block inner doc is also forbidden */
 """
     forbidden_violations = scan_source(forbidden_sample, "forbidden_test.rs")
-    expected_lines = [1, 2, 3, 4, 5, 6, 7]
+    expected_lines = [1, 2, 3, 4, 5, 6, 7, 10, 11]
     actual_lines = [v.line for v in forbidden_violations]
     if actual_lines != expected_lines:
         print(

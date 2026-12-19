@@ -14,8 +14,8 @@ This repository implements `ot-mcp-gate`, a single-binary OT/IT DMZ security gat
 
 - **Never Weaken Guardrails:** Do not relax `[lints.rust]`, `[lints.clippy]`, `clippy.toml`, `deny.toml`, or CI workflow checks to make code compile.
 - **No `unsafe`:** `unsafe_code` is forbidden (`"forbid"`).
-- **No Production Panics or Unchecked Indexing:** `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `get_unwrap`, `indexing_slicing`, `string_slice`, `dbg_macro`, `todo`, `unimplemented`, `unreachable`, and `exit` are denied in production code. Use proper error propagation (`Result`) and safe indexing (`.get(...)`).
-- **No Silent `#[allow(...)]`:** `allow_attributes` and `allow_attributes_without_reason` are denied. Only use `#[expect(lint_name, reason = "specific justification")]` when genuinely unavoidable.
+- **No Production Panics, Silent Swallowing, or Unchecked Indexing:** `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `get_unwrap`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `unused_result_ok`, `map_err_ignore`, `let_underscore_must_use`, `dbg_macro`, `todo`, `unimplemented`, `unreachable`, and `exit` are forbidden/denied in production code. Use proper error propagation (`Result`), `TryFrom`/`TryInto`, checked/saturating arithmetic, and safe indexing (`.get(...)`).
+- **No Silent `#[allow(...)]` or Blocking Calls:** `allow_attributes` and `allow_attributes_without_reason` are forbidden (`"forbid"`), as is `std::thread::sleep` via `clippy.toml`. Only use item-level `#[expect(lint_name, reason = "specific justification")]` when genuinely unavoidable (crate/file-wide `#![expect(...)]` is blocked in CI).
 - **Keep Functions Focused:** Respect `clippy.toml` thresholds (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 100`, `too-many-arguments-threshold = 6`). Extract well-named helpers instead of generating monolithic functions.
 
 ## 3. Dependency & Supply-Chain Rules

@@ -18,7 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
-DEFAULT_SCAN_DIRS = ("src", "tests", "benches", "examples")
+SKIP_DIR_NAMES = frozenset({"target", ".git", ".cargo"})
 
 
 class Violation(NamedTuple):
@@ -156,8 +156,29 @@ def _skip_non_code(src: str, i: int) -> int | None:
     return None
 
 
-def _is_forbidden_attr(payload: str) -> str | None:
-    norm = re.sub(r"\s+", "", payload)
+def _strip_non_code_from_payload(payload: str) -> str:
+    """Replace strings, char literals, and comments inside an attribute payload with spaces."""
+    out: list[str] = []
+    n = len(payload)
+    i = 0
+    while i < n:
+        skipped = _skip_non_code(payload, i)
+        if skipped is not None:
+            out.append(" ")
+            i = skipped
+            continue
+        out.append(payload[i])
+        i += 1
+    return "".join(out)
+
+
+def _is_forbidden_attr(payload: str, is_inner: bool) -> str | None:
+    stripped = _strip_non_code_from_payload(payload)
+    norm = re.sub(r"\s+", "", stripped)
+
+    if is_inner and (norm.startswith("expect(") or norm.startswith("allow(")):
+        return "Forbidden crate/file-wide `#![expect(...)]` / `#![allow(...)]` attribute."
+
     if (
         norm == "ignore"
         or norm.startswith("ignore=")
@@ -166,16 +187,18 @@ def _is_forbidden_attr(payload: str) -> str | None:
     ):
         return "Forbidden `#[ignore]` attribute: tests must not be ignored."
 
-    if "cfg(any())" in norm or "cfg(false)" in norm:
-        return "Forbidden `#[cfg(any())]` / `#[cfg(false)]` attribute: do not compile out tests."
+    if "cfg(any())" in norm or "cfg(false)" in norm or "cfg(not(all()))" in norm:
+        return "Forbidden `#[cfg(any())]` / `#[cfg(false)]` / `#[cfg(not(all()))]` attribute: do not compile out tests."
 
     if norm.startswith("cfg_attr(") and (
-        ",ignore" in norm or "any()" in norm or "false" in norm
+        ",ignore" in norm or "any()" in norm or "false" in norm or "not(all())" in norm
     ):
         if re.search(r",ignore(?:$|[),=])", norm):
             return "Forbidden `#[cfg_attr(..., ignore)]` attribute: tests must not be ignored."
-        if re.search(r",cfg\((?:any\(\)|false)\)", norm):
-            return "Forbidden `#[cfg_attr(..., cfg(any()/false))]` attribute."
+        if re.search(r",cfg\((?:any\(\)|false|not\(all\(\)\))\)", norm) or re.search(
+            r",not\(all\(\)\)", norm
+        ):
+            return "Forbidden `#[cfg_attr(..., cfg(any()/false/not(all())))]` attribute."
 
     return None
 
@@ -205,7 +228,8 @@ def scan_attrs_source(src: str, path: str) -> list[Violation]:
 
         if src.startswith("#[", i) or src.startswith("#![", i):
             attr_line, attr_col = line, col
-            bracket_start = i + (1 if src[i + 1] == "[" else 2)
+            is_inner = src.startswith("#![", i)
+            bracket_start = i + (2 if is_inner else 1)
             pos = bracket_start + 1
             depth = 1
             while pos < n and depth > 0:
@@ -220,7 +244,7 @@ def scan_attrs_source(src: str, path: str) -> list[Violation]:
                 pos += 1
 
             payload = src[bracket_start + 1 : pos - 1] if depth == 0 else src[bracket_start + 1 :]
-            reason = _is_forbidden_attr(payload)
+            reason = _is_forbidden_attr(payload, is_inner)
             if reason is not None:
                 violations.append(Violation(path=path, line=attr_line, col=attr_col, message=reason))
             advance_to(pos)
@@ -233,7 +257,7 @@ def scan_attrs_source(src: str, path: str) -> list[Violation]:
 
 def collect_rust_files(targets: list[str]) -> list[Path]:
     files: list[Path] = []
-    roots = [Path(t) for t in targets] if targets else [Path(d) for d in DEFAULT_SCAN_DIRS]
+    roots = [Path(t) for t in targets] if targets else [Path(".")]
     for root in roots:
         if not root.exists():
             continue
@@ -242,7 +266,7 @@ def collect_rust_files(targets: list[str]) -> list[Path]:
                 files.append(root)
             continue
         for path in sorted(root.rglob("*.rs")):
-            if "target" in path.parts:
+            if any(part in SKIP_DIR_NAMES for part in path.parts):
                 continue
             files.append(path)
     return files
@@ -336,6 +360,7 @@ def run_self_test() -> int:
 mod tests {
     #[test]
     #[allow_ignored_field]
+    #[expect(clippy::unwrap_used, reason = "do not, ignore = true")]
     fn ok_test() {
         let _s = "#[ignore]";
         let _r = r#"#[cfg(any())]"#;
@@ -352,11 +377,13 @@ mod tests {
 #[cfg(any())]
 #[cfg( false )]
 #[cfg_attr(unix, ignore)]
+#[cfg(not(all()))]
+#![expect(clippy::unwrap_used, reason = "file-wide")]
 fn bad() {}
 """
     found = scan_attrs_source(forbidden, "forbidden.rs")
-    if [v.line for v in found] != [1, 2, 3, 4, 5, 6]:
-        print(f"SELF-TEST FAILED: expected lines [1..6], got {found}", file=sys.stderr)
+    if [v.line for v in found] != [1, 2, 3, 4, 5, 6, 7, 8]:
+        print(f"SELF-TEST FAILED: expected lines [1..8], got {found}", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory() as tmp:

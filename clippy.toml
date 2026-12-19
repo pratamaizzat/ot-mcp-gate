@@ -8,3 +8,7 @@ allow-dbg-in-tests = false
 cognitive-complexity-threshold = 20
 too-many-lines-threshold = 100
 too-many-arguments-threshold = 6
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Use async sleep (e.g., tokio::time::sleep) to avoid blocking worker threads." },
+]

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Initial project scaffolding, dual licensing (`MIT OR Apache-2.0`), CI workflow, and community documentation.
-- Strict Rust/Clippy safety and anti-slop lints (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `.editorconfig`), including `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `shadow_unrelated`, `assertions_on_result_states`, and `unnecessary_safety_comment`.
+- Strict Rust/Clippy safety and anti-slop lints (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `.editorconfig`), including `"forbid"` on zero-exception lints (`allow_attributes`, `todo`, `unimplemented`, `dbg_macro`, `cfg_not_test`, `mem_forget`, `unnecessary_safety_comment`, `assertions_on_result_states`), `wildcard_enum_match_arm`, `as_conversions`, `arithmetic_side_effects`, `unused_result_ok`, `iter_over_hash_type`, `error_impl_error`, `shadow_unrelated`, `unused_doc_comments`, and `std::thread::sleep` ban in `clippy.toml`.
 - Hard CI gates for non-doc comment banning (`.github/scripts/check_no_inline_comments.py`), test-integrity ratchet & `#[ignore]`/`#[cfg(any())]` banning (`.github/scripts/check_test_integrity.py`), unused dependencies (`cargo-machete`), and PR diff mutation testing (`cargo-mutants --in-diff`).
 - `cargo-deny` v2 supply-chain policy (`deny.toml`) and CI checks for MSRV (`1.85`), `cargo-deny`, and `rustdoc`.
 - SHA-pinned GitHub Actions workflows, release tag/version verification, `aarch64-unknown-linux-musl` packaging, and build provenance attestations.
