@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo-deny` v2 supply-chain policy (`deny.toml`) and CI checks for MSRV (`1.85`), `cargo-deny`, and `rustdoc`.
 - SHA-pinned GitHub Actions workflows, release tag/version verification, `aarch64-unknown-linux-musl` packaging, and build provenance attestations.
 - `AGENTS.md` engineering/OT-safety contract, `TODOS.md` deferred hardening backlog, `.github/CODEOWNERS`, and OT non-SIS safety disclaimers.
+- Hexagonal Cargo Workspace foundation (`crates/gate-core`, `crates/gate-inbound`, `crates/gate-outbound`, and root `ot-mcp-gate` composition root) with centralized `[workspace.lints]`, `ARCHITECTURE.md` specification, and automated CI boundary/purity guardrail (`.github/scripts/check_architecture.py`).
 
 <!-- When releasing v0.1.0, move Unreleased items under:
 ## [0.1.0] - YYYY-MM-DD

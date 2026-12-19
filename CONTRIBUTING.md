@@ -21,15 +21,17 @@ Please note that this project is released with a [Code of Conduct](CODE_OF_CONDU
 2. Make your changes, keeping pull requests small and focused on a single concern.
 3. Add or update tests for any new or changed behavior.
 4. Update [CHANGELOG.md](CHANGELOG.md) under `## [Unreleased]` for user-facing changes.
-5. Run the full local verification suite before pushing (see [AGENTS.md](AGENTS.md) for lint and OT-safety rules):
+5. Run the full local verification suite before pushing (see [AGENTS.md](AGENTS.md) for lint/OT-safety rules and [ARCHITECTURE.md](ARCHITECTURE.md) for Hexagonal workspace boundaries):
 
    ```sh
    cargo fmt --all -- --check
-   cargo clippy --locked --all-targets --all-features -- -D warnings
-   cargo test --locked --all-targets --all-features
-   RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+   cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+   cargo test --workspace --locked --all-targets --all-features
+   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
    python3 .github/scripts/check_no_inline_comments.py
    python3 .github/scripts/check_test_integrity.py scan-attrs
+   python3 .github/scripts/check_architecture.py --self-test
+   python3 .github/scripts/check_architecture.py
    cargo deny check # if cargo-deny is installed
    ```
 

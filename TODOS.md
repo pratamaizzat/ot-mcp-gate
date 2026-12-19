@@ -17,6 +17,7 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
   - `Test (ubuntu-latest)`
   - `Test (macos-latest)`
   - `Test (windows-latest)`
+- [ ] **Add `Architecture` to Required Status Checks on `main`:** Add the new `Architecture` CI check (`.github/scripts/check_architecture.py`) to the GitHub branch protection / ruleset on `main`.
 - [x] **Create `allow-test-removal` Label:** Add a GitHub label named `allow-test-removal` (used as the maintainer-only escape hatch when intentionally removing or renaming tests in a PR).
 - [x] **GitHub Actions Security:** In **Settings → Actions → General**, enable **"Require actions to be pinned to a full-length commit SHA"** and set default `GITHUB_TOKEN` permissions to read-only.
 - [x] **Code Security Features:** Enable **Private vulnerability reporting**, **Dependabot alerts**, **Dependabot security updates**, and **Secret scanning + push protection**.

@@ -10,7 +10,18 @@ This repository implements `ot-mcp-gate`, a single-binary OT/IT DMZ security gat
 - **Localhost Web UI Default:** The embedded Web UI (`:8787`) must bind to `127.0.0.1` by default. Never add unauthenticated remote policy mutation or bypass endpoints.
 - **Not a Safety Instrumented System (SIS):** `ot-mcp-gate` is a software defense-in-depth proxy only. Never claim or design it to replace PLC/DCS hardware interlocks or SIL-rated safety controls.
 
-## 2. Anti-Slop & Rust Lint Discipline
+## 2. Architecture Invariants (Hexagonal Workspace)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full specification. Every change must preserve these structural rules:
+
+- **Strict Hexagonal Crate DAG:** The workspace consists of `crates/gate-core`, `crates/gate-inbound`, `crates/gate-outbound`, and the root `ot-mcp-gate` composition root. `gate-inbound` and `gate-outbound` may depend only on `gate-core`—never on each other.
+- **Pure `gate-core`:** `crates/gate-core` must remain zero-I/O and framework-agnostic. Its external dependencies are governed by a fail-closed allowlist in `.github/scripts/check_architecture.py`, and production code in `gate-core` must not use `std::fs`, `std::net`, `std::env`, `std::process`, or `std::os`.
+- **Internal Layering & Sibling Isolation:** Inside `gate-core`, dependencies flow strictly `application -> ports -> domain` (and `ports -> domain`). Adapters inside `gate-inbound` and `gate-outbound` must never import sibling adapters.
+- **Pragmatic Manual DI:** Define port traits in `gate_core::ports` only at real I/O or swappable boundaries; use concrete structs/enums in `domain`; wire concrete adapters manually in the root `ot-mcp-gate` composition root (no DI frameworks or global mutable singletons).
+- **Modern Module Layout:** Use `foo.rs` + `foo/bar.rs`; `mod.rs` is forbidden.
+- **Never Weaken Architecture Checks:** Never bypass or relax `.github/scripts/check_architecture.py` or `[lints] workspace = true` inheritance.
+
+## 3. Anti-Slop & Rust Lint Discipline
 
 - **Never Weaken Guardrails:** Do not relax `[lints.rust]`, `[lints.clippy]`, `clippy.toml`, `deny.toml`, or CI workflow checks to make code compile.
 - **No `unsafe`:** `unsafe_code` is forbidden (`"forbid"`).
@@ -18,21 +29,25 @@ This repository implements `ot-mcp-gate`, a single-binary OT/IT DMZ security gat
 - **No Silent `#[allow(...)]` or Blocking Calls:** `allow_attributes` and `allow_attributes_without_reason` are forbidden (`"forbid"`), as is `std::thread::sleep` via `clippy.toml`. Only use item-level `#[expect(lint_name, reason = "specific justification")]` when genuinely unavoidable (crate/file-wide `#![expect(...)]` is blocked in CI).
 - **Keep Functions Focused:** Respect `clippy.toml` thresholds (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 100`, `too-many-arguments-threshold = 6`). Extract well-named helpers instead of generating monolithic functions.
 
-## 3. Dependency & Supply-Chain Rules
+## 4. Dependency & Supply-Chain Rules
 
 - **License Compatibility:** This project is dual-licensed `MIT OR Apache-2.0`. Never add dependencies with copyleft licenses (`GPL`, `LGPL`, `AGPL`, `MPL`) or unknown sources without explicit maintainer approval.
 - **Lockfile Sync:** Keep `Cargo.lock` updated whenever `Cargo.toml` changes; CI runs with `--locked`.
 - **MSRV Compliance:** `Cargo.toml` pins `rust-version = "1.85"`. Do not use stdlib APIs or syntax newer than MSRV unless intentionally bumping `rust-version` with maintainer approval.
 
-## 4. Mandatory Local Verification Gate
+## 5. Mandatory Local Verification Gate
 
 Before reporting any task complete, run and pass all of the following commands:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-targets --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
+python3 .github/scripts/check_no_inline_comments.py
+python3 .github/scripts/check_test_integrity.py scan-attrs
+python3 .github/scripts/check_architecture.py --self-test
+python3 .github/scripts/check_architecture.py
 ```
 
 If `cargo-deny` is installed locally, also run:

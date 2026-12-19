@@ -1,0 +1,13 @@
+[package]
+name = "gate-outbound"
+description = "Outbound driven adapters (OT protocol connectors, YAML policy store, and JSONL audit sink) for ot-mcp-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

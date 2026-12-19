@@ -1,3 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/gate-core",
+  "crates/gate-inbound",
+  "crates/gate-outbound",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pratamaizzat/ot-mcp-gate"
+
 [package]
 name = "ot-mcp-gate"
 version = "0.1.0"
@@ -71,7 +86,10 @@ assets = [
   { source = "LICENSE-APACHE", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-APACHE", mode = "0644" },
 ]
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 future_incompatible = { level = "deny", priority = -1 }
 rust_2018_idioms = { level = "warn", priority = -1 }
@@ -86,7 +104,7 @@ unreachable_pub = "warn"
 unused_lifetimes = "warn"
 unused_qualifications = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
