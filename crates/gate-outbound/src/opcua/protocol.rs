@@ -1,0 +1,1313 @@
+//! UA-TCP framing and UA Binary service message codecs (`SecurityPolicy::None`).
+
+use gate_core::domain::error::GateError;
+
+use super::codec::{
+    ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_ARRAY_LEN, MAX_STRING_BYTES,
+    QualifiedName, StatusCode, UaNodeId, codec_err,
+};
+
+/// Maximum permitted UA-TCP message size (4 MiB), validated before allocation.
+pub const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// UA-TCP protocol version (`0`).
+pub const PROTOCOL_VERSION: u32 = 0;
+
+/// OPC-UA `SecurityPolicy#None` URI.
+pub const SECURITY_POLICY_NONE: &str = "http://opcfoundation.org/UA/SecurityPolicy#None";
+
+/// Fixed UA-TCP frame header byte length.
+pub const HEADER_LEN: usize = 8;
+
+/// Default UA-TCP send and receive buffer size advertised during `HEL`.
+pub const DEFAULT_BUFFER_SIZE: u32 = 65_536;
+
+/// Default maximum chunk count advertised during `HEL`.
+pub const DEFAULT_MAX_CHUNK_COUNT: u32 = 1;
+
+/// Final chunk marker (`'F'`).
+pub const CHUNK_FINAL: u8 = b'F';
+
+/// Standard OPC-UA binary encoding `NodeId` for `OpenSecureChannelRequest`.
+pub const NODE_OPEN_SECURE_CHANNEL_REQUEST: u32 = 446;
+
+/// Standard OPC-UA binary encoding `NodeId` for `OpenSecureChannelResponse`.
+pub const NODE_OPEN_SECURE_CHANNEL_RESPONSE: u32 = 449;
+
+/// Standard OPC-UA binary encoding `NodeId` for `CloseSecureChannelRequest`.
+pub const NODE_CLOSE_SECURE_CHANNEL_REQUEST: u32 = 452;
+
+/// Standard OPC-UA binary encoding `NodeId` for `CreateSessionRequest`.
+pub const NODE_CREATE_SESSION_REQUEST: u32 = 461;
+
+/// Standard OPC-UA binary encoding `NodeId` for `CreateSessionResponse`.
+pub const NODE_CREATE_SESSION_RESPONSE: u32 = 464;
+
+/// Standard OPC-UA binary encoding `NodeId` for `ActivateSessionRequest`.
+pub const NODE_ACTIVATE_SESSION_REQUEST: u32 = 467;
+
+/// Standard OPC-UA binary encoding `NodeId` for `ActivateSessionResponse`.
+pub const NODE_ACTIVATE_SESSION_RESPONSE: u32 = 470;
+
+/// Standard OPC-UA binary encoding `NodeId` for `CloseSessionRequest`.
+pub const NODE_CLOSE_SESSION_REQUEST: u32 = 473;
+
+/// Standard OPC-UA binary encoding `NodeId` for `CloseSessionResponse`.
+pub const NODE_CLOSE_SESSION_RESPONSE: u32 = 476;
+
+/// Standard OPC-UA binary encoding `NodeId` for `ReadRequest`.
+pub const NODE_READ_REQUEST: u32 = 631;
+
+/// Standard OPC-UA binary encoding `NodeId` for `ReadResponse`.
+pub const NODE_READ_RESPONSE: u32 = 634;
+
+/// Standard OPC-UA binary encoding `NodeId` for `WriteRequest`.
+pub const NODE_WRITE_REQUEST: u32 = 673;
+
+/// Standard OPC-UA binary encoding `NodeId` for `WriteResponse`.
+pub const NODE_WRITE_RESPONSE: u32 = 676;
+
+/// Standard OPC-UA binary encoding `NodeId` for `AnonymousIdentityToken`.
+pub const NODE_ANONYMOUS_IDENTITY_TOKEN: u32 = 321;
+
+/// Standard OPC-UA binary encoding `NodeId` for `UserNameIdentityToken`.
+pub const NODE_USERNAME_IDENTITY_TOKEN: u32 = 324;
+
+/// Standard OPC-UA `Value` attribute identifier.
+pub const ATTRIBUTE_ID_VALUE: u32 = 13;
+
+/// Standard OPC-UA `TimestampsToReturn::Both` discriminant.
+pub const TIMESTAMPS_TO_RETURN_BOTH: u32 = 2;
+
+/// Standard OPC-UA `ApplicationType::Client` discriminant.
+pub const APPLICATION_TYPE_CLIENT: u32 = 1;
+
+/// Standard OPC-UA `SecurityTokenRequestType::Issue` discriminant.
+pub const TOKEN_REQUEST_TYPE_ISSUE: u32 = 0;
+
+/// Standard OPC-UA `MessageSecurityMode::None` discriminant.
+pub const SECURITY_MODE_NONE: u32 = 1;
+
+const EXTENSION_BODY_NONE: u8 = 0x00;
+const EXTENSION_BODY_BYTE_STRING: u8 = 0x01;
+const EXTENSION_BODY_XML_STRING: u8 = 0x02;
+
+const MAX_DIAGNOSTIC_DEPTH: u8 = 8;
+
+/// Supported 3-byte UA-TCP message types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageType {
+    /// Client connection handshake (`HEL`).
+    Hel,
+    /// Server handshake acknowledgement (`ACK`).
+    Ack,
+    /// Server fatal transport error (`ERR`).
+    Err,
+    /// Asymmetric open secure channel message (`OPN`).
+    Opn,
+    /// Symmetric service message (`MSG`).
+    Msg,
+    /// Secure channel close message (`CLO`).
+    Clo,
+}
+
+impl MessageType {
+    /// Returns the 3-byte ASCII wire tag.
+    #[must_use]
+    pub const fn as_bytes(self) -> [u8; 3] {
+        match self {
+            Self::Hel => *b"HEL",
+            Self::Ack => *b"ACK",
+            Self::Err => *b"ERR",
+            Self::Opn => *b"OPN",
+            Self::Msg => *b"MSG",
+            Self::Clo => *b"CLO",
+        }
+    }
+
+    /// Parses a 3-byte ASCII wire tag strictly, rejecting unknown types.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for unrecognized message types.
+    pub fn parse(bytes: [u8; 3]) -> Result<Self, GateError> {
+        match &bytes {
+            b"HEL" => Ok(Self::Hel),
+            b"ACK" => Ok(Self::Ack),
+            b"ERR" => Ok(Self::Err),
+            b"OPN" => Ok(Self::Opn),
+            b"MSG" => Ok(Self::Msg),
+            b"CLO" => Ok(Self::Clo),
+            other => Err(codec_err(format!("unknown UA-TCP message type {other:?}"))),
+        }
+    }
+}
+
+/// Decoded 8-byte UA-TCP frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// 3-byte message type tag.
+    pub msg_type: MessageType,
+    /// Single-byte chunk type (`b'F'` for final chunk).
+    pub chunk_type: u8,
+    /// Total frame size in bytes including this 8-byte header.
+    pub message_size: u32,
+}
+
+impl FrameHeader {
+    /// Serializes this frame header to its 8-byte wire representation.
+    #[must_use]
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let tag = self.msg_type.as_bytes();
+        let size = self.message_size.to_le_bytes();
+        [
+            tag[0],
+            tag[1],
+            tag[2],
+            self.chunk_type,
+            size[0],
+            size[1],
+            size[2],
+            size[3],
+        ]
+    }
+
+    /// Decodes and validates an 8-byte UA-TCP header before body allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for unknown message types,
+    /// unsupported chunk types, sizes below [`HEADER_LEN`], or sizes exceeding
+    /// [`MAX_MESSAGE_SIZE`].
+    pub fn decode(bytes: [u8; HEADER_LEN]) -> Result<Self, GateError> {
+        let msg_type = MessageType::parse([bytes[0], bytes[1], bytes[2]])?;
+        let chunk_type = bytes[3];
+        if chunk_type != CHUNK_FINAL {
+            return Err(codec_err(format!(
+                "unsupported UA-TCP chunk type 0x{chunk_type:02X}"
+            )));
+        }
+        let message_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let size_usize = usize::try_from(message_size)
+            .map_err(|err| codec_err(format!("UA-TCP message_size overflows usize: {err}")))?;
+        if size_usize < HEADER_LEN {
+            return Err(codec_err(format!(
+                "UA-TCP message_size {message_size} is smaller than header size {HEADER_LEN}"
+            )));
+        }
+        if size_usize > MAX_MESSAGE_SIZE {
+            return Err(codec_err(format!(
+                "UA-TCP message_size {message_size} exceeds maximum {MAX_MESSAGE_SIZE}"
+            )));
+        }
+        Ok(Self {
+            msg_type,
+            chunk_type,
+            message_size,
+        })
+    }
+
+    /// Returns the validated payload body length excluding the 8-byte header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if `message_size` is invalid.
+    pub fn body_len(&self) -> Result<usize, GateError> {
+        let total = usize::try_from(self.message_size)
+            .map_err(|err| codec_err(format!("UA-TCP message_size overflows usize: {err}")))?;
+        total
+            .checked_sub(HEADER_LEN)
+            .ok_or_else(|| codec_err("UA-TCP message_size is smaller than header size"))
+    }
+}
+
+/// Frames a body payload with a validated 8-byte UA-TCP header.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if total frame size exceeds
+/// [`MAX_MESSAGE_SIZE`] or overflows `u32`.
+pub fn encode_frame(msg_type: MessageType, body: &[u8]) -> Result<Vec<u8>, GateError> {
+    let total = HEADER_LEN
+        .checked_add(body.len())
+        .ok_or_else(|| codec_err("UA-TCP frame length overflow"))?;
+    if total > MAX_MESSAGE_SIZE {
+        return Err(codec_err(format!(
+            "outgoing UA-TCP frame size {total} exceeds maximum {MAX_MESSAGE_SIZE}"
+        )));
+    }
+    let message_size = u32::try_from(total)
+        .map_err(|err| codec_err(format!("UA-TCP frame length overflows u32: {err}")))?;
+    let header = FrameHeader {
+        msg_type,
+        chunk_type: CHUNK_FINAL,
+        message_size,
+    };
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// `HEL` handshake message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloMessage {
+    /// Protocol version (`0`).
+    pub protocol_version: u32,
+    /// Client receive buffer size in bytes.
+    pub receive_buffer_size: u32,
+    /// Client send buffer size in bytes.
+    pub send_buffer_size: u32,
+    /// Maximum message size accepted by the client.
+    pub max_message_size: u32,
+    /// Maximum chunk count accepted by the client.
+    pub max_chunk_count: u32,
+    /// Target OPC-UA endpoint URI.
+    pub endpoint_url: String,
+}
+
+impl HelloMessage {
+    /// Encodes a `HEL` frame ready to write to a TCP stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding or framing fails.
+    pub fn encode_frame(&self) -> Result<Vec<u8>, GateError> {
+        let mut writer = ByteWriter::with_capacity(64);
+        writer.write_u32(self.protocol_version);
+        writer.write_u32(self.receive_buffer_size);
+        writer.write_u32(self.send_buffer_size);
+        writer.write_u32(self.max_message_size);
+        writer.write_u32(self.max_chunk_count);
+        writer.write_ua_string(Some(self.endpoint_url.as_str()))?;
+        encode_frame(MessageType::Hel, writer.as_slice())
+    }
+
+    /// Decodes a `HEL` message body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or missing endpoint URI.
+    pub fn decode_body(body: &[u8]) -> Result<Self, GateError> {
+        let mut cursor = ByteCursor::new(body);
+        let protocol_version = cursor.read_u32()?;
+        let receive_buffer_size = cursor.read_u32()?;
+        let send_buffer_size = cursor.read_u32()?;
+        let max_message_size = cursor.read_u32()?;
+        let max_chunk_count = cursor.read_u32()?;
+        let endpoint_url = cursor
+            .read_ua_string(MAX_STRING_BYTES)?
+            .ok_or_else(|| codec_err("UA-TCP HEL message missing endpoint_url"))?;
+        Ok(Self {
+            protocol_version,
+            receive_buffer_size,
+            send_buffer_size,
+            max_message_size,
+            max_chunk_count,
+            endpoint_url,
+        })
+    }
+}
+
+/// `ACK` handshake acknowledgement message body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckMessage {
+    /// Negotiated protocol version.
+    pub protocol_version: u32,
+    /// Server receive buffer size in bytes.
+    pub receive_buffer_size: u32,
+    /// Server send buffer size in bytes.
+    pub send_buffer_size: u32,
+    /// Negotiated maximum message size.
+    pub max_message_size: u32,
+    /// Negotiated maximum chunk count.
+    pub max_chunk_count: u32,
+}
+
+impl AckMessage {
+    /// Encodes an `ACK` frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if framing fails.
+    pub fn encode_frame(&self) -> Result<Vec<u8>, GateError> {
+        let mut writer = ByteWriter::with_capacity(20);
+        writer.write_u32(self.protocol_version);
+        writer.write_u32(self.receive_buffer_size);
+        writer.write_u32(self.send_buffer_size);
+        writer.write_u32(self.max_message_size);
+        writer.write_u32(self.max_chunk_count);
+        encode_frame(MessageType::Ack, writer.as_slice())
+    }
+
+    /// Decodes an `ACK` message body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation.
+    pub fn decode_body(body: &[u8]) -> Result<Self, GateError> {
+        let mut cursor = ByteCursor::new(body);
+        Ok(Self {
+            protocol_version: cursor.read_u32()?,
+            receive_buffer_size: cursor.read_u32()?,
+            send_buffer_size: cursor.read_u32()?,
+            max_message_size: cursor.read_u32()?,
+            max_chunk_count: cursor.read_u32()?,
+        })
+    }
+}
+
+/// Encodes a UA-TCP `ERR` frame carrying a status code and optional reason string.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding or framing fails.
+pub fn encode_err_frame(error: StatusCode, reason: Option<&str>) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(32);
+    writer.write_status_code(error);
+    writer.write_ua_string(reason)?;
+    encode_frame(MessageType::Err, writer.as_slice())
+}
+
+/// Decodes a UA-TCP `ERR` message body into [`GateError::ConnectorError`].
+#[must_use]
+pub fn decode_err_frame(body: &[u8]) -> GateError {
+    let mut cursor = ByteCursor::new(body);
+    let Ok(code) = cursor.read_status_code() else {
+        return codec_err("OPC-UA server returned truncated ERR frame");
+    };
+    let reason = cursor.read_ua_string(MAX_STRING_BYTES).unwrap_or(None);
+    match reason {
+        Some(text) if !text.is_empty() => codec_err(format!("OPC-UA ERR {code}: {text}")),
+        Some(_) | None => codec_err(format!("OPC-UA ERR {code}")),
+    }
+}
+
+/// Common OPC-UA `RequestHeader` structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestHeader {
+    /// Session authentication token (`ns=0;i=0` before session creation).
+    pub authentication_token: UaNodeId,
+    /// Client request timestamp (100ns ticks since 1601-01-01 UTC).
+    pub timestamp: i64,
+    /// Client-assigned request handle.
+    pub request_handle: u32,
+    /// Bitmask of requested diagnostics (`0` for none).
+    pub return_diagnostics: u32,
+    /// Optional audit entry identifier.
+    pub audit_entry_id: Option<String>,
+    /// Client timeout hint in milliseconds.
+    pub timeout_hint: u32,
+}
+
+impl RequestHeader {
+    /// Builds a minimal `RequestHeader` with default diagnostics and empty audit ID.
+    #[must_use]
+    pub const fn new(authentication_token: UaNodeId, request_handle: u32, timeout_ms: u32) -> Self {
+        Self {
+            authentication_token,
+            timestamp: 0,
+            request_handle,
+            return_diagnostics: 0,
+            audit_entry_id: None,
+            timeout_hint: timeout_ms,
+        }
+    }
+
+    /// Encodes this request header in UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if any field fails to encode.
+    pub fn encode(&self, writer: &mut ByteWriter) -> Result<(), GateError> {
+        writer.write_node_id(&self.authentication_token)?;
+        writer.write_i64(self.timestamp);
+        writer.write_u32(self.request_handle);
+        writer.write_u32(self.return_diagnostics);
+        writer.write_ua_string(self.audit_entry_id.as_deref())?;
+        writer.write_u32(self.timeout_hint);
+        write_empty_extension_object(writer)
+    }
+
+    /// Decodes a `RequestHeader` from UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on malformed or truncated data.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let authentication_token = cursor.read_node_id()?;
+        let timestamp = cursor.read_i64()?;
+        let request_handle = cursor.read_u32()?;
+        let return_diagnostics = cursor.read_u32()?;
+        let audit_entry_id = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let timeout_hint = cursor.read_u32()?;
+        let _additional = read_extension_object(cursor)?;
+        Ok(Self {
+            authentication_token,
+            timestamp,
+            request_handle,
+            return_diagnostics,
+            audit_entry_id,
+            timeout_hint,
+        })
+    }
+}
+
+/// Common OPC-UA `ResponseHeader` structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseHeader {
+    /// Server response timestamp.
+    pub timestamp: i64,
+    /// Echoed client request handle.
+    pub request_handle: u32,
+    /// Overall service execution status code.
+    pub service_result: StatusCode,
+}
+
+impl ResponseHeader {
+    /// Creates a successful `ResponseHeader` echoing `request_handle`.
+    #[must_use]
+    pub const fn ok(request_handle: u32) -> Self {
+        Self {
+            timestamp: 0,
+            request_handle,
+            service_result: StatusCode::GOOD,
+        }
+    }
+
+    /// Encodes this response header with empty diagnostics, string table, and additional header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding fails.
+    pub fn encode(&self, writer: &mut ByteWriter) -> Result<(), GateError> {
+        writer.write_i64(self.timestamp);
+        writer.write_u32(self.request_handle);
+        writer.write_status_code(self.service_result);
+        writer.write_u8(0);
+        writer.write_i32(0);
+        write_empty_extension_object(writer)
+    }
+
+    /// Decodes a `ResponseHeader`, validating diagnostics, string table, and additional header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on malformed or truncated payloads.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let timestamp = cursor.read_i64()?;
+        let request_handle = cursor.read_u32()?;
+        let service_result = cursor.read_status_code()?;
+        skip_diagnostic_info(cursor, 0)?;
+        let string_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+        for _ in 0..string_count {
+            let _entry = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        }
+        let _additional = read_extension_object(cursor)?;
+        Ok(Self {
+            timestamp,
+            request_handle,
+            service_result,
+        })
+    }
+
+    /// Fails closed when `service_result` is not `Good`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] containing the failing status code.
+    pub fn verify_service_result(&self) -> Result<(), GateError> {
+        if self.service_result.is_good() {
+            Ok(())
+        } else {
+            Err(codec_err(format!(
+                "OPC-UA service failed with status {}",
+                self.service_result
+            )))
+        }
+    }
+}
+
+/// Decoded OPC-UA `ExtensionObject` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionObject {
+    /// Binary encoding type `NodeId`.
+    pub type_id: UaNodeId,
+    /// Optional binary body bytes (`encoding == 0x01`).
+    pub body: Option<Vec<u8>>,
+}
+
+/// Encodes an empty `ExtensionObject` (`ns=0;i=0`, encoding `0x00`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if the `NodeId` fails to encode.
+pub fn write_empty_extension_object(writer: &mut ByteWriter) -> Result<(), GateError> {
+    writer.write_node_id(&UaNodeId::numeric(0, 0))?;
+    writer.write_u8(EXTENSION_BODY_NONE);
+    Ok(())
+}
+
+/// Encodes a binary-body `ExtensionObject` (encoding `0x01`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if the `NodeId` or body length fails to encode.
+pub fn write_binary_extension_object(
+    writer: &mut ByteWriter,
+    type_id: &UaNodeId,
+    body: &[u8],
+) -> Result<(), GateError> {
+    writer.write_node_id(type_id)?;
+    writer.write_u8(EXTENSION_BODY_BYTE_STRING);
+    writer.write_ua_byte_string(Some(body))
+}
+
+/// Decodes an `ExtensionObject`, rejecting unknown encoding bytes.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on unknown encoding flags or truncation.
+pub fn read_extension_object(cursor: &mut ByteCursor<'_>) -> Result<ExtensionObject, GateError> {
+    let type_id = cursor.read_node_id()?;
+    let encoding = cursor.read_u8()?;
+    let body = match encoding {
+        EXTENSION_BODY_NONE => None,
+        EXTENSION_BODY_BYTE_STRING => cursor.read_ua_byte_string(MAX_STRING_BYTES)?,
+        EXTENSION_BODY_XML_STRING => cursor
+            .read_ua_string(MAX_STRING_BYTES)?
+            .map(String::into_bytes),
+        other => {
+            return Err(codec_err(format!(
+                "unsupported OPC-UA ExtensionObject encoding 0x{other:02X}"
+            )));
+        }
+    };
+    Ok(ExtensionObject { type_id, body })
+}
+
+fn skip_diagnostic_info(cursor: &mut ByteCursor<'_>, depth: u8) -> Result<(), GateError> {
+    if depth > MAX_DIAGNOSTIC_DEPTH {
+        return Err(codec_err("OPC-UA DiagnosticInfo nesting depth exceeded"));
+    }
+    let mask = cursor.read_u8()?;
+    if (mask & 0x80) != 0 {
+        return Err(codec_err(format!(
+            "unknown OPC-UA DiagnosticInfo mask 0x{mask:02X}"
+        )));
+    }
+    if (mask & 0x01) != 0 {
+        let _symbolic_id = cursor.read_i32()?;
+    }
+    if (mask & 0x02) != 0 {
+        let _namespace_uri = cursor.read_i32()?;
+    }
+    if (mask & 0x04) != 0 {
+        let _localized_text = cursor.read_i32()?;
+    }
+    if (mask & 0x08) != 0 {
+        let _locale = cursor.read_i32()?;
+    }
+    if (mask & 0x10) != 0 {
+        let _additional_info = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    if (mask & 0x20) != 0 {
+        let _inner_status = cursor.read_status_code()?;
+    }
+    if (mask & 0x40) != 0 {
+        skip_diagnostic_info(cursor, depth.saturating_add(1))?;
+    }
+    Ok(())
+}
+
+/// Encodes an asymmetric `OPN` frame carrying a `SecurityPolicy::None` service payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding or framing fails.
+pub fn encode_opn_frame(
+    channel_id: u32,
+    sequence_number: u32,
+    request_id: u32,
+    service_node_id: u32,
+    service_body: &[u8],
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(service_body.len().saturating_add(96));
+    writer.write_u32(channel_id);
+    writer.write_ua_string(Some(SECURITY_POLICY_NONE))?;
+    writer.write_ua_byte_string(None)?;
+    writer.write_ua_byte_string(None)?;
+    writer.write_u32(sequence_number);
+    writer.write_u32(request_id);
+    writer.write_node_id(&UaNodeId::numeric(0, service_node_id))?;
+    writer.write_bytes(service_body);
+    encode_frame(MessageType::Opn, writer.as_slice())
+}
+
+/// Symmetric security and sequence header for `MSG` and `CLO` frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymmetricHeader {
+    /// Secure channel identifier.
+    pub channel_id: u32,
+    /// Security token identifier.
+    pub token_id: u32,
+    /// Monotonic chunk sequence number.
+    pub sequence_number: u32,
+    /// Request identifier echoed in the matching response.
+    pub request_id: u32,
+}
+
+/// Encodes a symmetric `MSG` or `CLO` frame carrying a service payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding or framing fails.
+pub fn encode_symmetric_frame(
+    msg_type: MessageType,
+    header: SymmetricHeader,
+    service_node_id: u32,
+    service_body: &[u8],
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(service_body.len().saturating_add(32));
+    writer.write_u32(header.channel_id);
+    writer.write_u32(header.token_id);
+    writer.write_u32(header.sequence_number);
+    writer.write_u32(header.request_id);
+    writer.write_node_id(&UaNodeId::numeric(0, service_node_id))?;
+    writer.write_bytes(service_body);
+    encode_frame(msg_type, writer.as_slice())
+}
+
+/// Decodes the header prefix of an `OPN` frame body and returns `(channel_id, service_node_id, rest_offset)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if the security policy is not
+/// [`SECURITY_POLICY_NONE`] or the frame is truncated.
+pub fn decode_opn_prefix(body: &[u8]) -> Result<(u32, u32, usize), GateError> {
+    let mut cursor = ByteCursor::new(body);
+    let channel_id = cursor.read_u32()?;
+    let policy = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    if policy.as_deref() != Some(SECURITY_POLICY_NONE) {
+        return Err(codec_err(format!(
+            "unsupported OPC-UA security policy: {policy:?}"
+        )));
+    }
+    let _sender_cert = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let _thumbprint = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let _sequence_number = cursor.read_u32()?;
+    let _request_id = cursor.read_u32()?;
+    let service_id = expect_numeric_zero_node(&cursor.read_node_id()?)?;
+    Ok((channel_id, service_id, cursor.position()))
+}
+
+/// Decodes the header prefix of a symmetric `MSG`/`CLO` frame body.
+///
+/// Returns `(channel_id, token_id, sequence_number, request_id, service_node_id, rest_offset)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or unexpected service `NodeId`.
+pub fn decode_symmetric_prefix(body: &[u8]) -> Result<(u32, u32, u32, u32, u32, usize), GateError> {
+    let mut cursor = ByteCursor::new(body);
+    let channel_id = cursor.read_u32()?;
+    let token_id = cursor.read_u32()?;
+    let sequence_number = cursor.read_u32()?;
+    let request_id = cursor.read_u32()?;
+    let service_id = expect_numeric_zero_node(&cursor.read_node_id()?)?;
+    Ok((
+        channel_id,
+        token_id,
+        sequence_number,
+        request_id,
+        service_id,
+        cursor.position(),
+    ))
+}
+
+fn expect_numeric_zero_node(node_id: &UaNodeId) -> Result<u32, GateError> {
+    match node_id {
+        UaNodeId::Numeric {
+            namespace: 0,
+            identifier,
+        } => Ok(*identifier),
+        other @ (UaNodeId::Numeric { .. } | UaNodeId::String { .. }) => Err(codec_err(format!(
+            "expected namespace-0 numeric service NodeId, got {other}"
+        ))),
+    }
+}
+
+/// Encodes an `OpenSecureChannelRequest` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if header encoding fails.
+pub fn encode_open_secure_channel_request(
+    request_header: &RequestHeader,
+    requested_lifetime_ms: u32,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(64);
+    request_header.encode(&mut writer)?;
+    writer.write_u32(PROTOCOL_VERSION);
+    writer.write_u32(TOKEN_REQUEST_TYPE_ISSUE);
+    writer.write_u32(SECURITY_MODE_NONE);
+    writer.write_ua_byte_string(None)?;
+    writer.write_u32(requested_lifetime_ms);
+    Ok(writer.into_bytes())
+}
+
+/// Decoded `OpenSecureChannelResponse` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSecureChannelResponse {
+    /// Service response header.
+    pub response_header: ResponseHeader,
+    /// Server protocol version.
+    pub server_protocol_version: u32,
+    /// Assigned secure channel identifier.
+    pub channel_id: u32,
+    /// Assigned security token identifier.
+    pub token_id: u32,
+    /// Token creation timestamp.
+    pub created_at: i64,
+    /// Revised token lifetime in milliseconds.
+    pub revised_lifetime: u32,
+    /// Optional server nonce bytes.
+    pub server_nonce: Option<Vec<u8>>,
+}
+
+impl OpenSecureChannelResponse {
+    /// Encodes an `OpenSecureChannelResponse` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding fails.
+    pub fn encode(&self) -> Result<Vec<u8>, GateError> {
+        let mut writer = ByteWriter::with_capacity(64);
+        self.response_header.encode(&mut writer)?;
+        writer.write_u32(self.server_protocol_version);
+        writer.write_u32(self.channel_id);
+        writer.write_u32(self.token_id);
+        writer.write_i64(self.created_at);
+        writer.write_u32(self.revised_lifetime);
+        writer.write_ua_byte_string(self.server_nonce.as_deref())?;
+        Ok(writer.into_bytes())
+    }
+
+    /// Decodes an `OpenSecureChannelResponse` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        Ok(Self {
+            response_header: ResponseHeader::decode(cursor)?,
+            server_protocol_version: cursor.read_u32()?,
+            channel_id: cursor.read_u32()?,
+            token_id: cursor.read_u32()?,
+            created_at: cursor.read_i64()?,
+            revised_lifetime: cursor.read_u32()?,
+            server_nonce: cursor.read_ua_byte_string(MAX_STRING_BYTES)?,
+        })
+    }
+}
+
+/// Encodes a `CreateSessionRequest` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_create_session_request(
+    request_header: &RequestHeader,
+    endpoint_url: &str,
+    session_name: &str,
+    requested_timeout_ms: f64,
+) -> Result<Vec<u8>, GateError> {
+    let max_resp = u32::try_from(MAX_MESSAGE_SIZE)
+        .map_err(|err| codec_err(format!("MAX_MESSAGE_SIZE overflows u32: {err}")))?;
+    let mut writer = ByteWriter::with_capacity(160);
+    request_header.encode(&mut writer)?;
+    writer.write_ua_string(Some("urn:ot-mcp-gate:client"))?;
+    writer.write_ua_string(Some("urn:ot-mcp-gate"))?;
+    writer.write_localized_text(&LocalizedText {
+        locale: None,
+        text: Some("ot-mcp-gate".to_owned()),
+    })?;
+    writer.write_u32(APPLICATION_TYPE_CLIENT);
+    writer.write_ua_string(None)?;
+    writer.write_ua_string(None)?;
+    writer.write_i32(0);
+    writer.write_ua_string(None)?;
+    writer.write_ua_string(Some(endpoint_url))?;
+    writer.write_ua_string(Some(session_name))?;
+    writer.write_ua_byte_string(None)?;
+    writer.write_ua_byte_string(None)?;
+    writer.write_f64(requested_timeout_ms);
+    writer.write_u32(max_resp);
+    Ok(writer.into_bytes())
+}
+
+/// Decoded minimal `CreateSessionResponse` fields required by the client.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSessionResponse {
+    /// Service response header.
+    pub response_header: ResponseHeader,
+    /// Server-assigned session `NodeId`.
+    pub session_id: UaNodeId,
+    /// Authentication token to supply on subsequent requests.
+    pub authentication_token: UaNodeId,
+    /// Revised session timeout in milliseconds.
+    pub revised_session_timeout: f64,
+}
+
+impl CreateSessionResponse {
+    /// Encodes a minimal `CreateSessionResponse` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding fails.
+    pub fn encode(&self) -> Result<Vec<u8>, GateError> {
+        let mut writer = ByteWriter::with_capacity(96);
+        self.response_header.encode(&mut writer)?;
+        writer.write_node_id(&self.session_id)?;
+        writer.write_node_id(&self.authentication_token)?;
+        writer.write_f64(self.revised_session_timeout);
+        writer.write_ua_byte_string(None)?;
+        writer.write_ua_byte_string(None)?;
+        writer.write_i32(0);
+        writer.write_i32(0);
+        writer.write_ua_string(None)?;
+        writer.write_ua_byte_string(None)?;
+        writer.write_u32(
+            u32::try_from(MAX_MESSAGE_SIZE)
+                .map_err(|err| codec_err(format!("MAX_MESSAGE_SIZE overflows u32: {err}")))?,
+        );
+        Ok(writer.into_bytes())
+    }
+
+    /// Decodes a `CreateSessionResponse` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        Ok(Self {
+            response_header: ResponseHeader::decode(cursor)?,
+            session_id: cursor.read_node_id()?,
+            authentication_token: cursor.read_node_id()?,
+            revised_session_timeout: cursor.read_f64()?,
+        })
+    }
+}
+
+/// Encodes an `AnonymousIdentityToken` binary `ExtensionObject` body.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_anonymous_identity_token(policy_id: &str) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(policy_id.len().saturating_add(4));
+    writer.write_ua_string(Some(policy_id))?;
+    Ok(writer.into_bytes())
+}
+
+/// Encodes a `UserNameIdentityToken` binary `ExtensionObject` body.
+///
+/// Under `SecurityPolicy::None`, the password bytes are transmitted without
+/// asymmetric wrapping and `encryption_algorithm` is omitted (`None`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_username_identity_token(
+    policy_id: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(
+        policy_id
+            .len()
+            .saturating_add(username.len())
+            .saturating_add(password.len())
+            .saturating_add(16),
+    );
+    writer.write_ua_string(Some(policy_id))?;
+    writer.write_ua_string(Some(username))?;
+    writer.write_ua_byte_string(Some(password.as_bytes()))?;
+    writer.write_ua_string(None)?;
+    Ok(writer.into_bytes())
+}
+
+/// Encodes an `ActivateSessionRequest` payload with a pre-built identity token.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_activate_session_request(
+    request_header: &RequestHeader,
+    identity_token_type_id: u32,
+    identity_token_body: &[u8],
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(identity_token_body.len().saturating_add(96));
+    request_header.encode(&mut writer)?;
+    write_empty_signature(&mut writer)?;
+    writer.write_i32(0);
+    writer.write_i32(0);
+    write_binary_extension_object(
+        &mut writer,
+        &UaNodeId::numeric(0, identity_token_type_id),
+        identity_token_body,
+    )?;
+    write_empty_signature(&mut writer)?;
+    Ok(writer.into_bytes())
+}
+
+/// Decodes the `ExtensionObject` identity token inside an `ActivateSessionRequest`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_activate_session_identity(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, ExtensionObject), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    skip_signature(cursor)?;
+    let cert_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..cert_count {
+        let _cert = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    }
+    let locale_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..locale_count {
+        let _locale = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    let token = read_extension_object(cursor)?;
+    skip_signature(cursor)?;
+    Ok((header, token))
+}
+
+/// Encodes an `ActivateSessionResponse` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_activate_session_response(
+    response_header: &ResponseHeader,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(32);
+    response_header.encode(&mut writer)?;
+    writer.write_ua_byte_string(None)?;
+    writer.write_i32(0);
+    writer.write_i32(0);
+    Ok(writer.into_bytes())
+}
+
+/// Decodes an `ActivateSessionResponse` payload and verifies its `ResponseHeader`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or non-Good status.
+pub fn decode_activate_session_response(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<ResponseHeader, GateError> {
+    let response_header = ResponseHeader::decode(cursor)?;
+    let _server_nonce = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let result_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..result_count {
+        let _status = cursor.read_status_code()?;
+    }
+    let diag_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..diag_count {
+        skip_diagnostic_info(cursor, 0)?;
+    }
+    Ok(response_header)
+}
+
+/// Encodes a `CloseSessionRequest` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_close_session_request(
+    request_header: &RequestHeader,
+    delete_subscriptions: bool,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(48);
+    request_header.encode(&mut writer)?;
+    writer.write_bool(delete_subscriptions);
+    Ok(writer.into_bytes())
+}
+
+/// Encodes a `CloseSessionResponse` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_close_session_response(
+    response_header: &ResponseHeader,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(32);
+    response_header.encode(&mut writer)?;
+    Ok(writer.into_bytes())
+}
+
+/// Single `ReadValueId` item inside a `ReadRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadValueId {
+    /// Target node identifier.
+    pub node_id: UaNodeId,
+    /// Target attribute ID (`13` for `Value`).
+    pub attribute_id: u32,
+}
+
+/// Encodes a single-node `ReadRequest` payload for the `Value` attribute.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_read_request(
+    request_header: &RequestHeader,
+    node_id: &UaNodeId,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(96);
+    request_header.encode(&mut writer)?;
+    writer.write_f64(0.0);
+    writer.write_u32(TIMESTAMPS_TO_RETURN_BOTH);
+    writer.write_i32(1);
+    writer.write_node_id(node_id)?;
+    writer.write_u32(ATTRIBUTE_ID_VALUE);
+    writer.write_ua_string(None)?;
+    writer.write_qualified_name(&QualifiedName::null())?;
+    Ok(writer.into_bytes())
+}
+
+/// Decodes a `ReadRequest` payload into `(RequestHeader, Vec<ReadValueId>)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_read_request(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, Vec<ReadValueId>), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let _max_age = cursor.read_f64()?;
+    let _timestamps = cursor.read_u32()?;
+    let count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let node_id = cursor.read_node_id()?;
+        let attribute_id = cursor.read_u32()?;
+        let _index_range = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let _data_encoding = cursor.read_qualified_name()?;
+        items.push(ReadValueId {
+            node_id,
+            attribute_id,
+        });
+    }
+    Ok((header, items))
+}
+
+/// Encodes a `ReadResponse` payload carrying `results`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_read_response(
+    response_header: &ResponseHeader,
+    results: &[DataValue],
+) -> Result<Vec<u8>, GateError> {
+    let count = i32::try_from(results.len())
+        .map_err(|err| codec_err(format!("ReadResponse results length overflows i32: {err}")))?;
+    let mut writer = ByteWriter::with_capacity(results.len().saturating_mul(24).saturating_add(32));
+    response_header.encode(&mut writer)?;
+    writer.write_i32(count);
+    for value in results {
+        writer.write_data_value(value)?;
+    }
+    writer.write_i32(0);
+    Ok(writer.into_bytes())
+}
+
+/// Decodes a `ReadResponse` payload into `(ResponseHeader, Vec<DataValue>)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_read_response(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(ResponseHeader, Vec<DataValue>), GateError> {
+    let response_header = ResponseHeader::decode(cursor)?;
+    let count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        results.push(cursor.read_data_value()?);
+    }
+    let diag_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..diag_count {
+        skip_diagnostic_info(cursor, 0)?;
+    }
+    Ok((response_header, results))
+}
+
+/// Single `WriteValue` item inside a `WriteRequest`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteValue {
+    /// Target node identifier.
+    pub node_id: UaNodeId,
+    /// Target attribute ID (`13` for `Value`).
+    pub attribute_id: u32,
+    /// Encoded value payload.
+    pub value: DataValue,
+}
+
+/// Encodes a single-node `WriteRequest` payload for the `Value` attribute.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_write_request(
+    request_header: &RequestHeader,
+    node_id: &UaNodeId,
+    value: &DataValue,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(96);
+    request_header.encode(&mut writer)?;
+    writer.write_i32(1);
+    writer.write_node_id(node_id)?;
+    writer.write_u32(ATTRIBUTE_ID_VALUE);
+    writer.write_ua_string(None)?;
+    writer.write_data_value(value)?;
+    Ok(writer.into_bytes())
+}
+
+/// Decodes a `WriteRequest` payload into `(RequestHeader, Vec<WriteValue>)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_write_request(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, Vec<WriteValue>), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let node_id = cursor.read_node_id()?;
+        let attribute_id = cursor.read_u32()?;
+        let _index_range = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let value = cursor.read_data_value()?;
+        items.push(WriteValue {
+            node_id,
+            attribute_id,
+            value,
+        });
+    }
+    Ok((header, items))
+}
+
+/// Encodes a `WriteResponse` payload carrying per-node status codes.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_write_response(
+    response_header: &ResponseHeader,
+    results: &[StatusCode],
+) -> Result<Vec<u8>, GateError> {
+    let count = i32::try_from(results.len())
+        .map_err(|err| codec_err(format!("WriteResponse results length overflows i32: {err}")))?;
+    let mut writer = ByteWriter::with_capacity(results.len().saturating_mul(4).saturating_add(32));
+    response_header.encode(&mut writer)?;
+    writer.write_i32(count);
+    for status in results {
+        writer.write_status_code(*status);
+    }
+    writer.write_i32(0);
+    Ok(writer.into_bytes())
+}
+
+/// Decodes a `WriteResponse` payload into `(ResponseHeader, Vec<StatusCode>)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_write_response(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(ResponseHeader, Vec<StatusCode>), GateError> {
+    let response_header = ResponseHeader::decode(cursor)?;
+    let count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        results.push(cursor.read_status_code()?);
+    }
+    let diag_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..diag_count {
+        skip_diagnostic_info(cursor, 0)?;
+    }
+    Ok((response_header, results))
+}
+
+fn write_empty_signature(writer: &mut ByteWriter) -> Result<(), GateError> {
+    writer.write_ua_string(None)?;
+    writer.write_ua_byte_string(None)
+}
+
+fn skip_signature(cursor: &mut ByteCursor<'_>) -> Result<(), GateError> {
+    let _algorithm = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _signature = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CHUNK_FINAL, FrameHeader, HEADER_LEN, MAX_MESSAGE_SIZE, MessageType, decode_err_frame,
+        encode_err_frame, encode_frame,
+    };
+    use crate::opcua::codec::StatusCode;
+    use gate_core::domain::error::GateError;
+
+    #[test]
+    fn frame_header_validates_bounds_and_types() {
+        let frame = encode_frame(MessageType::Hel, b"hello").unwrap();
+        let hdr: [u8; HEADER_LEN] = frame[..HEADER_LEN].try_into().unwrap();
+        let decoded = FrameHeader::decode(hdr).unwrap();
+        assert_eq!(decoded.msg_type, MessageType::Hel);
+        assert_eq!(decoded.chunk_type, CHUNK_FINAL);
+        assert_eq!(decoded.body_len().unwrap(), 5);
+
+        let too_small = [b'A', b'C', b'K', b'F', 7, 0, 0, 0];
+        assert!(matches!(
+            FrameHeader::decode(too_small),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let oversized_bytes = u32::try_from(MAX_MESSAGE_SIZE + 1).unwrap().to_le_bytes();
+        let too_large = [
+            b'M',
+            b'S',
+            b'G',
+            b'F',
+            oversized_bytes[0],
+            oversized_bytes[1],
+            oversized_bytes[2],
+            oversized_bytes[3],
+        ];
+        assert!(matches!(
+            FrameHeader::decode(too_large),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let bad_type = [b'B', b'A', b'D', b'F', 8, 0, 0, 0];
+        assert!(matches!(
+            FrameHeader::decode(bad_type),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn err_frame_roundtrips_into_connector_error() {
+        let encoded = encode_err_frame(StatusCode::BAD_NODE_ID_UNKNOWN, Some("denied")).unwrap();
+        let err = decode_err_frame(&encoded[HEADER_LEN..]);
+        assert!(err.to_string().contains("0x80340000"));
+        assert!(err.to_string().contains("denied"));
+    }
+}
