@@ -1,189 +1,209 @@
 //! Integration tests for Web UI Host DNS-rebinding, CSRF, and authentication middleware.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
-use gate_core::domain::circuit_breaker::MonotonicMillis;
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, ClientMetadata, HitlRequest, NewHitlRequest};
-use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-use gate_core::domain::tag::{TagName, TagValue, ValueBounds};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::inbound::{
-    ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
-    RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
-    WriteTagRequest,
-};
-use gate_core::ports::ot_connector::ReadOutcome;
-use gate_inbound::web_ui::{
-    AuditChainStatus, AuditLogQuery, AuditTailSnapshot, PolicyYamlCodec, WebUiConfig,
-    WebUiEventHub, WebUiServices, build_web_ui_router,
-};
-use http::{Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use serde_json::Value;
-use tower::ServiceExt;
+    use bytes::Bytes;
+    use gate_core::domain::circuit_breaker::MonotonicMillis;
+    use gate_core::domain::error::GateError;
+    use gate_core::domain::hitl::{ApprovalId, ClientMetadata, HitlRequest, NewHitlRequest};
+    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
+    use gate_core::domain::tag::{TagName, TagValue, ValueBounds};
+    use gate_core::ports::future::BoxFuture;
+    use gate_core::ports::inbound::{
+        ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
+        RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
+        WriteTagRequest,
+    };
+    use gate_core::ports::ot_connector::ReadOutcome;
+    use gate_inbound::web_ui::{
+        AuditChainStatus, AuditLogQuery, AuditTailSnapshot, PolicyYamlCodec, WebUiConfig,
+        WebUiEventHub, WebUiServices, build_web_ui_router,
+    };
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use serde_json::Value;
+    use tower::ServiceExt;
 
-struct CountingGate {
-    mutations: AtomicUsize,
-}
+    struct CountingGate {
+        mutations: AtomicUsize,
+    }
 
-impl CountingGate {
-    fn new() -> Self {
-        Self {
-            mutations: AtomicUsize::new(0),
+    impl CountingGate {
+        fn new() -> Self {
+            Self {
+                mutations: AtomicUsize::new(0),
+            }
+        }
+
+        fn mutation_count(&self) -> usize {
+            self.mutations.load(Ordering::SeqCst)
         }
     }
 
-    fn mutation_count(&self) -> usize {
-        self.mutations.load(Ordering::SeqCst)
-    }
-}
+    impl GateInbound for CountingGate {
+        fn list_assets(
+            &self,
+            _prefix: Option<Isa95Prefix>,
+        ) -> BoxFuture<'_, Result<Vec<AssetSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-impl GateInbound for CountingGate {
-    fn list_assets(
-        &self,
-        _prefix: Option<Isa95Prefix>,
-    ) -> BoxFuture<'_, Result<Vec<AssetSummary>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn list_tags(
+            &self,
+            _asset_path: Isa95Path,
+        ) -> BoxFuture<'_, Result<Vec<TagSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn list_tags(
-        &self,
-        _asset_path: Isa95Path,
-    ) -> BoxFuture<'_, Result<Vec<TagSummary>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn read_tag(&self, _request: ReadTagRequest) -> BoxFuture<'_, Result<ReadOutcome, GateError>> {
-        Box::pin(async {
-            Err(GateError::UnknownAsset {
-                path: "a/b".to_owned(),
+        fn read_tag(
+            &self,
+            _request: ReadTagRequest,
+        ) -> BoxFuture<'_, Result<ReadOutcome, GateError>> {
+            Box::pin(async {
+                Err(GateError::UnknownAsset {
+                    path: "a/b".to_owned(),
+                })
             })
-        })
-    }
+        }
 
-    fn read_tags(
-        &self,
-        _request: ReadTagsRequest,
-    ) -> BoxFuture<'_, Result<Vec<ReadTagItem>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn read_tags(
+            &self,
+            _request: ReadTagsRequest,
+        ) -> BoxFuture<'_, Result<Vec<ReadTagItem>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn write_tag(
-        &self,
-        _request: WriteTagRequest,
-    ) -> BoxFuture<'_, Result<WriteTagOutcome, GateError>> {
-        Box::pin(async { Err(GateError::ReadOnlyMode) })
-    }
+        fn write_tag(
+            &self,
+            _request: WriteTagRequest,
+        ) -> BoxFuture<'_, Result<WriteTagOutcome, GateError>> {
+            Box::pin(async { Err(GateError::ReadOnlyMode) })
+        }
 
-    fn get_approval_status(
-        &self,
-        approval_id: ApprovalId,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        Box::pin(async move {
-            Err(GateError::ApprovalNotFound {
-                approval_id: approval_id.as_str().to_owned(),
+        fn get_approval_status(
+            &self,
+            approval_id: ApprovalId,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: approval_id.as_str().to_owned(),
+                })
             })
-        })
-    }
+        }
 
-    fn list_pending_approvals(&self) -> BoxFuture<'_, Result<Vec<HitlRequest>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn list_pending_approvals(&self) -> BoxFuture<'_, Result<Vec<HitlRequest>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn approve_write(
-        &self,
-        request: ApproveWriteRequest,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            let mut rec = HitlRequest::new(NewHitlRequest {
-                id: request.approval_id,
-                client: ClientMetadata {
-                    client_id: "c".to_owned(),
-                },
-                asset_path: Isa95Path::parse("acme/plant1").unwrap(),
-                tag_name: TagName::parse("sp").unwrap(),
-                node: "sim:sp".to_owned(),
-                proposed_value: TagValue::Bool(true),
-                bounds: ValueBounds::default(),
-                reason: None,
-                created_at_utc_ms: 1,
-                created_at_mono: MonotonicMillis::new(1),
-                expires_at_utc_ms: 100_000,
-                expires_at_mono: MonotonicMillis::new(100_000),
-            });
-            rec.approve(
-                request.operator_id,
-                request.note,
-                MonotonicMillis::new(2),
-                2,
-            )?;
-            Ok(rec)
-        })
-    }
-
-    fn reject_write(
-        &self,
-        request: RejectWriteRequest,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            Err(GateError::ApprovalNotFound {
-                approval_id: request.approval_id.as_str().to_owned(),
+        fn approve_write(
+            &self,
+            request: ApproveWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let mut rec = HitlRequest::new(NewHitlRequest {
+                    id: request.approval_id,
+                    client: ClientMetadata {
+                        client_id: "c".to_owned(),
+                    },
+                    asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+                    tag_name: TagName::parse("sp").unwrap(),
+                    node: "sim:sp".to_owned(),
+                    proposed_value: TagValue::Bool(true),
+                    bounds: ValueBounds::default(),
+                    reason: None,
+                    created_at_utc_ms: 1,
+                    created_at_mono: MonotonicMillis::new(1),
+                    expires_at_utc_ms: 100_000,
+                    expires_at_mono: MonotonicMillis::new(100_000),
+                });
+                rec.approve(
+                    request.operator_id,
+                    request.note,
+                    MonotonicMillis::new(2),
+                    2,
+                )?;
+                Ok(rec)
             })
-        })
+        }
+
+        fn reject_write(
+            &self,
+            request: RejectWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: request.approval_id.as_str().to_owned(),
+                })
+            })
+        }
+
+        fn update_policy(
+            &self,
+            request: UpdatePolicyRequest,
+        ) -> BoxFuture<'_, Result<Policy, GateError>> {
+            let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(request.policy) })
+        }
+
+        fn set_policy_mode(
+            &self,
+            request: SetPolicyModeRequest,
+        ) -> BoxFuture<'_, Result<PolicyMode, GateError>> {
+            let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(request.mode) })
+        }
+
+        fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
+            Box::pin(async { Ok(Policy::default()) })
+        }
+
+        fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
     }
 
-    fn update_policy(
-        &self,
-        request: UpdatePolicyRequest,
-    ) -> BoxFuture<'_, Result<Policy, GateError>> {
-        let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok(request.policy) })
+    struct DummyCodec;
+
+    impl PolicyYamlCodec for DummyCodec {
+        fn parse_yaml(&self, _raw: &str) -> Result<Policy, GateError> {
+            Ok(Policy::default())
+        }
+
+        fn serialize_yaml(&self, _policy: &Policy) -> Result<String, GateError> {
+            Ok("default_mode: read_only\n".to_owned())
+        }
     }
 
-    fn set_policy_mode(
-        &self,
-        request: SetPolicyModeRequest,
-    ) -> BoxFuture<'_, Result<PolicyMode, GateError>> {
-        let _ = self.mutations.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok(request.mode) })
-    }
+    struct DummyAudit;
 
-    fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
-        Box::pin(async { Ok(Policy::default()) })
-    }
+    impl AuditLogQuery for DummyAudit {
+        fn tail(&self, _limit: usize) -> BoxFuture<'_, Result<AuditTailSnapshot, GateError>> {
+            Box::pin(async {
+                Ok(AuditTailSnapshot {
+                    entries: Vec::new(),
+                    chain: AuditChainStatus {
+                        verified: true,
+                        verified_entries: 0,
+                        last_seq: 0,
+                        last_entry_hash: "0".repeat(64),
+                        failing_seq: None,
+                        failing_line: None,
+                        error: None,
+                    },
+                })
+            })
+        }
 
-    fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-}
-
-struct DummyCodec;
-
-impl PolicyYamlCodec for DummyCodec {
-    fn parse_yaml(&self, _raw: &str) -> Result<Policy, GateError> {
-        Ok(Policy::default())
-    }
-
-    fn serialize_yaml(&self, _policy: &Policy) -> Result<String, GateError> {
-        Ok("default_mode: read_only\n".to_owned())
-    }
-}
-
-struct DummyAudit;
-
-impl AuditLogQuery for DummyAudit {
-    fn tail(&self, _limit: usize) -> BoxFuture<'_, Result<AuditTailSnapshot, GateError>> {
-        Box::pin(async {
-            Ok(AuditTailSnapshot {
-                entries: Vec::new(),
-                chain: AuditChainStatus {
+        fn verify_chain(&self) -> BoxFuture<'_, Result<AuditChainStatus, GateError>> {
+            Box::pin(async {
+                Ok(AuditChainStatus {
                     verified: true,
                     verified_entries: 0,
                     last_seq: 0,
@@ -191,48 +211,29 @@ impl AuditLogQuery for DummyAudit {
                     failing_seq: None,
                     failing_line: None,
                     error: None,
-                },
+                })
             })
-        })
+        }
     }
 
-    fn verify_chain(&self) -> BoxFuture<'_, Result<AuditChainStatus, GateError>> {
-        Box::pin(async {
-            Ok(AuditChainStatus {
-                verified: true,
-                verified_entries: 0,
-                last_seq: 0,
-                last_entry_hash: "0".repeat(64),
-                failing_seq: None,
-                failing_line: None,
-                error: None,
-            })
-        })
+    fn services_with(gate: Arc<CountingGate>) -> WebUiServices {
+        WebUiServices {
+            gate,
+            yaml_codec: Arc::new(DummyCodec),
+            audit_query: Arc::new(DummyAudit),
+            event_hub: Arc::new(WebUiEventHub::default()),
+        }
     }
-}
 
-fn services_with(gate: Arc<CountingGate>) -> WebUiServices {
-    WebUiServices {
-        gate,
-        yaml_codec: Arc::new(DummyCodec),
-        audit_query: Arc::new(DummyAudit),
-        event_hub: Arc::new(WebUiEventHub::default()),
+    async fn response_json<B>(resp: Response<B>) -> (StatusCode, Value)
+    where
+        B: BodyExt,
+        B::Error: std::fmt::Debug,
+    {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
     }
-}
-
-async fn response_json<B>(resp: Response<B>) -> (StatusCode, Value)
-where
-    B: BodyExt,
-    B::Error: std::fmt::Debug,
-{
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[tokio::test]
     async fn host_guard_blocks_dns_rebinding_across_all_routes_and_allows_loopback_aliases() {

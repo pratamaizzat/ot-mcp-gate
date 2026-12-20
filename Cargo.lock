@@ -315,16 +315,19 @@ name = "gate-inbound"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "futures-core",
  "gate-core",
  "getrandom 0.3.4",
  "http",
+ "http-body-util",
  "rust-embed",
  "serde",
  "serde_json",
  "subtle",
  "tokio",
  "tokio-stream",
+ "tower",
 ]
 
 [[package]]
@@ -577,20 +580,15 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "gate-core",
- "gate-inbound",
  "gate-outbound",
- "http",
- "http-body-util",
  "proptest",
  "rumqttc",
  "rustls",
  "rustls-pki-types",
- "serde_json",
  "tempfile",
  "tokio",
  "tokio-modbus",
  "tokio-rustls",
- "tower",
 ]
 
 [[package]]

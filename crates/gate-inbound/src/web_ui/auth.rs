@@ -260,14 +260,6 @@ fn origin_matches_host(raw_origin: &str, validated_host_lower: &str) -> bool {
     else {
         return false;
     };
-    if after_scheme.is_empty()
-        || after_scheme.contains('/')
-        || after_scheme.contains('?')
-        || after_scheme.contains('#')
-        || after_scheme.contains('@')
-    {
-        return false;
-    }
     after_scheme.to_ascii_lowercase() == validated_host_lower
 }
 
@@ -467,6 +459,12 @@ mod tests {
         assert!(parse_host_authority("127.0.0.1:abc").is_none());
         assert!(parse_host_authority("::1:8787").is_none());
         assert!(parse_host_authority("127.0.0.1:8787/path").is_none());
+        assert!(parse_host_authority("127.0.0.1:8787?a").is_none());
+        assert!(parse_host_authority("127.0.0.1:8787#frag").is_none());
+        assert!(parse_host_authority("user@127.0.0.1:8787").is_none());
+        assert!(parse_host_authority("127.0.0.1 :8787").is_none());
+        assert!(parse_host_authority("127.0.0.1\x07:8787").is_none());
+        assert!(parse_host_authority(":8787").is_none());
         assert!(origin_matches_host(
             "http://127.0.0.1:8787",
             "127.0.0.1:8787"
@@ -479,8 +477,21 @@ mod tests {
             "ftp://127.0.0.1:8787",
             "127.0.0.1:8787"
         ));
+        assert!(!origin_matches_host("http://", "127.0.0.1:8787"));
         assert!(!origin_matches_host(
             "http://127.0.0.1:8787/",
+            "127.0.0.1:8787"
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:8787?x",
+            "127.0.0.1:8787"
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:8787#x",
+            "127.0.0.1:8787"
+        ));
+        assert!(!origin_matches_host(
+            "http://user@127.0.0.1:8787",
             "127.0.0.1:8787"
         ));
         assert!(!origin_matches_host("http://evil.test", "127.0.0.1:8787"));

@@ -1,149 +1,169 @@
 //! Integration tests for embedded Web UI static assets and listener startup guards.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Arc;
 
-use bytes::Bytes;
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, HitlRequest};
-use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::inbound::{
-    ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
-    RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
-    WriteTagRequest,
-};
-use gate_core::ports::ot_connector::ReadOutcome;
-use gate_inbound::web_ui::{
-    AuditChainStatus, AuditLogQuery, AuditTailSnapshot, PolicyYamlCodec, WebUiConfig, WebUiError,
-    WebUiEventHub, WebUiServices, bind_and_serve, build_web_ui_router,
-};
-use http::{Request, StatusCode, header};
-use http_body_util::{BodyExt, Empty};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tower::ServiceExt;
+    use bytes::Bytes;
+    use gate_core::domain::error::GateError;
+    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
+    use gate_core::ports::future::BoxFuture;
+    use gate_core::ports::inbound::{
+        ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
+        RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
+        WriteTagRequest,
+    };
+    use gate_core::ports::ot_connector::ReadOutcome;
+    use gate_inbound::web_ui::{
+        AuditChainStatus, AuditLogQuery, AuditTailSnapshot, PolicyYamlCodec, WebUiConfig,
+        WebUiError, WebUiEventHub, WebUiServices, bind_and_serve, build_web_ui_router,
+    };
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt, Empty};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
 
-struct StubGate;
+    struct StubGate;
 
-impl GateInbound for StubGate {
-    fn list_assets(
-        &self,
-        _prefix: Option<Isa95Prefix>,
-    ) -> BoxFuture<'_, Result<Vec<AssetSummary>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+    impl GateInbound for StubGate {
+        fn list_assets(
+            &self,
+            _prefix: Option<Isa95Prefix>,
+        ) -> BoxFuture<'_, Result<Vec<AssetSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn list_tags(
-        &self,
-        _asset_path: Isa95Path,
-    ) -> BoxFuture<'_, Result<Vec<TagSummary>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn list_tags(
+            &self,
+            _asset_path: Isa95Path,
+        ) -> BoxFuture<'_, Result<Vec<TagSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn read_tag(&self, _request: ReadTagRequest) -> BoxFuture<'_, Result<ReadOutcome, GateError>> {
-        Box::pin(async {
-            Err(GateError::UnknownAsset {
-                path: "none/none".to_owned(),
+        fn read_tag(
+            &self,
+            _request: ReadTagRequest,
+        ) -> BoxFuture<'_, Result<ReadOutcome, GateError>> {
+            Box::pin(async {
+                Err(GateError::UnknownAsset {
+                    path: "none/none".to_owned(),
+                })
             })
-        })
-    }
+        }
 
-    fn read_tags(
-        &self,
-        _request: ReadTagsRequest,
-    ) -> BoxFuture<'_, Result<Vec<ReadTagItem>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn read_tags(
+            &self,
+            _request: ReadTagsRequest,
+        ) -> BoxFuture<'_, Result<Vec<ReadTagItem>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn write_tag(
-        &self,
-        _request: WriteTagRequest,
-    ) -> BoxFuture<'_, Result<WriteTagOutcome, GateError>> {
-        Box::pin(async { Err(GateError::ReadOnlyMode) })
-    }
+        fn write_tag(
+            &self,
+            _request: WriteTagRequest,
+        ) -> BoxFuture<'_, Result<WriteTagOutcome, GateError>> {
+            Box::pin(async { Err(GateError::ReadOnlyMode) })
+        }
 
-    fn get_approval_status(
-        &self,
-        approval_id: ApprovalId,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        Box::pin(async move {
-            Err(GateError::ApprovalNotFound {
-                approval_id: approval_id.as_str().to_owned(),
+        fn get_approval_status(
+            &self,
+            approval_id: ApprovalId,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: approval_id.as_str().to_owned(),
+                })
             })
-        })
-    }
+        }
 
-    fn list_pending_approvals(&self) -> BoxFuture<'_, Result<Vec<HitlRequest>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
+        fn list_pending_approvals(&self) -> BoxFuture<'_, Result<Vec<HitlRequest>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
 
-    fn approve_write(
-        &self,
-        request: ApproveWriteRequest,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        Box::pin(async move {
-            Err(GateError::ApprovalNotFound {
-                approval_id: request.approval_id.as_str().to_owned(),
+        fn approve_write(
+            &self,
+            request: ApproveWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: request.approval_id.as_str().to_owned(),
+                })
             })
-        })
-    }
+        }
 
-    fn reject_write(
-        &self,
-        request: RejectWriteRequest,
-    ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
-        Box::pin(async move {
-            Err(GateError::ApprovalNotFound {
-                approval_id: request.approval_id.as_str().to_owned(),
+        fn reject_write(
+            &self,
+            request: RejectWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: request.approval_id.as_str().to_owned(),
+                })
             })
-        })
+        }
+
+        fn update_policy(
+            &self,
+            request: UpdatePolicyRequest,
+        ) -> BoxFuture<'_, Result<Policy, GateError>> {
+            Box::pin(async move { Ok(request.policy) })
+        }
+
+        fn set_policy_mode(
+            &self,
+            request: SetPolicyModeRequest,
+        ) -> BoxFuture<'_, Result<PolicyMode, GateError>> {
+            Box::pin(async move { Ok(request.mode) })
+        }
+
+        fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
+            Box::pin(async { Ok(Policy::default()) })
+        }
+
+        fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
     }
 
-    fn update_policy(
-        &self,
-        request: UpdatePolicyRequest,
-    ) -> BoxFuture<'_, Result<Policy, GateError>> {
-        Box::pin(async move { Ok(request.policy) })
+    struct StubYamlCodec;
+
+    impl PolicyYamlCodec for StubYamlCodec {
+        fn parse_yaml(&self, _raw: &str) -> Result<Policy, GateError> {
+            Ok(Policy::default())
+        }
+
+        fn serialize_yaml(&self, _policy: &Policy) -> Result<String, GateError> {
+            Ok("default_mode: read_only\nassets: []\n".to_owned())
+        }
     }
 
-    fn set_policy_mode(
-        &self,
-        request: SetPolicyModeRequest,
-    ) -> BoxFuture<'_, Result<PolicyMode, GateError>> {
-        Box::pin(async move { Ok(request.mode) })
-    }
+    struct StubAuditQuery;
 
-    fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
-        Box::pin(async { Ok(Policy::default()) })
-    }
+    impl AuditLogQuery for StubAuditQuery {
+        fn tail(&self, _limit: usize) -> BoxFuture<'_, Result<AuditTailSnapshot, GateError>> {
+            Box::pin(async {
+                Ok(AuditTailSnapshot {
+                    entries: Vec::new(),
+                    chain: AuditChainStatus {
+                        verified: true,
+                        verified_entries: 0,
+                        last_seq: 0,
+                        last_entry_hash: "0".repeat(64),
+                        failing_seq: None,
+                        failing_line: None,
+                        error: None,
+                    },
+                })
+            })
+        }
 
-    fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-}
-
-struct StubYamlCodec;
-
-impl PolicyYamlCodec for StubYamlCodec {
-    fn parse_yaml(&self, _raw: &str) -> Result<Policy, GateError> {
-        Ok(Policy::default())
-    }
-
-    fn serialize_yaml(&self, _policy: &Policy) -> Result<String, GateError> {
-        Ok("default_mode: read_only\nassets: []\n".to_owned())
-    }
-}
-
-struct StubAuditQuery;
-
-impl AuditLogQuery for StubAuditQuery {
-    fn tail(&self, _limit: usize) -> BoxFuture<'_, Result<AuditTailSnapshot, GateError>> {
-        Box::pin(async {
-            Ok(AuditTailSnapshot {
-                entries: Vec::new(),
-                chain: AuditChainStatus {
+        fn verify_chain(&self) -> BoxFuture<'_, Result<AuditChainStatus, GateError>> {
+            Box::pin(async {
+                Ok(AuditChainStatus {
                     verified: true,
                     verified_entries: 0,
                     last_seq: 0,
@@ -151,47 +171,28 @@ impl AuditLogQuery for StubAuditQuery {
                     failing_seq: None,
                     failing_line: None,
                     error: None,
-                },
+                })
             })
-        })
+        }
     }
 
-    fn verify_chain(&self) -> BoxFuture<'_, Result<AuditChainStatus, GateError>> {
-        Box::pin(async {
-            Ok(AuditChainStatus {
-                verified: true,
-                verified_entries: 0,
-                last_seq: 0,
-                last_entry_hash: "0".repeat(64),
-                failing_seq: None,
-                failing_line: None,
-                error: None,
-            })
-        })
+    fn stub_services() -> WebUiServices {
+        WebUiServices {
+            gate: Arc::new(StubGate),
+            yaml_codec: Arc::new(StubYamlCodec),
+            audit_query: Arc::new(StubAuditQuery),
+            event_hub: Arc::new(WebUiEventHub::default()),
+        }
     }
-}
 
-fn stub_services() -> WebUiServices {
-    WebUiServices {
-        gate: Arc::new(StubGate),
-        yaml_codec: Arc::new(StubYamlCodec),
-        audit_query: Arc::new(StubAuditQuery),
-        event_hub: Arc::new(WebUiEventHub::default()),
+    fn get_req(path: &str, host: &str) -> Request<Empty<Bytes>> {
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(header::HOST, host)
+            .body(Empty::new())
+            .unwrap()
     }
-}
-
-fn get_req(path: &str, host: &str) -> Request<Empty<Bytes>> {
-    Request::builder()
-        .method("GET")
-        .uri(path)
-        .header(header::HOST, host)
-        .body(Empty::new())
-        .unwrap()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[tokio::test]
     async fn serves_strictly_three_offline_assets_with_exact_mime_types() {
@@ -285,7 +286,12 @@ mod tests {
                 ..WebUiConfig::default()
             };
             assert!(matches!(
-                bind_and_serve(cfg, stub_services()).await,
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    bind_and_serve(cfg, stub_services()),
+                )
+                .await
+                .expect("non-loopback bind without token must fail immediately"),
                 Err(WebUiError::NonLoopbackAuthRequired)
             ));
 
@@ -295,7 +301,12 @@ mod tests {
                 ..WebUiConfig::default()
             };
             assert!(matches!(
-                bind_and_serve(blank_cfg, stub_services()).await,
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    bind_and_serve(blank_cfg, stub_services()),
+                )
+                .await
+                .expect("non-loopback bind with blank token must fail immediately"),
                 Err(WebUiError::NonLoopbackAuthRequired)
             ));
         }

@@ -511,6 +511,10 @@ mod tests {
                 ERR_METHOD_NOT_FOUND,
             ),
         ];
+        assert_eq!(ERR_PARSE_ERROR, -32700);
+        assert_eq!(ERR_INVALID_REQUEST, -32600);
+        assert_eq!(ERR_METHOD_NOT_FOUND, -32601);
+        assert_eq!(ERR_INVALID_PARAMS, -32602);
         for (payload, expected_code) in cases {
             let out = dispatch_message(payload, Arc::clone(&gate), "0.1.0", "c").await;
             assert_eq!(out.response.unwrap()["error"]["code"], expected_code);

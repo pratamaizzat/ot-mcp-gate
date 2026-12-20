@@ -95,7 +95,121 @@ fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::trim_ascii_whitespace;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    use gate_core::domain::error::GateError;
+    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
+    use gate_core::ports::future::BoxFuture;
+    use gate_core::ports::inbound::{
+        ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
+        RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
+        WriteTagRequest,
+    };
+    use gate_core::ports::ot_connector::ReadOutcome;
+
+    use super::{serve_stdio, trim_ascii_whitespace};
+
+    struct DummyGate;
+
+    impl GateInbound for DummyGate {
+        fn list_assets(
+            &self,
+            _prefix: Option<Isa95Prefix>,
+        ) -> BoxFuture<'_, Result<Vec<AssetSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_tags(
+            &self,
+            _asset_path: Isa95Path,
+        ) -> BoxFuture<'_, Result<Vec<TagSummary>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_tag(
+            &self,
+            _request: ReadTagRequest,
+        ) -> BoxFuture<'_, Result<ReadOutcome, GateError>> {
+            Box::pin(async { Err(GateError::ReadOnlyMode) })
+        }
+
+        fn read_tags(
+            &self,
+            _request: ReadTagsRequest,
+        ) -> BoxFuture<'_, Result<Vec<ReadTagItem>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn write_tag(
+            &self,
+            _request: WriteTagRequest,
+        ) -> BoxFuture<'_, Result<WriteTagOutcome, GateError>> {
+            Box::pin(async { Err(GateError::ReadOnlyMode) })
+        }
+
+        fn get_approval_status(
+            &self,
+            approval_id: ApprovalId,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: approval_id.as_str().to_owned(),
+                })
+            })
+        }
+
+        fn list_pending_approvals(&self) -> BoxFuture<'_, Result<Vec<HitlRequest>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn approve_write(
+            &self,
+            request: ApproveWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: request.approval_id.as_str().to_owned(),
+                })
+            })
+        }
+
+        fn reject_write(
+            &self,
+            request: RejectWriteRequest,
+        ) -> BoxFuture<'_, Result<HitlRequest, GateError>> {
+            Box::pin(async move {
+                Err(GateError::ApprovalNotFound {
+                    approval_id: request.approval_id.as_str().to_owned(),
+                })
+            })
+        }
+
+        fn update_policy(
+            &self,
+            request: UpdatePolicyRequest,
+        ) -> BoxFuture<'_, Result<Policy, GateError>> {
+            Box::pin(async move { Ok(request.policy) })
+        }
+
+        fn set_policy_mode(
+            &self,
+            request: SetPolicyModeRequest,
+        ) -> BoxFuture<'_, Result<PolicyMode, GateError>> {
+            Box::pin(async move { Ok(request.mode) })
+        }
+
+        fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
+            Box::pin(async { Ok(Policy::default()) })
+        }
+
+        fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
 
     #[test]
     fn trim_ascii_whitespace_handles_empty_and_padded_slices() {
@@ -103,5 +217,39 @@ mod tests {
         assert_eq!(trim_ascii_whitespace(b"  \t\r\n "), b"");
         assert_eq!(trim_ascii_whitespace(b"  {\"a\":1}\r\n"), b"{\"a\":1}");
         assert_eq!(trim_ascii_whitespace(b"x"), b"x");
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_roundtrips_ping_over_process_stdio() {
+        if std::env::var_os("GATE_INBOUND_STDIO_CHILD").is_some() {
+            serve_stdio(Arc::new(DummyGate)).await.unwrap();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "mcp::stdio::tests::serve_stdio_roundtrips_ping_over_process_stdio",
+                "--nocapture",
+            ])
+            .env("GATE_INBOUND_STDIO_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+            .unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let parsed = stdout
+            .lines()
+            .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .expect("child stdout must contain JSON-RPC ping response");
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["result"], serde_json::json!({}));
     }
 }

@@ -170,13 +170,25 @@ mod tests {
 
         let sent = WebUiSseEvent::HitlRequested("{\"approval_id\":\"req-1\"}".to_owned());
         hub.publish(sent.clone());
-        assert_eq!(rx_a.recv().await.unwrap(), sent);
-        assert_eq!(rx_b.recv().await.unwrap(), sent);
+        let received_a = tokio::time::timeout(std::time::Duration::from_millis(250), rx_a.recv())
+            .await
+            .expect("subscriber A should receive published event promptly")
+            .unwrap();
+        let received_b = tokio::time::timeout(std::time::Duration::from_millis(250), rx_b.recv())
+            .await
+            .expect("subscriber B should receive published event promptly")
+            .unwrap();
+        assert_eq!(received_a, sent);
+        assert_eq!(received_b, sent);
 
         let zero_hub = WebUiEventHub::new(0);
         let mut rx = zero_hub.subscribe();
         let evt = WebUiSseEvent::PolicyModeChanged("{\"mode\":\"hitl_writes\"}".to_owned());
         zero_hub.publish(evt.clone());
-        assert_eq!(rx.recv().await.unwrap(), evt);
+        let received_zero = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
+            .await
+            .expect("zero-capacity hub should clamp to 1 and deliver promptly")
+            .unwrap();
+        assert_eq!(received_zero, evt);
     }
 }

@@ -772,4 +772,40 @@ mod tests {
             assert_eq!(gate_error_code(&err), expected);
         }
     }
+
+    #[test]
+    fn value_bounds_and_tag_summary_json_emit_all_fields() {
+        use gate_core::domain::policy::{ApprovalMode, TagAccess, TagSummary};
+        use gate_core::domain::tag::{DataType, TagName, ValueBounds};
+
+        let bounds = ValueBounds {
+            min: Some(1.0),
+            max: Some(10.0),
+            allowed_values: Some(vec![TagValue::Int64(5)]),
+            max_string_len: Some(12),
+        };
+        let bounds_json = super::value_bounds_json(&bounds);
+        assert_eq!(bounds_json["min"], 1.0);
+        assert_eq!(bounds_json["max"], 10.0);
+        assert_eq!(bounds_json["allowed_values"], json!([5]));
+        assert_eq!(bounds_json["max_string_len"], 12);
+
+        let tag = TagSummary {
+            name: TagName::parse("sp_temp").unwrap(),
+            node: "ns=2;s=SP".to_owned(),
+            data_type: DataType::Float64,
+            access: TagAccess::Write,
+            approval: ApprovalMode::HitlRequired,
+            units: Some("C".to_owned()),
+            bounds,
+        };
+        let tag_json = super::tag_summary_json(&tag);
+        assert_eq!(tag_json["name"], "sp_temp");
+        assert_eq!(tag_json["node"], "ns=2;s=SP");
+        assert_eq!(tag_json["data_type"], "float64");
+        assert_eq!(tag_json["access"], "write");
+        assert_eq!(tag_json["approval"], "hitl_required");
+        assert_eq!(tag_json["units"], "C");
+        assert_eq!(tag_json["bounds"], bounds_json);
+    }
 }

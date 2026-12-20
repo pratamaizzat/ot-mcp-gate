@@ -258,6 +258,22 @@ mod tests {
     use super::{encode_hex_lower, generate_session_id, is_authorized};
 
     #[test]
+    fn keep_alive_stream_stays_pending() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        use futures_core::Stream;
+
+        let mut stream = super::KeepAliveStream;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+    }
+
+    #[test]
     fn hex_encoding_and_session_id_format() {
         assert_eq!(encode_hex_lower(&[0x00, 0x0f, 0xab, 0xff]), "000fabff");
         let id = generate_session_id().unwrap();

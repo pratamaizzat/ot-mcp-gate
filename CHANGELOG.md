@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Sped up CI `Mutation Testing (PR Diff)` by sharding across a 4-way matrix (`--sharding round-robin`) with `--jobs 2` and `--test-tool=nextest`, preserving the required `Mutation Testing (PR Diff)` check name via an aggregator job, and colocated inbound integration tests under `crates/gate-inbound/tests/` so `cargo-mutants` executes them on every `gate-inbound` mutant.
 - Tightened `deny.toml` (`[bans].deny`) to explicitly ban `openssl` and `openssl-sys`, enforcing pure-Rust TLS (`rustls` + `ring`) across all configured targets.
 - Hardened lint and guardrail enforcement: replaced blanket `clippy::nursery` with cherry-picked high-signal nursery lints (`fallible_impl_from`, `significant_drop_in_scrutinee`, `future_not_send`, etc.), added `print_stdout`, `print_stderr`, `missing_docs`, and `exit = "forbid"`, hardened `.github/scripts/check_architecture.py` and `.github/scripts/check_test_integrity.py` against bypass vectors, and updated `.github/CODEOWNERS`.
 

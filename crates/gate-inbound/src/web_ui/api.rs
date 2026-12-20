@@ -1265,7 +1265,13 @@ mod tests {
         assert!(matches_audit_search(&entry, Some("shift-lead")));
         assert!(matches_audit_search(&entry, Some("plant1")));
         assert!(matches_audit_search(&entry, Some("deadbeef")));
+        assert!(matches_audit_search(&entry, Some("hitl_approved")));
+        assert!(matches_audit_search(&entry, Some("allow")));
+        assert!(matches_audit_search(&entry, Some("ramp")));
         assert!(!matches_audit_search(&entry, Some("missing")));
+        assert!(super::matches_audit_category(&entry, None));
+        assert!(super::matches_audit_category(&entry, Some("HITL")));
+        assert!(!super::matches_audit_category(&entry, Some("DENY")));
     }
 
     #[test]
