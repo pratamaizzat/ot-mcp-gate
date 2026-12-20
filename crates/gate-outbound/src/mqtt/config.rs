@@ -199,6 +199,12 @@ pub fn parse_mqtt_endpoint(endpoint: &EndpointUri) -> Result<(bool, String, u16)
             .ok_or_else(|| GateError::InvalidEndpointUri {
                 reason: format!("endpoint `{endpoint}` does not start with `{prefix}`"),
             })?;
+    validate_authority(authority, endpoint.as_str())?;
+    let (host, port) = parse_host_port(authority, default_port, endpoint)?;
+    Ok((is_tls, host, port))
+}
+
+fn validate_authority(authority: &str, endpoint: &str) -> Result<(), GateError> {
     if authority.is_empty()
         || authority
             .chars()
@@ -208,8 +214,7 @@ pub fn parse_mqtt_endpoint(endpoint: &EndpointUri) -> Result<(bool, String, u16)
             reason: format!("endpoint `{endpoint}` has invalid authority syntax"),
         });
     }
-    let (host, port) = parse_host_port(authority, default_port, endpoint)?;
-    Ok((is_tls, host, port))
+    Ok(())
 }
 
 fn parse_host_port(
@@ -459,5 +464,28 @@ mod tests {
                 Err(GateError::ConnectorError { .. })
             ));
         }
+
+        for bad_auth in [
+            "",
+            "host name",
+            "host\x07",
+            "host/path",
+            "host?q",
+            "host#f",
+            "u@h",
+        ] {
+            assert!(matches!(
+                super::validate_authority(bad_auth, "mqtt://raw"),
+                Err(GateError::InvalidEndpointUri { reason }) if reason.contains("invalid authority syntax")
+            ));
+        }
+        let ep = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let empty_port_err = super::parse_port("", &ep).unwrap_err();
+        assert_eq!(
+            empty_port_err,
+            GateError::InvalidEndpointUri {
+                reason: format!("endpoint `{ep}` has invalid port ``"),
+            }
+        );
     }
 }

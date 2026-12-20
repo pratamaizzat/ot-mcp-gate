@@ -582,7 +582,7 @@ impl MqttConnector {
             let now_ms = now_utc_ms()?;
             let age_ms = now_ms.saturating_sub(entry.received_utc_ms);
             let max_age_ms = u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX);
-            if age_ms > max_age_ms {
+            if is_payload_stale(age_ms, max_age_ms) {
                 return Err(GateError::ConnectorError {
                     reason: format!(
                         "cached MQTT payload for topic `{node}` is stale ({age_ms}ms > {max_age_ms}ms)"
@@ -625,6 +625,10 @@ impl MqttConnector {
             reason: format!("MQTT publish to `{node}` timed out: {err}"),
         })?
     }
+}
+
+const fn is_payload_stale(age_ms: u64, max_age_ms: u64) -> bool {
+    age_ms > max_age_ms
 }
 
 impl Drop for MqttConnector {
@@ -699,7 +703,10 @@ mod tests {
             match v4::Packet::read(buf, MAX_PACKET_SIZE) {
                 Ok(pkt) => return pkt,
                 Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
-                    let n = stream.read_buf(buf).await.unwrap();
+                    let n = tokio::time::timeout(Duration::from_secs(2), stream.read_buf(buf))
+                        .await
+                        .expect("timed out reading MQTT v4 packet")
+                        .unwrap();
                     assert!(n > 0);
                 }
                 Err(err) => panic!("unexpected v4 decode error: {err}"),
@@ -750,10 +757,14 @@ mod tests {
             rx_fail.try_recv().unwrap(),
             Err(GateError::ConnectorError { .. })
         ));
+        assert!(super::now_utc_ms().unwrap() > 1_700_000_000_000);
+        assert!(!super::is_payload_stale(49, 50));
+        assert!(!super::is_payload_stale(50, 50));
+        assert!(super::is_payload_stale(51, 50));
     }
 
     #[tokio::test]
-    async fn worker_alloc_pkid_wraps_and_handles_qos_acks() {
+    async fn worker_alloc_pkid_wraps_and_handles_qos0_and_qos1_publishes() {
         let (client, mut server) = loopback_pair().await;
         let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
         let mut allow = BTreeSet::new();
@@ -766,7 +777,7 @@ mod tests {
         assert_eq!(worker.alloc_pkid(), u16::MAX);
         assert_eq!(worker.alloc_pkid(), 1);
 
-        let (tx0, rx0) = oneshot::channel();
+        let (tx0, mut rx0) = oneshot::channel();
         assert!(
             worker
                 .handle_command(WorkerCommand::Publish {
@@ -778,9 +789,75 @@ mod tests {
                 })
                 .await
         );
-        rx0.await.unwrap().unwrap();
+        rx0.try_recv().unwrap().unwrap();
 
-        let (tx_rec_err, rx_rec_err) = oneshot::channel();
+        let (tx1, mut rx1) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::Publish {
+                    topic: "plant/t".to_owned(),
+                    payload: b"2".to_vec(),
+                    qos: MqttQos::AtLeastOnce,
+                    retain: false,
+                    ack: tx1,
+                })
+                .await
+        );
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubAck {
+                    pkid: 2,
+                    ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        rx1.try_recv().unwrap().unwrap();
+
+        let mut sbuf = BytesMut::new();
+        assert!(matches!(
+            read_v4(&mut server, &mut sbuf).await,
+            v4::Packet::Publish(ref p) if p.pkid == 0
+        ));
+        assert!(matches!(
+            read_v4(&mut server, &mut sbuf).await,
+            v4::Packet::Publish(ref p) if p.pkid == 2
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_handles_qos2_outbound_and_inbound_flows() {
+        let (client, mut server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let mut allow = BTreeSet::new();
+        allow.insert("plant/t".to_owned());
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let mut worker =
+            WorkerState::new(framed, allow, Arc::clone(&cache), Duration::from_secs(10));
+
+        let (tx_rec_ok, mut rx_rec_ok) = oneshot::channel();
+        worker.pending_qos2_rec.insert(43, tx_rec_ok);
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubRec {
+                    pkid: 43,
+                    ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubComp {
+                    pkid: 43,
+                    ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        rx_rec_ok.try_recv().unwrap().unwrap();
+
+        let (tx_rec_err, mut rx_rec_err) = oneshot::channel();
         worker.pending_qos2_rec.insert(44, tx_rec_err);
         assert!(
             worker
@@ -792,7 +869,7 @@ mod tests {
                 .await
         );
         assert!(matches!(
-            rx_rec_err.await.unwrap(),
+            rx_rec_err.try_recv().unwrap(),
             Err(GateError::ConnectorError { .. })
         ));
         assert!(
@@ -827,14 +904,17 @@ mod tests {
         );
 
         let mut sbuf = BytesMut::new();
-        let _pub0 = read_v4(&mut server, &mut sbuf).await;
         assert!(matches!(
             read_v4(&mut server, &mut sbuf).await,
-            v4::Packet::PubRec(_)
+            v4::Packet::PubRel(ref p) if p.pkid == 43
         ));
         assert!(matches!(
             read_v4(&mut server, &mut sbuf).await,
-            v4::Packet::PubComp(_)
+            v4::Packet::PubRec(ref p) if p.pkid == 55
+        ));
+        assert!(matches!(
+            read_v4(&mut server, &mut sbuf).await,
+            v4::Packet::PubComp(ref p) if p.pkid == 55
         ));
     }
 
@@ -845,6 +925,12 @@ mod tests {
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
         let mut worker = WorkerState::new(framed, BTreeSet::new(), cache, Duration::from_secs(10));
 
+        let (q1_tx, mut q1_rx) = oneshot::channel();
+        let (q2r_tx, mut q2r_rx) = oneshot::channel();
+        let (q2c_tx, mut q2c_rx) = oneshot::channel();
+        worker.pending_qos1.insert(1, q1_tx);
+        worker.pending_qos2_rec.insert(2, q2r_tx);
+        worker.pending_qos2_comp.insert(3, q2c_tx);
         assert!(
             !worker
                 .handle_packet_result(Ok(InboundPacket::Disconnect {
@@ -852,6 +938,18 @@ mod tests {
                 }))
                 .await
         );
+        assert!(matches!(
+            q1_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            q2r_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            q2c_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
         assert!(
             !worker
                 .handle_packet_result(Ok(InboundPacket::ConnAck {
@@ -898,6 +996,20 @@ mod tests {
             .unwrap();
         assert!(matches!(pkt, v4::Packet::PingReq));
         write_v4(&mut server, &v4::Packet::PingResp).await;
+        let mut sync_pub = v4::Publish::new("plant/sync", V4QoS::AtLeastOnce, b"0".to_vec());
+        sync_pub.pkid = 7;
+        write_v4(&mut server, &v4::Packet::Publish(sync_pub)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sync_reply = read_v4(&mut server, &mut sbuf).await;
+                if matches!(sync_reply, v4::Packet::PubAck(ref a) if a.pkid == 7) {
+                    break;
+                }
+                assert!(matches!(sync_reply, v4::Packet::PingReq));
+            }
+        })
+        .await
+        .unwrap();
 
         drop(tx);
         let got_disconnect = tokio::time::timeout(Duration::from_secs(5), async {
@@ -915,7 +1027,10 @@ mod tests {
         .await
         .unwrap();
         assert!(got_disconnect);
-        task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1027,6 +1142,17 @@ mod tests {
                 v4::Packet::SubAck(v4::SubAck::new(1, vec![v4::SubscribeReasonCode::Failure])),
                 "rejected SUBSCRIBE",
             ),
+            (
+                v4::Packet::SubAck(v4::SubAck::new(
+                    99,
+                    vec![v4::SubscribeReasonCode::Success(V4QoS::AtLeastOnce)],
+                )),
+                "expected MQTT SUBACK",
+            ),
+            (
+                v4::Packet::SubAck(v4::SubAck::new(99, vec![v4::SubscribeReasonCode::Failure])),
+                "expected MQTT SUBACK",
+            ),
             (v4::Packet::PingResp, "expected MQTT SUBACK"),
         ] {
             let (c, mut s) = loopback_pair().await;
@@ -1071,6 +1197,9 @@ mod tests {
             )
             .await;
             let _sub = read_v4(&mut s, &mut sb).await;
+            let mut initial = v4::Publish::new("plant/t", V4QoS::AtMostOnce, b"42".to_vec());
+            initial.pkid = 0;
+            write_v4(&mut s, &v4::Packet::Publish(initial)).await;
             write_v4(
                 &mut s,
                 &v4::Packet::SubAck(v4::SubAck::new(
@@ -1079,6 +1208,22 @@ mod tests {
                 )),
             )
             .await;
+            let pub_pkt = loop {
+                let pkt = read_v4(&mut s, &mut sb).await;
+                if let v4::Packet::Publish(p) = pkt {
+                    break p;
+                }
+                assert!(matches!(pkt, v4::Packet::PingReq));
+            };
+            assert_eq!(pub_pkt.topic, "plant/t");
+            assert_eq!(pub_pkt.payload.as_ref(), b"5");
+            loop {
+                let pkt = read_v4(&mut s, &mut sb).await;
+                if matches!(pkt, v4::Packet::Disconnect) {
+                    break;
+                }
+                assert!(matches!(pkt, v4::Packet::PingReq));
+            }
             drop(done_rx.await);
         });
 
@@ -1086,6 +1231,18 @@ mod tests {
         let connector = MqttConnector::connect(make_config(endpoint.clone()))
             .await
             .unwrap();
+
+        assert_eq!(
+            connector.cached_payload("plant/t").unwrap().unwrap().bytes,
+            b"42"
+        );
+        assert_eq!(
+            connector
+                .read(&endpoint, "plant/t", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(42)
+        );
 
         let other = EndpointUri::parse("mqtt://127.0.0.1:19999").unwrap();
         let mismatch_err = connector
@@ -1100,8 +1257,33 @@ mod tests {
             .write(&endpoint, "plant/t", &TagValue::Int64(5))
             .await
             .unwrap();
-        drop(connector);
+        connector.shutdown().await;
+        assert!(
+            connector
+                .write(&endpoint, "plant/t", &TagValue::Int64(6))
+                .await
+                .is_err()
+        );
         done_tx.send(()).unwrap();
         server.await.unwrap();
+
+        let (abort_tx, abort_rx) = oneshot::channel::<()>();
+        let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+        let dummy = MqttConnector {
+            config: make_config(endpoint),
+            cache: Arc::new(RwLock::new(BTreeMap::new())),
+            cmd_tx: dummy_tx,
+            task: std::sync::Mutex::new(Some(tokio::spawn(async move {
+                let _hold = abort_tx;
+                std::future::pending::<()>().await;
+            }))),
+        };
+        drop(dummy);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), abort_rx)
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 }

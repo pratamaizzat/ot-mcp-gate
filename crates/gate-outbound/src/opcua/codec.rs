@@ -18,7 +18,7 @@ const NODE_ID_STRING: u8 = 0x03;
 
 const LOCALIZED_MASK_LOCALE: u8 = 0x01;
 const LOCALIZED_MASK_TEXT: u8 = 0x02;
-const LOCALIZED_MASK_KNOWN: u8 = LOCALIZED_MASK_LOCALE | LOCALIZED_MASK_TEXT;
+const LOCALIZED_MASK_KNOWN: u8 = 0x03;
 
 const DATA_VALUE_MASK_VALUE: u8 = 0x01;
 const DATA_VALUE_MASK_STATUS: u8 = 0x02;
@@ -26,12 +26,7 @@ const DATA_VALUE_MASK_SOURCE_TS: u8 = 0x04;
 const DATA_VALUE_MASK_SERVER_TS: u8 = 0x08;
 const DATA_VALUE_MASK_SOURCE_PICO: u8 = 0x10;
 const DATA_VALUE_MASK_SERVER_PICO: u8 = 0x20;
-const DATA_VALUE_MASK_KNOWN: u8 = DATA_VALUE_MASK_VALUE
-    | DATA_VALUE_MASK_STATUS
-    | DATA_VALUE_MASK_SOURCE_TS
-    | DATA_VALUE_MASK_SERVER_TS
-    | DATA_VALUE_MASK_SOURCE_PICO
-    | DATA_VALUE_MASK_SERVER_PICO;
+const DATA_VALUE_MASK_KNOWN: u8 = 0x3F;
 
 const VARIANT_TYPE_BOOLEAN: u8 = 1;
 const VARIANT_TYPE_INT16: u8 = 4;
@@ -240,16 +235,11 @@ impl<'a> ByteCursor<'a> {
         if raw_len == -1 {
             return Ok(None);
         }
-        if raw_len < -1 {
+        let Ok(len) = usize::try_from(raw_len) else {
             return Err(codec_err(format!(
                 "invalid negative OPC-UA {label} length {raw_len}"
             )));
-        }
-        let len = usize::try_from(raw_len).map_err(|err| {
-            codec_err(format!(
-                "OPC-UA {label} length {raw_len} overflows usize: {err}"
-            ))
-        })?;
+        };
         if len > max_len {
             return Err(codec_err(format!(
                 "OPC-UA {label} length {len} exceeds maximum {max_len}"
@@ -275,16 +265,11 @@ impl<'a> ByteCursor<'a> {
         if raw_len == -1 {
             return Ok(0);
         }
-        if raw_len < -1 {
+        let Ok(len) = usize::try_from(raw_len) else {
             return Err(codec_err(format!(
                 "invalid negative OPC-UA array length {raw_len}"
             )));
-        }
-        let len = usize::try_from(raw_len).map_err(|err| {
-            codec_err(format!(
-                "OPC-UA array length {raw_len} overflows usize: {err}"
-            ))
-        })?;
+        };
         if len > max_items {
             return Err(codec_err(format!(
                 "OPC-UA array length {len} exceeds maximum {max_items}"
@@ -1361,6 +1346,64 @@ mod tests {
         assert!(matches!(
             ByteCursor::new(&[0x81, 0x00]).read_variant(),
             Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn codec_constants_capacity_and_length_boundaries() {
+        assert_eq!(MAX_STRING_BYTES, 1_048_576);
+        let prealloc = ByteWriter::with_capacity(64);
+        assert!(prealloc.buf.capacity() >= 64);
+
+        let mut empty_str = ByteWriter::new();
+        empty_str.write_ua_string(Some("")).unwrap();
+        assert_eq!(
+            ByteCursor::new(empty_str.as_slice())
+                .read_ua_string(0)
+                .unwrap(),
+            Some(String::new())
+        );
+
+        let mut exact_str = ByteWriter::new();
+        exact_str.write_ua_string(Some("abcd")).unwrap();
+        assert_eq!(
+            ByteCursor::new(exact_str.as_slice())
+                .read_ua_string(4)
+                .unwrap(),
+            Some("abcd".to_owned())
+        );
+        assert!(matches!(
+            ByteCursor::new(exact_str.as_slice()).read_ua_string(2),
+            Err(GateError::ConnectorError { reason }) if reason.contains("exceeds maximum 2")
+        ));
+        assert!(matches!(
+            ByteCursor::new(&(-2_i32).to_le_bytes()).read_ua_string(64),
+            Err(GateError::ConnectorError { reason }) if reason.contains("invalid negative")
+        ));
+    }
+
+    #[test]
+    fn array_len_boundaries_and_node_id_error_messages() {
+        assert_eq!(
+            ByteCursor::new(&4_i32.to_le_bytes())
+                .read_array_len(4)
+                .unwrap(),
+            4
+        );
+        assert!(matches!(
+            ByteCursor::new(&(-2_i32).to_le_bytes()).read_array_len(4),
+            Err(GateError::ConnectorError { reason }) if reason.contains("invalid negative")
+        ));
+
+        for bad in ["", " ns=1;i=1", "ns=1;s=a\x07"] {
+            assert!(matches!(
+                UaNodeId::parse(bad),
+                Err(GateError::ConnectorError { reason }) if reason.contains("malformed OPC-UA NodeId")
+            ));
+        }
+        assert!(matches!(
+            UaNodeId::parse("ns=;i=1"),
+            Err(GateError::ConnectorError { reason }) if reason.contains("has invalid namespace")
         ));
     }
 }

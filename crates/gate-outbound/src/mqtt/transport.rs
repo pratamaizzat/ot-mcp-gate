@@ -52,23 +52,19 @@ impl MqttStream {
         })
     }
 
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), GateError> {
+    async fn write_all_and_flush(&mut self, bytes: &[u8]) -> Result<(), GateError> {
         let res = match self {
-            Self::Plain(stream) => stream.write_all(bytes).await,
-            Self::Tls(stream) => stream.write_all(bytes).await,
+            Self::Plain(stream) => match stream.write_all(bytes).await {
+                Ok(()) => stream.flush().await,
+                Err(err) => Err(err),
+            },
+            Self::Tls(stream) => match stream.write_all(bytes).await {
+                Ok(()) => stream.flush().await,
+                Err(err) => Err(err),
+            },
         };
         res.map_err(|err| GateError::ConnectorError {
             reason: format!("MQTT socket write failed: {err}"),
-        })
-    }
-
-    async fn flush(&mut self) -> Result<(), GateError> {
-        let res = match self {
-            Self::Plain(stream) => stream.flush().await,
-            Self::Tls(stream) => stream.flush().await,
-        };
-        res.map_err(|err| GateError::ConnectorError {
-            reason: format!("MQTT socket flush failed: {err}"),
         })
     }
 }
@@ -236,8 +232,9 @@ impl MqttFramed {
                     reason: "MQTT inbound frame buffer exceeded maximum packet size".to_owned(),
                 });
             }
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
-            if n == 0 {
+            let before_len = self.read_buf.len();
+            let _bytes_read = self.stream.read_buf(&mut self.read_buf).await?;
+            if self.read_buf.len() == before_len {
                 return Err(GateError::ConnectorError {
                     reason: "MQTT broker closed connection unexpectedly".to_owned(),
                 });
@@ -442,8 +439,7 @@ impl MqttFramed {
     }
 
     async fn flush_write_buf(&mut self) -> Result<(), GateError> {
-        self.stream.write_all(&self.write_buf).await?;
-        self.stream.flush().await?;
+        self.stream.write_all_and_flush(&self.write_buf).await?;
         self.write_buf.clear();
         Ok(())
     }
@@ -789,6 +785,36 @@ mod tests {
 
     #[test]
     fn map_v5_packet_covers_pubrel_pubcomp_and_session_controls() {
+        assert_eq!(MAX_PACKET_SIZE, 1_048_576);
+        assert_eq!(super::MAX_PACKET_SIZE_U32, 1_048_576);
+
+        let empty_suback = v5::SubAck {
+            pkid: 7,
+            return_codes: Vec::new(),
+            properties: None,
+        };
+        assert!(matches!(
+            map_v5_packet(v5::Packet::SubAck(empty_suback)).unwrap(),
+            InboundPacket::SubAck {
+                pkid: 7,
+                all_ok: false,
+                ..
+            }
+        ));
+        let ok_suback = v5::SubAck {
+            pkid: 8,
+            return_codes: vec![v5::SubscribeReasonCode::Success(V5QoS::AtMostOnce)],
+            properties: None,
+        };
+        assert!(matches!(
+            map_v5_packet(v5::Packet::SubAck(ok_suback)).unwrap(),
+            InboundPacket::SubAck {
+                pkid: 8,
+                all_ok: true,
+                ..
+            }
+        ));
+
         assert!(matches!(
             map_v5_packet(v5::Packet::PubRel(v5::PubRel::new(14, None))).unwrap(),
             InboundPacket::PubRel { pkid: 14 }
@@ -871,13 +897,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn framed_stream_encodes_controls_and_rejects_corrupt_frames() {
+    async fn framed_stream_v4_encodes_controls_and_rejects_corrupt_frames() {
+        use tokio::io::AsyncReadExt;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let accept_task = tokio::spawn(async move {
             let (mut server, _) = listener.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                match v4::Packet::read(&mut sbuf, MAX_PACKET_SIZE) {
+                    Ok(pkt) => got.push(pkt),
+                    Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v4 frame error: {err}"),
+                }
+            }
+            assert!(matches!(got[0], v4::Packet::PubRec(ref p) if p.pkid == 1));
+            assert!(matches!(got[1], v4::Packet::PubRel(ref p) if p.pkid == 1));
+            assert!(matches!(got[2], v4::Packet::PubComp(ref p) if p.pkid == 1));
+            assert!(matches!(got[3], v4::Packet::PingReq));
+            assert!(matches!(got[4], v4::Packet::Publish(ref p) if p.pkid == 0));
+            assert!(matches!(got[5], v4::Packet::Publish(ref p) if p.pkid == 77));
             server.write_all(&[0x00, 0x00]).await.unwrap();
             server.flush().await.unwrap();
             done_rx.await.unwrap();
@@ -895,19 +947,55 @@ mod tests {
             .send_publish("t", MqttQos::AtMostOnce, false, 99, b"1".to_vec())
             .await
             .unwrap();
-        let err_v4 = framed.read_packet().await.unwrap_err();
+        framed
+            .send_publish("t", MqttQos::AtLeastOnce, false, 77, b"2".to_vec())
+            .await
+            .unwrap();
+        let err_v4 = tokio::time::timeout(Duration::from_secs(1), framed.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(&err_v4, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 3.1.1 packet")),
             "unexpected v4 error: {err_v4:?}"
         );
         done_tx.send(()).unwrap();
         accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn framed_stream_v5_encodes_controls_and_rejects_corrupt_frames() {
+        use tokio::io::AsyncReadExt;
 
         let listener_v5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_v5 = listener_v5.local_addr().unwrap();
         let (done_v5_tx, done_v5_rx) = tokio::sync::oneshot::channel::<()>();
         let accept_v5 = tokio::spawn(async move {
             let (mut server, _) = listener_v5.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                match v5::Packet::read(&mut sbuf, Some(super::MAX_PACKET_SIZE_U32)) {
+                    Ok(pkt) => got.push(pkt),
+                    Err(rumqttc::v5::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v5 frame error: {err}"),
+                }
+            }
+            assert!(matches!(got[0], v5::Packet::PubRec(ref p) if p.pkid == 1));
+            assert!(matches!(got[1], v5::Packet::PubRel(ref p) if p.pkid == 1));
+            assert!(matches!(got[2], v5::Packet::PubComp(ref p) if p.pkid == 1));
+            assert!(matches!(got[3], v5::Packet::PingReq(_)));
+            assert!(matches!(got[4], v5::Packet::Publish(ref p) if p.pkid == 0));
+            assert!(matches!(got[5], v5::Packet::Publish(ref p) if p.pkid == 77));
             server.write_all(&[0x00, 0x00]).await.unwrap();
             server.flush().await.unwrap();
             done_v5_rx.await.unwrap();
@@ -918,7 +1006,18 @@ mod tests {
         framed_v5.send_pubrel(1).await.unwrap();
         framed_v5.send_pubcomp(1).await.unwrap();
         framed_v5.send_pingreq().await.unwrap();
-        let err_v5 = framed_v5.read_packet().await.unwrap_err();
+        framed_v5
+            .send_publish("t", MqttQos::AtMostOnce, false, 99, b"1".to_vec())
+            .await
+            .unwrap();
+        framed_v5
+            .send_publish("t", MqttQos::AtLeastOnce, false, 77, b"2".to_vec())
+            .await
+            .unwrap();
+        let err_v5 = tokio::time::timeout(Duration::from_secs(1), framed_v5.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(&err_v5, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 5.0 packet")),
             "unexpected v5 error: {err_v5:?}"
@@ -938,12 +1037,38 @@ mod tests {
         let client_eof = TcpStream::connect(addr_eof).await.unwrap();
         let mut framed_eof =
             MqttFramed::new(MqttStream::Plain(client_eof), MqttProtocolVersion::V311);
-        let err_eof = framed_eof.read_packet().await.unwrap_err();
+        let err_eof = tokio::time::timeout(Duration::from_secs(1), framed_eof.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(&err_eof, GateError::ConnectorError { reason } if reason.contains("closed connection unexpectedly")),
             "unexpected eof error: {err_eof:?}"
         );
         accept_eof.await.unwrap();
+
+        let listener_exact = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_exact = listener_exact.local_addr().unwrap();
+        let accept_exact = tokio::spawn(async move {
+            let (server, _) = listener_exact.accept().await.unwrap();
+            drop(server);
+        });
+        let client_exact = TcpStream::connect(addr_exact).await.unwrap();
+        let mut framed_exact =
+            MqttFramed::new(MqttStream::Plain(client_exact), MqttProtocolVersion::V311);
+        framed_exact
+            .read_buf
+            .extend_from_slice(&[0x30, 0x80, 0x80, 0x40]);
+        framed_exact.read_buf.resize(MAX_PACKET_SIZE, 0x01);
+        let err_exact = tokio::time::timeout(Duration::from_secs(1), framed_exact.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_exact, GateError::ConnectorError { reason } if reason.contains("closed connection unexpectedly")),
+            "unexpected exact-limit error: {err_exact:?}"
+        );
+        accept_exact.await.unwrap();
 
         let listener_big = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_big = listener_big.local_addr().unwrap();
@@ -958,7 +1083,10 @@ mod tests {
         framed_big
             .read_buf
             .extend_from_slice(&[0x30, 0xFF, 0xFF, 0x7F]);
-        let err_hdr = framed_big.read_packet().await.unwrap_err();
+        let err_hdr = tokio::time::timeout(Duration::from_secs(1), framed_big.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(&err_hdr, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 3.1.1 packet")),
             "unexpected oversized-header error: {err_hdr:?}"
@@ -969,7 +1097,10 @@ mod tests {
             .read_buf
             .extend_from_slice(&[0x30, 0x80, 0x80, 0x40]);
         framed_big.read_buf.resize(MAX_PACKET_SIZE + 1, 0x01);
-        let err_buf = framed_big.read_packet().await.unwrap_err();
+        let err_buf = tokio::time::timeout(Duration::from_secs(1), framed_big.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(&err_buf, GateError::ConnectorError { reason } if reason.contains("exceeded maximum packet size")),
             "unexpected buffer-limit error: {err_buf:?}"
@@ -985,7 +1116,7 @@ mod tests {
             "127.0.0.1",
             closed_port,
             None,
-            Duration::from_secs(1),
+            Duration::from_secs(5),
         )
         .await
         .unwrap_err();

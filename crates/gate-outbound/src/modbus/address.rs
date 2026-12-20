@@ -511,4 +511,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parse_authority_and_port_reject_invalid_host_chars_and_empty_port() {
+        for bad_auth in [
+            "host?q:502",
+            "host#f:502",
+            "host name:502",
+            "host\x07:502",
+            "user@host:502",
+        ] {
+            assert!(
+                matches!(
+                    super::parse_authority("modbus://raw/1", bad_auth),
+                    Err(GateError::InvalidEndpointUri { reason }) if reason.contains("invalid host")
+                ),
+                "expected invalid host error for `{bad_auth}`"
+            );
+        }
+        assert!(matches!(
+            super::parse_port("modbus://host:/1", ""),
+            Err(GateError::InvalidEndpointUri { reason }) if reason.contains("has invalid port")
+        ));
+    }
 }

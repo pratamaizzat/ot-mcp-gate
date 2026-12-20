@@ -281,7 +281,7 @@ mod tests {
 
     use gate_core::domain::error::GateError;
     use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::TagValue;
+    use gate_core::domain::tag::{DataType, TagValue};
     use gate_core::ports::ot_connector::OtConnector;
     use tokio::net::TcpListener;
     use tokio_modbus::ExceptionCode;
@@ -361,16 +361,33 @@ mod tests {
         let ep_bad = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
         assert!(matches!(
             connector
+                .read(&ep_bad, "holding:0:u16", DataType::Bool)
+                .await,
+            Err(GateError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            connector
                 .write(&ep_bad, "holding:0:u16", &TagValue::Bool(true))
                 .await,
             Err(GateError::TypeMismatch { .. })
         ));
 
+        let closed_connector = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(5),
+        });
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = unused.local_addr().unwrap();
         drop(unused);
         let closed_ep = EndpointUri::parse(&format!("modbus://{closed_addr}/1")).unwrap();
-        let closed_err = connector
+        let closed_read_err = closed_connector
+            .read(&closed_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&closed_read_err, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
+            "unexpected closed-port read error: {closed_read_err:?}"
+        );
+        let closed_err = closed_connector
             .write(&closed_ep, "holding:0:u16", &TagValue::Int64(1))
             .await
             .unwrap_err();

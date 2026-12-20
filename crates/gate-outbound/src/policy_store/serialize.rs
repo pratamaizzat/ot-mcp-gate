@@ -156,8 +156,7 @@ fn encode_finite_f64(value: f64) -> Result<Yaml, GateError> {
     }
     let normalized = if value == 0.0 { 0.0 } else { value };
     let formatted = format!("{normalized}");
-    let real_str = if formatted.contains('.') || formatted.contains('e') || formatted.contains('E')
-    {
+    let real_str = if formatted.contains('.') {
         formatted
     } else {
         format!("{formatted}.0")
