@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AGENTS.md` engineering/OT-safety contract, `TODOS.md` deferred hardening backlog, `.github/CODEOWNERS`, and OT non-SIS safety disclaimers.
 - Hexagonal Cargo Workspace foundation (`crates/gate-core`, `crates/gate-inbound`, `crates/gate-outbound`, and root `ot-mcp-gate` composition root) with centralized `[workspace.lints]`, `ARCHITECTURE.md` specification, and automated CI boundary/purity guardrail (`.github/scripts/check_architecture.py`).
 - Crate-scoped `AGENTS.md` contracts in `crates/gate-core`, `crates/gate-inbound`, and `crates/gate-outbound` for parallel agent and contributor workflows.
+- Milestone M1 (`crates/gate-core`): pure zero-I/O, zero-dependency Hexagonal core implementing `Isa95Path`/`Isa95Prefix` 2–5 segment validation, strong `TagValue`/`FiniteF64`/`ValueBounds` with bit-exact `i64`/`f64` bounds checks, fail-closed `Policy` with `read_only` master kill-switch, deterministic `RateLimiter` and `CircuitBreaker` state machines, single-use monotonic `HitlRequest` and `HitlCoordinator`, structured `AuditEvent` models, zero-dep `BoxFuture` async boundary port traits (including `!Send` `compile_fail` doctest), read-only `ReadCoalescer`, and `GateService` implementing `GateInbound` with fail-closed audit-before-execution.
+- Root integration and `proptest` suites (`tests/integration_proptest_isa95_policy.rs`, `tests/integration_hitl_gate.rs`, `tests/integration_audit_pipeline.rs`, `tests/integration_security_fail_closed.rs`, `tests/integration_security_read_only_killswitch.rs`) keeping `crates/gate-core` at zero external dependencies and zero dev-dependencies.
+- CI quality gates: `cargo-nextest --no-tests=fail`, `cargo test --doc`, and a `Coverage` job running `cargo-llvm-cov --fail-under-lines 85` with a non-decreasing PR coverage ratchet.
+- Hardened `.github/scripts/check_no_inline_comments.py` to also reject requirement ID patterns (`FR-*`, `NFR-*`, `SEC-*`, and `AC-*` variants) in Rust comments, and stripped all such citations from `gate-core` and root integration test rustdoc.
 
 ### Changed
 

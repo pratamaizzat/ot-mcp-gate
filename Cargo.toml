@@ -41,6 +41,10 @@ exclude = [
 
 [dependencies]
 
+[dev-dependencies]
+gate-core = { version = "0.1.0", path = "crates/gate-core" }
+proptest = { version = "1.6.0", default-features = false, features = ["std"] }
+
 [profile.release]
 # Keep default `panic = "unwind"` so an isolated task error does not abort a 24/7 DMZ daemon.
 strip = true

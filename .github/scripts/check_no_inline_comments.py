@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""CI gate forbidding non-doc comments (`//` and all `/* ... */`) in Rust source files.
+"""CI gate forbidding non-doc comments (`//` and all `/* ... */`) and requirement ID patterns in Rust comments.
 
-Only idiomatic line rustdoc comments (`///` and `//!`) are allowed.
+Only idiomatic line rustdoc comments (`///` and `//!`) are allowed, and
+comments must not contain `FR-*`, `NFR-*`, or `SEC-*` requirement ID patterns.
 Uses a Rust-aware lexer so URLs in strings, raw strings, byte/C strings,
 char literals, and lifetimes (`'a`) are never misclassified as comments.
 """
@@ -9,11 +10,17 @@ char literals, and lifetimes (`'a`) are never misclassified as comments.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
 SKIP_DIR_NAMES = frozenset({"target", ".git", ".cargo"})
+
+FORBIDDEN_REQ_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:AC-)?(?:FR|NFR|SEC)-(?:[0-9]+|\*)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 
 
 class Violation(NamedTuple):
@@ -157,8 +164,12 @@ def scan_source(src: str, path: str) -> list[Violation]:
 
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             start_line, start_col = line, col
+            comment_start = i
             is_outer_doc = i + 2 < n and src[i + 2] == "/" and (i + 3 >= n or src[i + 3] != "/")
             is_inner_doc = i + 2 < n and src[i + 2] == "!"
+            while i < n and src[i] != "\n":
+                advance()
+            comment_text = src[comment_start:i]
             if not (is_outer_doc or is_inner_doc):
                 violations.append(
                     Violation(
@@ -168,8 +179,16 @@ def scan_source(src: str, path: str) -> list[Violation]:
                         message="Non-doc line comment (`//`) is forbidden; use `///` or `//!` rustdoc only.",
                     )
                 )
-            while i < n and src[i] != "\n":
-                advance()
+            else:
+                for m in FORBIDDEN_REQ_ID_RE.finditer(comment_text):
+                    violations.append(
+                        Violation(
+                            path=path,
+                            line=start_line,
+                            col=start_col + m.start(),
+                            message="Requirement ID pattern (`FR-*`/`NFR-*`/`SEC-*`) is forbidden in Rust comments.",
+                        )
+                    )
             continue
 
         if ch == "/" and i + 1 < n and src[i + 1] == "*":
@@ -220,9 +239,11 @@ def collect_rust_files(targets: list[str]) -> list[Path]:
 def run_self_test() -> int:
     allowed_sample = """//! Crate doc comment.
 /// Outer doc comment.
+/// Allows HTTP header Sec-Fetch-Site and identifier buffer-1.
 fn demo<'a>(s: &'a str) -> &'static str {
     let _url = "opcua://plc-01.ot.local:4840";
     let _fake = "/* not a comment */";
+    let _req = "FR-001 NFR-002 SEC-003";
     let _raw = r#"// raw string /* */"#;
     let _braw = br##"foo "# // bar"##;
     let _cstr = c"http://localhost:8787";
@@ -250,9 +271,16 @@ fn x() { let y = 1; // line 7: trailing comment
 }
 /** line 10: block outer doc is also forbidden */
 /*! line 11: block inner doc is also forbidden */
+//! line 12: (`FR-001`)
+/// line 13: NFR-011
+/// line 14: SEC-001
+/// line 15: FR-*
+/// line 16: NFR-*
+/// line 17: SEC-*
+/// line 18: AC-FR-001
 """
     forbidden_violations = scan_source(forbidden_sample, "forbidden_test.rs")
-    expected_lines = [1, 2, 3, 4, 5, 6, 7, 10, 11]
+    expected_lines = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     actual_lines = [v.line for v in forbidden_violations]
     if actual_lines != expected_lines:
         print(
@@ -283,12 +311,12 @@ def main(argv: list[str]) -> int:
 
     if all_violations:
         print(
-            f"Found {len(all_violations)} forbidden non-doc comment(s) across {len(files)} file(s).",
+            f"Found {len(all_violations)} forbidden comment or requirement ID pattern violation(s) across {len(files)} file(s).",
             file=sys.stderr,
         )
         return 1
 
-    print(f"Checked {len(files)} Rust file(s): 0 forbidden non-doc comments.")
+    print(f"Checked {len(files)} Rust file(s): 0 forbidden non-doc comments or requirement ID patterns.")
     return 0
 
 
