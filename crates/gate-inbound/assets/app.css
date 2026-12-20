@@ -507,7 +507,7 @@ body {
 }
 
 .data-table thead th {
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) 10px;
   background: var(--bg-inset);
   border-bottom: 1px solid var(--border-hairline);
   color: var(--text-secondary);
@@ -519,11 +519,20 @@ body {
   white-space: nowrap;
 }
 
+.nav-label {
+  white-space: nowrap;
+}
+
 .data-table tbody td {
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) 10px;
   border-bottom: 1px solid var(--border-hairline);
   color: var(--text-primary);
   vertical-align: middle;
+}
+
+.data-table tbody td.mono {
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .data-table tbody tr:last-child td {

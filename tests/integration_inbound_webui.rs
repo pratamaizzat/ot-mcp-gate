@@ -241,6 +241,18 @@ mod tests {
                 !text.contains("http://") && !text.contains("https://"),
                 "asset {path} must not reference external URLs"
             );
+            if path == "/" {
+                assert!(text.contains("NON-SIS / NON-SIL BOUNDARY"));
+                for heading in [
+                    "Overview &amp; PLC Health",
+                    "HITL Approval Queue",
+                    "ISA-95 Asset &amp; Tag Browser",
+                    "Policy Controls",
+                    "Live Audit Log Viewer",
+                ] {
+                    assert!(text.contains(heading), "missing view heading: {heading}");
+                }
+            }
         }
     }
 
