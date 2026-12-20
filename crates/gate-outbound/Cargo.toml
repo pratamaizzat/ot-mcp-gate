@@ -9,6 +9,18 @@ repository.workspace = true
 exclude = ["AGENTS.md"]
 
 [dependencies]
+bytes = "1.10.1"
+gate-core = { version = "0.1.0", path = "../gate-core" }
+rumqttc = { version = "0.25.1", default-features = false }
+rustls = { version = "0.23.25", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.11.0"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+tokio = { version = "1.44.2", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+tokio-modbus = { version = "0.17.0", default-features = false, features = ["tcp"] }
+tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
+yaml-rust2 = "0.10.1"
 
 [lints]
 workspace = true
