@@ -1,0 +1,744 @@
+//! Fail-closed allowlist policy model and summary projections.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use super::error::GateError;
+use super::isa95::{Isa95Path, Isa95Prefix};
+use super::tag::{DataType, TagName, ValueBounds};
+
+/// Default per-asset circuit breaker consecutive failure threshold.
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
+
+/// Default per-asset circuit breaker cooldown duration.
+pub const DEFAULT_COOLDOWN_DURATION: Duration = Duration::from_secs(30);
+
+/// Default maximum batch size for `read_tags` requests.
+pub const DEFAULT_MAX_READ_BATCH_SIZE: usize = 64;
+
+/// Global operational mode acting as a master kill-switch for writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PolicyMode {
+    /// Fail-closed default: all write/setpoint operations are denied globally.
+    #[default]
+    ReadOnly,
+    /// Writes are permitted strictly when allowlisted and approved via HITL.
+    HitlWrites,
+}
+
+impl PolicyMode {
+    /// Parses a policy mode string strictly, rejecting unknown modes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] for any unrecognized mode string.
+    pub fn parse(raw: &str) -> Result<Self, GateError> {
+        match raw {
+            "read_only" => Ok(Self::ReadOnly),
+            "hitl_writes" => Ok(Self::HitlWrites),
+            other => Err(GateError::PolicyInvalid {
+                reason: format!("unknown default_mode `{other}`"),
+            }),
+        }
+    }
+
+    /// Returns the canonical lowercase mode string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::HitlWrites => "hitl_writes",
+        }
+    }
+}
+
+impl fmt::Display for PolicyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Supported industrial protocol URI schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProtocolScheme {
+    /// Built-in deterministic plant simulator (`sim://`).
+    Sim,
+    /// Modbus TCP (`modbus://`).
+    Modbus,
+    /// Plain MQTT UNS (`mqtt://`).
+    Mqtt,
+    /// TLS-encrypted MQTT UNS (`mqtts://`).
+    Mqtts,
+    /// OPC-UA binary TCP (`opcua://`).
+    Opcua,
+}
+
+impl ProtocolScheme {
+    /// Parses a protocol scheme string strictly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::UnsupportedProtocol`] for any unrecognized scheme.
+    pub fn parse(raw: &str) -> Result<Self, GateError> {
+        match raw {
+            "sim" => Ok(Self::Sim),
+            "modbus" => Ok(Self::Modbus),
+            "mqtt" => Ok(Self::Mqtt),
+            "mqtts" => Ok(Self::Mqtts),
+            "opcua" => Ok(Self::Opcua),
+            other => Err(GateError::UnsupportedProtocol {
+                scheme: other.to_owned(),
+            }),
+        }
+    }
+
+    /// Returns the canonical lowercase URI scheme name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sim => "sim",
+            Self::Modbus => "modbus",
+            Self::Mqtt => "mqtt",
+            Self::Mqtts => "mqtts",
+            Self::Opcua => "opcua",
+        }
+    }
+}
+
+impl fmt::Display for ProtocolScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated OT connector endpoint URI with a supported protocol scheme.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EndpointUri {
+    raw: String,
+    scheme: ProtocolScheme,
+}
+
+impl EndpointUri {
+    /// Parses and validates an OT connector endpoint URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::InvalidEndpointUri`] for malformed or empty URIs,
+    /// or [`GateError::UnsupportedProtocol`] for unknown URI schemes.
+    pub fn parse(raw: &str) -> Result<Self, GateError> {
+        let Some((scheme_str, rest)) = raw.split_once("://") else {
+            return Err(GateError::InvalidEndpointUri {
+                reason: format!("endpoint `{raw}` is missing `://` scheme delimiter"),
+            });
+        };
+        if rest.is_empty() || rest.trim() != rest || rest.chars().any(char::is_control) {
+            return Err(GateError::InvalidEndpointUri {
+                reason: format!("endpoint `{raw}` has an empty or malformed target"),
+            });
+        }
+        let scheme = ProtocolScheme::parse(scheme_str)?;
+        Ok(Self {
+            raw: raw.to_owned(),
+            scheme,
+        })
+    }
+
+    /// Returns the full URI string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Returns the validated [`ProtocolScheme`].
+    #[must_use]
+    pub const fn scheme(&self) -> ProtocolScheme {
+        self.scheme
+    }
+}
+
+impl fmt::Display for EndpointUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-tag access mode declared in policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagAccess {
+    /// Read-only tag access.
+    Read,
+    /// Writable/setpoint tag access (requires [`ApprovalMode::HitlRequired`]).
+    Write,
+}
+
+/// Approval requirement declared on a tag policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    /// No operator approval required (valid only for [`TagAccess::Read`]).
+    None,
+    /// Mandatory Human-in-the-Loop approval before every OT write.
+    HitlRequired,
+}
+
+/// Policy configuration for a single allowlisted tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagPolicy {
+    /// Tag identifier exposed to MCP clients.
+    pub name: TagName,
+    /// Underlying protocol-specific node, register, or topic address.
+    pub node: String,
+    /// Expected strong value type.
+    pub data_type: DataType,
+    /// Permitted access mode (`read` or `write`).
+    pub access: TagAccess,
+    /// Required approval mode (must be `HitlRequired` when `access == Write`).
+    pub approval: ApprovalMode,
+    /// Optional engineering units label for operator display.
+    pub units: Option<String>,
+    /// Optional value constraints enforced prior to HITL enqueue.
+    pub bounds: ValueBounds,
+}
+
+impl TagPolicy {
+    /// Validates all fail-closed invariants on this tag policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] if `node` is empty, `access` is
+    /// [`TagAccess::Write`] without [`ApprovalMode::HitlRequired`], or `bounds`
+    /// is invalid for `data_type`.
+    pub fn validate(&self) -> Result<(), GateError> {
+        if self.node.trim().is_empty() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("tag `{}` has an empty node address", self.name),
+            });
+        }
+        if self.access == TagAccess::Write && self.approval != ApprovalMode::HitlRequired {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "writable tag `{}` must declare approval: hitl_required",
+                    self.name
+                ),
+            });
+        }
+        self.bounds.validate_for(self.data_type)
+    }
+
+    /// Produces a read-only summary projection for `list_tags`.
+    #[must_use]
+    pub fn summary(&self) -> TagSummary {
+        TagSummary {
+            name: self.name.clone(),
+            node: self.node.clone(),
+            data_type: self.data_type,
+            access: self.access,
+            approval: self.approval,
+            units: self.units.clone(),
+            bounds: self.bounds.clone(),
+        }
+    }
+}
+
+/// Policy configuration for a single allowlisted ISA-95 asset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetPolicy {
+    /// Canonical ISA-95 path uniquely identifying this asset.
+    pub path: Isa95Path,
+    /// Validated OT connector endpoint URI.
+    pub endpoint: EndpointUri,
+    /// Maximum steady-state PLC poll rate per second (must be `> 0`).
+    pub max_polls_per_second: u32,
+    /// Token-bucket burst capacity (defaults to `max_polls_per_second.max(1)`).
+    pub burst: u32,
+    /// Consecutive connector failures required to trip the breaker (`> 0`).
+    pub failure_threshold: u32,
+    /// Cooldown duration before allowing a `HalfOpen` probe (must be non-zero).
+    pub cooldown_duration: Duration,
+    /// Read coalescing/caching window in milliseconds (`0` disables coalescing).
+    pub coalesce_window_ms: u64,
+    /// Deterministic allowlist map of tags belonging to this asset.
+    pub tags: BTreeMap<TagName, TagPolicy>,
+}
+
+impl AssetPolicy {
+    /// Builds a validated [`AssetPolicy`] from a list of tags, rejecting duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] on duplicate tag names or invalid
+    /// asset/tag parameters.
+    pub fn from_tags(
+        path: Isa95Path,
+        endpoint: EndpointUri,
+        max_polls_per_second: u32,
+        burst: Option<u32>,
+        coalesce_window_ms: u64,
+        tag_list: Vec<TagPolicy>,
+    ) -> Result<Self, GateError> {
+        let mut tags = BTreeMap::new();
+        for tag in tag_list {
+            tag.validate()?;
+            if tags.contains_key(&tag.name) {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("duplicate tag `{}` on asset `{path}`", tag.name),
+                });
+            }
+            drop(tags.insert(tag.name.clone(), tag));
+        }
+        let policy = Self {
+            path,
+            endpoint,
+            max_polls_per_second,
+            burst: burst.unwrap_or_else(|| max_polls_per_second.max(1)),
+            failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+            cooldown_duration: DEFAULT_COOLDOWN_DURATION,
+            coalesce_window_ms,
+            tags,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates rate-limit, breaker, and tag invariants for this asset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] if any constraint fails.
+    pub fn validate(&self) -> Result<(), GateError> {
+        if self.max_polls_per_second == 0 {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "asset `{}` max_polls_per_second must be greater than 0",
+                    self.path
+                ),
+            });
+        }
+        if self.burst == 0 {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("asset `{}` burst must be greater than 0", self.path),
+            });
+        }
+        if self.failure_threshold == 0 {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "asset `{}` failure_threshold must be greater than 0",
+                    self.path
+                ),
+            });
+        }
+        if self.cooldown_duration.is_zero() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("asset `{}` cooldown_duration must be non-zero", self.path),
+            });
+        }
+        for tag in self.tags.values() {
+            tag.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Returns counts of read-only and writable tags on this asset.
+    #[must_use]
+    pub fn access_counts(&self) -> (usize, usize) {
+        let mut read_only = 0_usize;
+        let mut writable = 0_usize;
+        for tag in self.tags.values() {
+            match tag.access {
+                TagAccess::Read => read_only = read_only.saturating_add(1),
+                TagAccess::Write => writable = writable.saturating_add(1),
+            }
+        }
+        (read_only, writable)
+    }
+}
+
+/// Complete fail-closed ISA-95 allowlist policy.
+///
+/// Defaults to [`PolicyMode::ReadOnly`] and `max_read_batch_size = 64`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    /// Global mode acting as the master write kill-switch.
+    pub default_mode: PolicyMode,
+    /// Maximum number of tags permitted in a single `read_tags` call.
+    pub max_read_batch_size: usize,
+    /// Deterministic allowlist map of ISA-95 assets.
+    pub assets: BTreeMap<Isa95Path, AssetPolicy>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            default_mode: PolicyMode::ReadOnly,
+            max_read_batch_size: DEFAULT_MAX_READ_BATCH_SIZE,
+            assets: BTreeMap::new(),
+        }
+    }
+}
+
+impl Policy {
+    /// Constructs a validated [`Policy`] from a list of assets, rejecting duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] on duplicate asset paths or invalid
+    /// asset/tag/batch settings.
+    pub fn from_assets(
+        default_mode: PolicyMode,
+        max_read_batch_size: Option<usize>,
+        asset_list: Vec<AssetPolicy>,
+    ) -> Result<Self, GateError> {
+        let mut assets = BTreeMap::new();
+        for asset in asset_list {
+            asset.validate()?;
+            if assets.contains_key(&asset.path) {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("duplicate asset path `{}`", asset.path),
+                });
+            }
+            drop(assets.insert(asset.path.clone(), asset));
+        }
+        let policy = Self {
+            default_mode,
+            max_read_batch_size: max_read_batch_size.unwrap_or(DEFAULT_MAX_READ_BATCH_SIZE),
+            assets,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates all global, asset, and tag invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] if any rule fails.
+    pub fn validate(&self) -> Result<(), GateError> {
+        if self.max_read_batch_size == 0 {
+            return Err(GateError::PolicyInvalid {
+                reason: "max_read_batch_size must be greater than 0".to_owned(),
+            });
+        }
+        for (path, asset) in &self.assets {
+            if path != &asset.path {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "asset map key `{path}` does not match asset path `{}`",
+                        asset.path
+                    ),
+                });
+            }
+            asset.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Resolves an allowlisted asset by ISA-95 path, failing closed if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::UnknownAsset`] if `path` is not allowlisted.
+    pub fn lookup_asset(&self, path: &Isa95Path) -> Result<&AssetPolicy, GateError> {
+        self.assets
+            .get(path)
+            .ok_or_else(|| GateError::UnknownAsset {
+                path: path.as_str().to_owned(),
+            })
+    }
+
+    /// Resolves an allowlisted `(asset, tag)` pair, failing closed if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::UnknownAsset`] or [`GateError::UnknownTag`] when
+    /// either identifier is not allowlisted.
+    pub fn lookup_tag(
+        &self,
+        path: &Isa95Path,
+        tag: &TagName,
+    ) -> Result<(&AssetPolicy, &TagPolicy), GateError> {
+        let asset = self.lookup_asset(path)?;
+        let tag_policy = asset.tags.get(tag).ok_or_else(|| GateError::UnknownTag {
+            asset: path.as_str().to_owned(),
+            tag: tag.as_str().to_owned(),
+        })?;
+        Ok((asset, tag_policy))
+    }
+
+    /// Verifies that a write to `(path, tag)` is permitted under global mode and tag policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ReadOnlyMode`] when `default_mode` is `ReadOnly`,
+    /// [`GateError::UnknownAsset`]/[`GateError::UnknownTag`] on misses, or
+    /// [`GateError::PolicyDenied`] when the tag is read-only or lacks HITL.
+    pub fn authorize_write(
+        &self,
+        path: &Isa95Path,
+        tag: &TagName,
+    ) -> Result<(&AssetPolicy, &TagPolicy), GateError> {
+        if self.default_mode == PolicyMode::ReadOnly {
+            return Err(GateError::ReadOnlyMode);
+        }
+        let (asset, tag_policy) = self.lookup_tag(path, tag)?;
+        if tag_policy.access != TagAccess::Write {
+            return Err(GateError::PolicyDenied {
+                reason: format!("tag `{tag}` on `{path}` is read-only"),
+            });
+        }
+        if tag_policy.approval != ApprovalMode::HitlRequired {
+            return Err(GateError::PolicyDenied {
+                reason: format!("tag `{tag}` on `{path}` lacks hitl_required approval"),
+            });
+        }
+        Ok((asset, tag_policy))
+    }
+
+    /// Lists allowlisted assets matching an optional ISA-95 prefix filter.
+    #[must_use]
+    pub fn matching_assets(&self, prefix: Option<&Isa95Prefix>) -> Vec<&AssetPolicy> {
+        self.assets
+            .values()
+            .filter(|asset| prefix.is_none_or(|p| asset.path.starts_with(p)))
+            .collect()
+    }
+}
+
+/// Read-only asset summary projection returned by `list_assets`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSummary {
+    /// Canonical ISA-95 path.
+    pub path: Isa95Path,
+    /// Protocol scheme of the configured connector endpoint.
+    pub scheme: ProtocolScheme,
+    /// Endpoint URI string.
+    pub endpoint: EndpointUri,
+    /// Number of read-only allowlisted tags.
+    pub read_only_tag_count: usize,
+    /// Number of writable HITL-gated allowlisted tags.
+    pub writable_tag_count: usize,
+    /// Current circuit breaker state label (`closed`, `open`, or `half_open`).
+    pub breaker_state: String,
+    /// Whether the asset is healthy (`closed`).
+    pub healthy: bool,
+}
+
+/// Read-only tag summary projection returned by `list_tags`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagSummary {
+    /// Tag identifier.
+    pub name: TagName,
+    /// Protocol node/register/topic address.
+    pub node: String,
+    /// Strong value data type.
+    pub data_type: DataType,
+    /// Declared access mode.
+    pub access: TagAccess,
+    /// Declared approval requirement.
+    pub approval: ApprovalMode,
+    /// Optional engineering units label.
+    pub units: Option<String>,
+    /// Configured value bounds.
+    pub bounds: ValueBounds,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{
+        ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD,
+        DEFAULT_MAX_READ_BATCH_SIZE, EndpointUri, Policy, PolicyMode, ProtocolScheme, TagAccess,
+        TagPolicy,
+    };
+    use crate::domain::error::GateError;
+    use crate::domain::isa95::{Isa95Path, Isa95Prefix};
+    use crate::domain::tag::{DataType, TagName, ValueBounds};
+
+    fn sample_tag(name: &str, access: TagAccess, approval: ApprovalMode) -> TagPolicy {
+        TagPolicy {
+            name: TagName::parse(name).unwrap(),
+            node: format!("node:{name}"),
+            data_type: DataType::Float64,
+            access,
+            approval,
+            units: Some("C".to_owned()),
+            bounds: ValueBounds::default(),
+        }
+    }
+
+    fn sample_asset(path: &str, tags: Vec<TagPolicy>) -> AssetPolicy {
+        AssetPolicy::from_tags(
+            Isa95Path::parse(path).unwrap(),
+            EndpointUri::parse("sim://plant").unwrap(),
+            5,
+            None,
+            0,
+            tags,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn defaults_and_mode_parsing() {
+        let default_policy = Policy::default();
+        assert_eq!(default_policy.default_mode, PolicyMode::ReadOnly);
+        assert_eq!(
+            default_policy.max_read_batch_size,
+            DEFAULT_MAX_READ_BATCH_SIZE
+        );
+        assert_eq!(PolicyMode::parse("read_only"), Ok(PolicyMode::ReadOnly));
+        assert_eq!(PolicyMode::parse("hitl_writes"), Ok(PolicyMode::HitlWrites));
+        assert_eq!(PolicyMode::ReadOnly.to_string(), "read_only");
+        assert_eq!(PolicyMode::HitlWrites.to_string(), "hitl_writes");
+        assert!(matches!(
+            PolicyMode::parse("allow_all"),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn endpoint_uri_and_protocol_validation() {
+        for (uri, scheme, expected_str) in [
+            ("sim://demo", ProtocolScheme::Sim, "sim"),
+            ("modbus://127.0.0.1:502/1", ProtocolScheme::Modbus, "modbus"),
+            ("mqtt://broker:1883", ProtocolScheme::Mqtt, "mqtt"),
+            ("mqtts://broker:8883", ProtocolScheme::Mqtts, "mqtts"),
+            ("opcua://plc:4840", ProtocolScheme::Opcua, "opcua"),
+        ] {
+            let parsed = EndpointUri::parse(uri).unwrap();
+            assert_eq!(parsed.scheme(), scheme);
+            assert_eq!(parsed.as_str(), uri);
+            assert_eq!(parsed.to_string(), uri);
+            assert_eq!(scheme.as_str(), expected_str);
+            assert_eq!(scheme.to_string(), expected_str);
+        }
+        assert!(matches!(
+            EndpointUri::parse("ftp://plc:21"),
+            Err(GateError::UnsupportedProtocol { .. })
+        ));
+        assert!(matches!(
+            EndpointUri::parse("opcda://host"),
+            Err(GateError::UnsupportedProtocol { .. })
+        ));
+        assert!(matches!(
+            EndpointUri::parse("opcua://"),
+            Err(GateError::InvalidEndpointUri { .. })
+        ));
+        assert!(matches!(
+            EndpointUri::parse("sim://a\0b"),
+            Err(GateError::InvalidEndpointUri { .. })
+        ));
+        assert!(matches!(
+            EndpointUri::parse("sim:// plant "),
+            Err(GateError::InvalidEndpointUri { .. })
+        ));
+        assert!(matches!(
+            EndpointUri::parse("missing-scheme"),
+            Err(GateError::InvalidEndpointUri { .. })
+        ));
+    }
+
+    #[test]
+    fn policy_rejects_write_without_hitl_duplicates_and_zero_limits() {
+        let bad_write = sample_tag("sp", TagAccess::Write, ApprovalMode::None);
+        assert!(matches!(
+            bad_write.validate(),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        let dup_a = sample_tag("pv", TagAccess::Read, ApprovalMode::None);
+        let dup_b = sample_tag("pv", TagAccess::Read, ApprovalMode::None);
+        assert!(matches!(
+            AssetPolicy::from_tags(
+                Isa95Path::parse("acme/p1").unwrap(),
+                EndpointUri::parse("sim://p1").unwrap(),
+                5,
+                None,
+                0,
+                vec![dup_a, dup_b],
+            ),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        let asset = sample_asset(
+            "acme/p1",
+            vec![sample_tag("pv", TagAccess::Read, ApprovalMode::None)],
+        );
+        assert_eq!(asset.burst, 5);
+        assert_eq!(asset.failure_threshold, DEFAULT_FAILURE_THRESHOLD);
+        assert_eq!(asset.cooldown_duration, DEFAULT_COOLDOWN_DURATION);
+
+        let mut zero_rate = asset.clone();
+        zero_rate.max_polls_per_second = 0;
+        assert!(matches!(
+            zero_rate.validate(),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        let mut zero_burst = asset.clone();
+        zero_burst.burst = 0;
+        assert!(matches!(
+            zero_burst.validate(),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        let mut zero_threshold = asset.clone();
+        zero_threshold.failure_threshold = 0;
+        assert!(matches!(
+            zero_threshold.validate(),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        let mut zero_cooldown = asset.clone();
+        zero_cooldown.cooldown_duration = Duration::ZERO;
+        assert!(matches!(
+            zero_cooldown.validate(),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        assert!(matches!(
+            Policy::from_assets(PolicyMode::ReadOnly, Some(0), vec![]),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+        assert!(matches!(
+            Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset.clone(), asset]),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn authorize_write_enforces_killswitch_and_matching_assets() {
+        let asset = sample_asset(
+            "acme/plant1",
+            vec![
+                sample_tag("pv", TagAccess::Read, ApprovalMode::None),
+                sample_tag("sp", TagAccess::Write, ApprovalMode::HitlRequired),
+            ],
+        );
+        assert_eq!(asset.access_counts(), (1, 1));
+        let ro_only = sample_asset(
+            "acme/plant2",
+            vec![
+                sample_tag("pv1", TagAccess::Read, ApprovalMode::None),
+                sample_tag("pv2", TagAccess::Read, ApprovalMode::None),
+            ],
+        );
+        assert_eq!(ro_only.access_counts(), (2, 0));
+        let path = Isa95Path::parse("acme/plant1").unwrap();
+        let pv = TagName::parse("pv").unwrap();
+        let sp = TagName::parse("sp").unwrap();
+
+        let ro = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset.clone()]).unwrap();
+        assert_eq!(ro.authorize_write(&path, &sp), Err(GateError::ReadOnlyMode));
+
+        let hw = Policy::from_assets(PolicyMode::HitlWrites, None, vec![asset]).unwrap();
+        let (_, tag_pol) = hw.authorize_write(&path, &sp).unwrap();
+        assert_eq!(tag_pol.summary().name, sp);
+        assert!(matches!(
+            hw.authorize_write(&path, &pv),
+            Err(GateError::PolicyDenied { .. })
+        ));
+        let prefix = Isa95Prefix::parse("acme").unwrap();
+        assert_eq!(hw.matching_assets(Some(&prefix)).len(), 1);
+    }
+}

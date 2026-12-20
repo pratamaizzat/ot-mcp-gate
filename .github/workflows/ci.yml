@@ -218,6 +218,51 @@ jobs:
           fi
           python3 .github/scripts/check_test_integrity.py check-ratchet "${ARGS[@]}"
 
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov
+      - name: Enforce line-coverage floor
+        run: cargo llvm-cov --workspace --locked --all-targets --all-features --fail-under-lines 85 --json --output-path head_cov.json
+      - name: Enforce non-decreasing PR coverage ratchet
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_DIR=$(mktemp -d)
+          cleanup() {
+            git worktree remove --force "${BASE_DIR}" >/dev/null 2>&1 || rm -rf "${BASE_DIR}"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "${BASE_DIR}" "origin/${GITHUB_BASE_REF}"
+          if (cd "${BASE_DIR}" && CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo llvm-cov --workspace --locked --all-targets --all-features --json --output-path "${GITHUB_WORKSPACE}/base_cov.json"); then
+            python3 - <<'PY'
+          import json, sys
+          base = json.load(open("base_cov.json"))["data"][0]["totals"]["lines"]["percent"]
+          head = json.load(open("head_cov.json"))["data"][0]["totals"]["lines"]["percent"]
+          print(f"Line coverage ratchet: base={base:.2f}%, head={head:.2f}%")
+          if head + 1e-6 < base:
+              print(f"Coverage regression detected: {head:.2f}% < {base:.2f}%", file=sys.stderr)
+              sys.exit(1)
+          PY
+          else
+            echo "Base commit produced no coverage report; skipping ratchet for bootstrap PR."
+          fi
+
   test:
     name: Test (${{ matrix.os }})
     strategy:
@@ -235,4 +280,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked --all-targets --all-features
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --locked --all-targets --all-features --no-tests=fail
+      - run: cargo test --doc --workspace --locked --all-features
