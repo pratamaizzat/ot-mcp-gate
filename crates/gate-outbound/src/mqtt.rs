@@ -656,3 +656,452 @@ impl OtConnector for MqttConnector {
         Box::pin(async move { self.publish_value(endpoint, node, value).await })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use gate_core::domain::error::GateError;
+    use gate_core::domain::policy::EndpointUri;
+    use gate_core::domain::tag::{DataType, TagValue};
+    use gate_core::ports::ot_connector::OtConnector;
+    use rumqttc::mqttbytes::{QoS as V4QoS, v4};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::transport::{InboundPacket, MAX_PACKET_SIZE, MqttFramed, MqttStream};
+    use super::{
+        MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos, WorkerCommand,
+        WorkerState, fail_map, perform_handshake, resolve_ack,
+    };
+
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ((server, _), client) =
+            tokio::try_join!(listener.accept(), TcpStream::connect(addr)).unwrap();
+        (client, server)
+    }
+
+    async fn write_v4(stream: &mut TcpStream, pkt: &v4::Packet) {
+        let mut buf = BytesMut::new();
+        let _len = pkt.write(&mut buf, MAX_PACKET_SIZE).unwrap();
+        stream.write_all(&buf).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_v4(stream: &mut TcpStream, buf: &mut BytesMut) -> v4::Packet {
+        loop {
+            match v4::Packet::read(buf, MAX_PACKET_SIZE) {
+                Ok(pkt) => return pkt,
+                Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
+                    let n = stream.read_buf(buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                Err(err) => panic!("unexpected v4 decode error: {err}"),
+            }
+        }
+    }
+
+    fn make_config(endpoint: EndpointUri) -> MqttConnectorConfig {
+        let mut topics = BTreeSet::new();
+        topics.insert("plant/t".to_owned());
+        MqttConnectorConfig {
+            endpoint,
+            client_id: "unit-client".to_owned(),
+            protocol_version: MqttProtocolVersion::V311,
+            allowlisted_topics: topics,
+            publish_qos: MqttQos::AtMostOnce,
+            publish_retain: false,
+            keep_alive: Duration::from_millis(100),
+            request_timeout: Duration::from_secs(5),
+            max_payload_age: None,
+            tls_ca_pem: None,
+        }
+    }
+
+    #[test]
+    fn resolve_ack_and_fail_map_handle_pending_entries() {
+        let mut map = BTreeMap::new();
+        resolve_ack(&mut map, 99, true, "PUBACK", "ok");
+
+        let (tx_ok, mut rx_ok) = oneshot::channel();
+        map.insert(1, tx_ok);
+        resolve_ack(&mut map, 1, true, "PUBACK", "ok");
+        rx_ok.try_recv().unwrap().unwrap();
+
+        let (tx_err, mut rx_err) = oneshot::channel();
+        map.insert(2, tx_err);
+        resolve_ack(&mut map, 2, false, "PUBACK", "denied");
+        assert!(matches!(
+            rx_err.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let (tx_fail, mut rx_fail) = oneshot::channel();
+        map.insert(3, tx_fail);
+        fail_map(&mut map, "dropped");
+        assert!(map.is_empty());
+        assert!(matches!(
+            rx_fail.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_alloc_pkid_wraps_and_handles_qos_acks() {
+        let (client, mut server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let mut allow = BTreeSet::new();
+        allow.insert("plant/t".to_owned());
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let mut worker =
+            WorkerState::new(framed, allow, Arc::clone(&cache), Duration::from_secs(10));
+
+        worker.next_pkid = u16::MAX;
+        assert_eq!(worker.alloc_pkid(), u16::MAX);
+        assert_eq!(worker.alloc_pkid(), 1);
+
+        let (tx0, rx0) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::Publish {
+                    topic: "plant/t".to_owned(),
+                    payload: b"1".to_vec(),
+                    qos: MqttQos::AtMostOnce,
+                    retain: false,
+                    ack: tx0,
+                })
+                .await
+        );
+        rx0.await.unwrap().unwrap();
+
+        let (tx_rec_err, rx_rec_err) = oneshot::channel();
+        worker.pending_qos2_rec.insert(44, tx_rec_err);
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubRec {
+                    pkid: 44,
+                    ok: false,
+                    detail: "rejected".to_owned(),
+                }))
+                .await
+        );
+        assert!(matches!(
+            rx_rec_err.await.unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubRec {
+                    pkid: 999,
+                    ok: true,
+                    detail: "unknown".to_owned(),
+                }))
+                .await
+        );
+
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::Publish {
+                    topic: "plant/t".to_owned(),
+                    qos: MqttQos::ExactlyOnce,
+                    pkid: 55,
+                    payload: b"7".to_vec(),
+                }))
+                .await
+        );
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PubRel { pkid: 55 }))
+                .await
+        );
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::PingResp))
+                .await
+        );
+
+        let mut sbuf = BytesMut::new();
+        let _pub0 = read_v4(&mut server, &mut sbuf).await;
+        assert!(matches!(
+            read_v4(&mut server, &mut sbuf).await,
+            v4::Packet::PubRec(_)
+        ));
+        assert!(matches!(
+            read_v4(&mut server, &mut sbuf).await,
+            v4::Packet::PubComp(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_stops_on_disconnect_unexpected_or_io_error() {
+        let (client, _server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let mut worker = WorkerState::new(framed, BTreeSet::new(), cache, Duration::from_secs(10));
+
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::Disconnect {
+                    detail: "bye".to_owned(),
+                }))
+                .await
+        );
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::ConnAck {
+                    ok: true,
+                    detail: "dup".to_owned(),
+                }))
+                .await
+        );
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::SubAck {
+                    pkid: 1,
+                    all_ok: true,
+                    detail: "dup".to_owned(),
+                }))
+                .await
+        );
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::Unexpected { kind: "PINGREQ" }))
+                .await
+        );
+        assert!(
+            !worker
+                .handle_packet_result(Err(GateError::ConnectorError {
+                    reason: "io".to_owned(),
+                }))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_loop_sends_ping_and_exits_when_command_channel_closes() {
+        let (client, mut server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let worker = WorkerState::new(framed, BTreeSet::new(), cache, Duration::from_millis(100));
+        let (tx, rx) = mpsc::channel(4);
+        let task = tokio::spawn(worker.run(rx));
+
+        let mut sbuf = BytesMut::new();
+        let pkt = tokio::time::timeout(Duration::from_secs(5), read_v4(&mut server, &mut sbuf))
+            .await
+            .unwrap();
+        assert!(matches!(pkt, v4::Packet::PingReq));
+        write_v4(&mut server, &v4::Packet::PingResp).await;
+
+        drop(tx);
+        let got_disconnect = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let next_pkt = read_v4(&mut server, &mut sbuf).await;
+                if matches!(next_pkt, v4::Packet::Disconnect) {
+                    return true;
+                }
+                assert!(
+                    matches!(next_pkt, v4::Packet::PingReq),
+                    "unexpected packet while awaiting Disconnect: {next_pkt:?}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert!(got_disconnect);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_caches_pre_suback_publishes_and_times_out_when_stalled() {
+        let (client, mut server) = loopback_pair().await;
+        let endpoint = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let config = make_config(endpoint.clone());
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut sbuf = BytesMut::new();
+            let _conn = read_v4(&mut server, &mut sbuf).await;
+            write_v4(
+                &mut server,
+                &v4::Packet::ConnAck(v4::ConnAck::new(v4::ConnectReturnCode::Success, false)),
+            )
+            .await;
+            let _sub = read_v4(&mut server, &mut sbuf).await;
+            let mut p0 = v4::Publish::new("plant/t", V4QoS::AtMostOnce, b"1".to_vec());
+            p0.pkid = 0;
+            write_v4(&mut server, &v4::Packet::Publish(p0)).await;
+            let mut p1 = v4::Publish::new("plant/t", V4QoS::AtLeastOnce, b"2".to_vec());
+            p1.pkid = 10;
+            write_v4(&mut server, &v4::Packet::Publish(p1)).await;
+            let _ack1 = read_v4(&mut server, &mut sbuf).await;
+            let mut p2 = v4::Publish::new("plant/t", V4QoS::ExactlyOnce, b"3".to_vec());
+            p2.pkid = 11;
+            write_v4(&mut server, &v4::Packet::Publish(p2)).await;
+            let _rec2 = read_v4(&mut server, &mut sbuf).await;
+            write_v4(&mut server, &v4::Packet::PubRel(v4::PubRel::new(11))).await;
+            let _comp2 = read_v4(&mut server, &mut sbuf).await;
+            write_v4(
+                &mut server,
+                &v4::Packet::SubAck(v4::SubAck::new(
+                    1,
+                    vec![v4::SubscribeReasonCode::Success(V4QoS::AtLeastOnce)],
+                )),
+            )
+            .await;
+            drop(done_rx.await);
+        });
+        let mut framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        perform_handshake(&mut framed, &config, 1, &cache)
+            .await
+            .unwrap();
+        done_tx.send(()).unwrap();
+        server_task.await.unwrap();
+        assert_eq!(cache.read().unwrap().get("plant/t").unwrap().bytes, b"3");
+
+        let mut timeout_cfg = make_config(endpoint);
+        timeout_cfg.request_timeout = Duration::from_millis(100);
+        let (c_to, mut s_to) = loopback_pair().await;
+        let (to_tx, to_rx) = oneshot::channel::<()>();
+        let t_to = tokio::spawn(async move {
+            let mut sb = BytesMut::new();
+            let _conn = read_v4(&mut s_to, &mut sb).await;
+            drop(to_rx.await);
+        });
+        let mut f_to = MqttFramed::new(MqttStream::Plain(c_to), MqttProtocolVersion::V311);
+        let timeout_err = perform_handshake(&mut f_to, &timeout_cfg, 1, &cache)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&timeout_err, GateError::ConnectorError { reason } if reason.contains("timed out")),
+            "unexpected handshake timeout error: {timeout_err:?}"
+        );
+        to_tx.send(()).unwrap();
+        t_to.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_bad_connack_suback_and_unexpected_packets() {
+        let endpoint = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let config = make_config(endpoint);
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+
+        for (reply, expected_reason) in [
+            (
+                v4::Packet::ConnAck(v4::ConnAck::new(
+                    v4::ConnectReturnCode::NotAuthorized,
+                    false,
+                )),
+                "rejected CONNECT",
+            ),
+            (v4::Packet::PingResp, "expected MQTT CONNACK"),
+        ] {
+            let (c, mut s) = loopback_pair().await;
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let t = tokio::spawn(async move {
+                let mut sb = BytesMut::new();
+                let _conn = read_v4(&mut s, &mut sb).await;
+                write_v4(&mut s, &reply).await;
+                drop(done_rx.await);
+            });
+            let mut f = MqttFramed::new(MqttStream::Plain(c), MqttProtocolVersion::V311);
+            let err = perform_handshake(&mut f, &config, 1, &cache)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, GateError::ConnectorError { reason } if reason.contains(expected_reason)),
+                "expected `{expected_reason}`, got {err:?}"
+            );
+            done_tx.send(()).unwrap();
+            t.await.unwrap();
+        }
+
+        for (sub_reply, expected_reason) in [
+            (
+                v4::Packet::SubAck(v4::SubAck::new(1, vec![v4::SubscribeReasonCode::Failure])),
+                "rejected SUBSCRIBE",
+            ),
+            (v4::Packet::PingResp, "expected MQTT SUBACK"),
+        ] {
+            let (c, mut s) = loopback_pair().await;
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let t = tokio::spawn(async move {
+                let mut sb = BytesMut::new();
+                let _conn = read_v4(&mut s, &mut sb).await;
+                write_v4(
+                    &mut s,
+                    &v4::Packet::ConnAck(v4::ConnAck::new(v4::ConnectReturnCode::Success, false)),
+                )
+                .await;
+                let _sub = read_v4(&mut s, &mut sb).await;
+                write_v4(&mut s, &sub_reply).await;
+                drop(done_rx.await);
+            });
+            let mut f = MqttFramed::new(MqttStream::Plain(c), MqttProtocolVersion::V311);
+            let err = perform_handshake(&mut f, &config, 1, &cache)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, GateError::ConnectorError { reason } if reason.contains(expected_reason)),
+                "expected `{expected_reason}`, got {err:?}"
+            );
+            done_tx.send(()).unwrap();
+            t.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_endpoint_mismatch_and_drop_aborts_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut sb = BytesMut::new();
+            let _conn = read_v4(&mut s, &mut sb).await;
+            write_v4(
+                &mut s,
+                &v4::Packet::ConnAck(v4::ConnAck::new(v4::ConnectReturnCode::Success, false)),
+            )
+            .await;
+            let _sub = read_v4(&mut s, &mut sb).await;
+            write_v4(
+                &mut s,
+                &v4::Packet::SubAck(v4::SubAck::new(
+                    1,
+                    vec![v4::SubscribeReasonCode::Success(V4QoS::AtLeastOnce)],
+                )),
+            )
+            .await;
+            drop(done_rx.await);
+        });
+
+        let endpoint = EndpointUri::parse(&format!("mqtt://{addr}")).unwrap();
+        let connector = MqttConnector::connect(make_config(endpoint.clone()))
+            .await
+            .unwrap();
+
+        let other = EndpointUri::parse("mqtt://127.0.0.1:19999").unwrap();
+        let mismatch_err = connector
+            .read(&other, "plant/t", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&mismatch_err, GateError::ConnectorError { reason } if reason.contains("endpoint mismatch")),
+            "unexpected endpoint mismatch error: {mismatch_err:?}"
+        );
+        connector
+            .write(&endpoint, "plant/t", &TagValue::Int64(5))
+            .await
+            .unwrap();
+        drop(connector);
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
+}

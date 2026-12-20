@@ -1072,11 +1072,16 @@ mod tests {
 
         for bad in [
             "",
+            " ns=0;i=1",
+            "ns=0;i=1\n",
             "bad-node",
             "ns=abc;i=1",
+            "x=1;i=1",
             "ns=2;s=",
             "ns=2;g=1234",
+            "ns=2;i=",
             "ns=2;i=-1",
+            "ns=2;i=99999999999999999",
             "ns=99999;i=1",
             "ns=2;i=+1",
         ] {
@@ -1085,6 +1090,153 @@ mod tests {
                 Err(GateError::ConnectorError { .. })
             ));
         }
+
+        for bad_wire in [
+            vec![0x05],
+            vec![0x03, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            vec![0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            assert!(matches!(
+                ByteCursor::new(&bad_wire).read_node_id(),
+                Err(GateError::ConnectorError { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn writer_and_cursor_handle_optional_localized_text_and_data_values() {
+        let mut writer = ByteWriter::with_capacity(16);
+        assert!(writer.is_empty());
+        writer.write_ua_byte_string(None).unwrap();
+        writer.write_localized_text(&LocalizedText::null()).unwrap();
+        writer
+            .write_localized_text(&LocalizedText {
+                locale: Some("en".to_owned()),
+                text: None,
+            })
+            .unwrap();
+        writer
+            .write_localized_text(&LocalizedText {
+                locale: None,
+                text: Some("hi".to_owned()),
+            })
+            .unwrap();
+        let empty_dv = DataValue::with_status(None, StatusCode::GOOD);
+        writer.write_data_value(&empty_dv).unwrap();
+        let bare_dv = DataValue {
+            value: None,
+            status: None,
+            source_timestamp: None,
+            source_picoseconds: None,
+            server_timestamp: None,
+            server_picoseconds: None,
+        };
+        writer.write_data_value(&bare_dv).unwrap();
+        assert!(!writer.is_empty());
+
+        let bytes = writer.into_bytes();
+        let mut cursor = ByteCursor::new(&bytes);
+        assert_eq!(cursor.read_ua_byte_string(MAX_STRING_BYTES).unwrap(), None);
+        assert_eq!(cursor.read_localized_text().unwrap(), LocalizedText::null());
+        assert_eq!(
+            cursor.read_localized_text().unwrap(),
+            LocalizedText {
+                locale: Some("en".to_owned()),
+                text: None,
+            }
+        );
+        assert_eq!(
+            cursor.read_localized_text().unwrap(),
+            LocalizedText {
+                locale: None,
+                text: Some("hi".to_owned()),
+            }
+        );
+        assert_eq!(cursor.read_data_value().unwrap(), empty_dv);
+        assert_eq!(cursor.read_data_value().unwrap(), bare_dv);
+        assert_eq!(cursor.remaining(), 0);
+        assert_eq!(cursor.position(), bytes.len());
+
+        assert!(matches!(
+            cursor.take_bytes(usize::MAX),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            cursor.take_bytes(1),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn cursor_rejects_invalid_lengths_utf8_and_variants() {
+        assert_eq!(
+            ByteCursor::new(&(-1_i32).to_le_bytes())
+                .read_array_len(10)
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            ByteCursor::new(&(-2_i32).to_le_bytes()).read_array_len(10),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            ByteCursor::new(&(11_i32).to_le_bytes()).read_array_len(10),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            ByteCursor::new(&(10_i32).to_le_bytes()).read_ua_string(4),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            ByteCursor::new(&(4_i32).to_le_bytes()).read_ua_string(10),
+            Err(GateError::ConnectorError { .. })
+        ));
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&(2_i32).to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert!(matches!(
+            ByteCursor::new(&bad_utf8).read_ua_string(10),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            ByteCursor::new(&[0x04]).read_localized_text(),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            ByteCursor::new(&[99_u8]).read_variant(),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn qualified_name_null_and_variant_tag_conversions() {
+        assert_eq!(
+            QualifiedName::null(),
+            QualifiedName {
+                namespace_index: 0,
+                name: None
+            }
+        );
+        assert_eq!(
+            Variant::Float(f32::NAN).to_tag_value(),
+            Err(GateError::NonFiniteFloat)
+        );
+        assert_eq!(
+            Variant::from_tag_value(&TagValue::Bool(false)),
+            Variant::Boolean(false)
+        );
+        assert_eq!(
+            Variant::from_tag_value(&TagValue::Int64(7)),
+            Variant::Int64(7)
+        );
+        assert_eq!(
+            Variant::from_tag_value(&TagValue::float64(1.25).unwrap()),
+            Variant::Double(1.25)
+        );
+        assert_eq!(
+            Variant::from_tag_value(&TagValue::String("s".to_owned())),
+            Variant::String(Some("s".to_owned()))
+        );
     }
 
     #[test]

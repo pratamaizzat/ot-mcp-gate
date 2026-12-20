@@ -337,9 +337,14 @@ mod tests {
             "mqtt://:1883",
             "mqtt://[::1",
             "mqtt://[]",
+            "mqtt://[[::1]]:1883",
             "mqtt://[::1]extra",
             "mqtt://::1:1883",
+            "mqtt://broker]",
+            "mqtt://broker]:1883",
             "mqtt://broker/path",
+            "mqtt://broker?x=1",
+            "mqtt://broker#frag",
             "mqtt://user@broker:1883",
         ] {
             let uri = EndpointUri::parse(bad).unwrap();
@@ -354,11 +359,23 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_rejects_missing_tls_ca_wildcards_and_empty_fields() {
+    fn qos_conversions_roundtrip_for_v4_and_v5() {
+        for qos in [
+            MqttQos::AtMostOnce,
+            MqttQos::AtLeastOnce,
+            MqttQos::ExactlyOnce,
+        ] {
+            assert_eq!(MqttQos::from_v4(qos.to_v4()), qos);
+            assert_eq!(MqttQos::from_v5(qos.to_v5()), qos);
+        }
+        assert_eq!(MqttQos::default(), MqttQos::AtMostOnce);
+        assert_eq!(MqttProtocolVersion::default(), MqttProtocolVersion::V311);
+    }
+
+    fn sample_config() -> MqttConnectorConfig {
         let mut topics = BTreeSet::new();
         topics.insert("plant/temp".to_owned());
-
-        let base = MqttConnectorConfig {
+        MqttConnectorConfig {
             endpoint: EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap(),
             client_id: "gate-1".to_owned(),
             protocol_version: MqttProtocolVersion::V311,
@@ -369,12 +386,47 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             max_payload_age: None,
             tls_ca_pem: None,
-        };
+        }
+    }
+
+    #[test]
+    fn config_validation_enforces_keep_alive_and_timeout_bounds() {
+        let base = sample_config();
         let (is_tls, host, port, keep_alive_secs) = base.validate().unwrap();
         assert!(!is_tls);
         assert_eq!(host, "127.0.0.1");
         assert_eq!(port, 1883);
         assert_eq!(keep_alive_secs, 30);
+
+        let mut sub_sec = base.clone();
+        sub_sec.keep_alive = Duration::from_millis(250);
+        assert_eq!(sub_sec.validate().unwrap().3, 1);
+
+        let mut zero_timeout = base.clone();
+        zero_timeout.request_timeout = Duration::ZERO;
+        assert!(matches!(
+            zero_timeout.validate(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut zero_keep_alive = base.clone();
+        zero_keep_alive.keep_alive = Duration::ZERO;
+        assert!(matches!(
+            zero_keep_alive.validate(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut huge_keep_alive = base;
+        huge_keep_alive.keep_alive = Duration::from_secs(u64::from(u16::MAX) + 1);
+        assert!(matches!(
+            huge_keep_alive.validate(),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn config_validation_rejects_missing_tls_ca_wildcards_and_empty_fields() {
+        let base = sample_config();
 
         let mut tls_missing_ca = base.clone();
         tls_missing_ca.endpoint = EndpointUri::parse("mqtts://127.0.0.1:8883").unwrap();
@@ -383,18 +435,29 @@ mod tests {
             Err(GateError::ConnectorError { .. })
         ));
 
-        let mut wildcard = base.clone();
-        wildcard.allowlisted_topics.insert("plant/#".to_owned());
+        let mut empty_topics = base.clone();
+        empty_topics.allowlisted_topics.clear();
         assert!(matches!(
-            wildcard.validate(),
+            empty_topics.validate(),
             Err(GateError::ConnectorError { .. })
         ));
 
-        let mut empty_client = base;
-        empty_client.client_id.clear();
-        assert!(matches!(
-            empty_client.validate(),
-            Err(GateError::ConnectorError { .. })
-        ));
+        for bad_topic in ["", "plant/#", "plant/+/temp", "plant/\ntemp"] {
+            let mut cfg = base.clone();
+            cfg.allowlisted_topics.insert(bad_topic.to_owned());
+            assert!(
+                matches!(cfg.validate(), Err(GateError::ConnectorError { .. })),
+                "expected error for bad topic `{bad_topic}`"
+            );
+        }
+
+        for bad_client in ["", "   "] {
+            let mut cfg = base.clone();
+            cfg.client_id = bad_client.to_owned();
+            assert!(matches!(
+                cfg.validate(),
+                Err(GateError::ConnectorError { .. })
+            ));
+        }
     }
 }

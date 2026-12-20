@@ -1259,14 +1259,29 @@ fn skip_signature(cursor: &mut ByteCursor<'_>) -> Result<(), GateError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_FINAL, FrameHeader, HEADER_LEN, MAX_MESSAGE_SIZE, MessageType, decode_err_frame,
-        encode_err_frame, encode_frame,
+        AckMessage, CHUNK_FINAL, FrameHeader, HEADER_LEN, HelloMessage, MAX_MESSAGE_SIZE,
+        MessageType, RequestHeader, ResponseHeader, SymmetricHeader,
+        decode_activate_session_identity, decode_activate_session_response, decode_err_frame,
+        decode_opn_prefix, decode_read_response, decode_symmetric_prefix, decode_write_response,
+        encode_close_session_response, encode_err_frame, encode_frame, encode_opn_frame,
+        encode_symmetric_frame, read_extension_object, skip_diagnostic_info,
     };
-    use crate::opcua::codec::StatusCode;
+    use crate::opcua::codec::{ByteCursor, ByteWriter, StatusCode, UaNodeId};
     use gate_core::domain::error::GateError;
 
     #[test]
     fn frame_header_validates_bounds_and_types() {
+        for msg_type in [
+            MessageType::Hel,
+            MessageType::Ack,
+            MessageType::Err,
+            MessageType::Opn,
+            MessageType::Msg,
+            MessageType::Clo,
+        ] {
+            assert_eq!(MessageType::parse(msg_type.as_bytes()).unwrap(), msg_type);
+        }
+
         let frame = encode_frame(MessageType::Hel, b"hello").unwrap();
         let hdr: [u8; HEADER_LEN] = frame[..HEADER_LEN].try_into().unwrap();
         let decoded = FrameHeader::decode(hdr).unwrap();
@@ -1274,9 +1289,25 @@ mod tests {
         assert_eq!(decoded.chunk_type, CHUNK_FINAL);
         assert_eq!(decoded.body_len().unwrap(), 5);
 
+        let non_final = [b'M', b'S', b'G', b'C', 8, 0, 0, 0];
+        assert!(matches!(
+            FrameHeader::decode(non_final),
+            Err(GateError::ConnectorError { .. })
+        ));
+
         let too_small = [b'A', b'C', b'K', b'F', 7, 0, 0, 0];
         assert!(matches!(
             FrameHeader::decode(too_small),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let bad_hdr = FrameHeader {
+            msg_type: MessageType::Msg,
+            chunk_type: CHUNK_FINAL,
+            message_size: 4,
+        };
+        assert!(matches!(
+            bad_hdr.body_len(),
             Err(GateError::ConnectorError { .. })
         ));
 
@@ -1295,6 +1326,10 @@ mod tests {
             FrameHeader::decode(too_large),
             Err(GateError::ConnectorError { .. })
         ));
+        assert!(matches!(
+            encode_frame(MessageType::Msg, &vec![0_u8; MAX_MESSAGE_SIZE]),
+            Err(GateError::ConnectorError { .. })
+        ));
 
         let bad_type = [b'B', b'A', b'D', b'F', 8, 0, 0, 0];
         assert!(matches!(
@@ -1309,5 +1344,230 @@ mod tests {
         let err = decode_err_frame(&encoded[HEADER_LEN..]);
         assert!(err.to_string().contains("0x80340000"));
         assert!(err.to_string().contains("denied"));
+
+        let no_reason = encode_err_frame(StatusCode::BAD_NODE_ID_UNKNOWN, None).unwrap();
+        let err_none = decode_err_frame(&no_reason[HEADER_LEN..]);
+        assert!(err_none.to_string().contains("0x80340000"));
+
+        let empty_reason = encode_err_frame(StatusCode::BAD_NODE_ID_UNKNOWN, Some("")).unwrap();
+        let err_empty = decode_err_frame(&empty_reason[HEADER_LEN..]);
+        assert!(err_empty.to_string().contains("0x80340000"));
+
+        let truncated = decode_err_frame(&[1, 2]);
+        assert!(truncated.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn hello_ack_extension_and_diagnostic_decoders_handle_edge_cases() {
+        let hel = HelloMessage {
+            protocol_version: 0,
+            receive_buffer_size: 65_536,
+            send_buffer_size: 65_536,
+            max_message_size: 65_536,
+            max_chunk_count: 1,
+            endpoint_url: "opcua://127.0.0.1:4840".to_owned(),
+        };
+        let hel_frame = hel.encode_frame().unwrap();
+        assert_eq!(
+            HelloMessage::decode_body(&hel_frame[HEADER_LEN..]).unwrap(),
+            hel
+        );
+
+        let mut null_hel = ByteWriter::new();
+        for _ in 0..5 {
+            null_hel.write_u32(0);
+        }
+        null_hel.write_ua_string(None).unwrap();
+        assert!(matches!(
+            HelloMessage::decode_body(null_hel.as_slice()),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let ack = AckMessage {
+            protocol_version: 0,
+            receive_buffer_size: 65_536,
+            send_buffer_size: 65_536,
+            max_message_size: 65_536,
+            max_chunk_count: 1,
+        };
+        let ack_frame = ack.encode_frame().unwrap();
+        assert_eq!(
+            AckMessage::decode_body(&ack_frame[HEADER_LEN..]).unwrap(),
+            ack
+        );
+
+        let mut ext_xml = ByteWriter::new();
+        ext_xml.write_node_id(&UaNodeId::numeric(0, 1)).unwrap();
+        ext_xml.write_u8(0x02);
+        ext_xml.write_ua_string(Some("<x/>")).unwrap();
+        let parsed_xml = read_extension_object(&mut ByteCursor::new(ext_xml.as_slice())).unwrap();
+        assert_eq!(parsed_xml.body, Some(b"<x/>".to_vec()));
+
+        let mut ext_bad = ByteWriter::new();
+        ext_bad.write_node_id(&UaNodeId::numeric(0, 1)).unwrap();
+        ext_bad.write_u8(0x09);
+        assert!(matches!(
+            read_extension_object(&mut ByteCursor::new(ext_bad.as_slice())),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut diag_full = ByteWriter::new();
+        diag_full.write_u8(0x7F);
+        diag_full.write_i32(1);
+        diag_full.write_i32(2);
+        diag_full.write_i32(3);
+        diag_full.write_i32(4);
+        diag_full.write_ua_string(Some("info")).unwrap();
+        diag_full.write_status_code(StatusCode::GOOD);
+        diag_full.write_u8(0x00);
+        skip_diagnostic_info(&mut ByteCursor::new(diag_full.as_slice()), 0).unwrap();
+        assert!(matches!(
+            skip_diagnostic_info(&mut ByteCursor::new(&[0x80]), 0),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            skip_diagnostic_info(&mut ByteCursor::new(&[0x00]), 9),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn service_headers_and_prefixes_validate_inputs() {
+        let mut resp_with_table = ByteWriter::new();
+        resp_with_table.write_i64(1);
+        resp_with_table.write_u32(2);
+        resp_with_table.write_status_code(StatusCode::GOOD);
+        resp_with_table.write_u8(0x00);
+        resp_with_table.write_i32(1);
+        resp_with_table.write_ua_string(Some("s")).unwrap();
+        resp_with_table
+            .write_node_id(&UaNodeId::numeric(0, 0))
+            .unwrap();
+        resp_with_table.write_u8(0x00);
+        let hdr = ResponseHeader::decode(&mut ByteCursor::new(resp_with_table.as_slice())).unwrap();
+        assert_eq!(hdr.request_handle, 2);
+        hdr.verify_service_result().unwrap();
+
+        let bad_opn = {
+            let mut w = ByteWriter::new();
+            w.write_u32(1);
+            w.write_ua_string(Some("http://invalid/policy")).unwrap();
+            w.into_bytes()
+        };
+        assert!(matches!(
+            decode_opn_prefix(&bad_opn),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let bad_sym = {
+            let mut w = ByteWriter::new();
+            w.write_u32(1);
+            w.write_u32(2);
+            w.write_u32(3);
+            w.write_u32(4);
+            w.write_node_id(&UaNodeId::String {
+                namespace: 2,
+                identifier: "bad".to_owned(),
+            })
+            .unwrap();
+            w.into_bytes()
+        };
+        assert!(matches!(
+            decode_symmetric_prefix(&bad_sym),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn activate_read_write_and_close_frames_encode_and_decode_cleanly() {
+        let mut act_req = ByteWriter::new();
+        RequestHeader::new(UaNodeId::numeric(0, 0), 1, 100)
+            .encode(&mut act_req)
+            .unwrap();
+        act_req.write_ua_string(None).unwrap();
+        act_req.write_ua_byte_string(None).unwrap();
+        act_req.write_i32(1);
+        act_req.write_ua_byte_string(Some(b"cert")).unwrap();
+        act_req.write_i32(1);
+        act_req.write_ua_string(Some("en-US")).unwrap();
+        act_req.write_node_id(&UaNodeId::numeric(0, 0)).unwrap();
+        act_req.write_u8(0x00);
+        act_req.write_ua_string(None).unwrap();
+        act_req.write_ua_byte_string(None).unwrap();
+        let (decoded_act_hdr, decoded_act_token) =
+            decode_activate_session_identity(&mut ByteCursor::new(act_req.as_slice())).unwrap();
+        assert_eq!(decoded_act_hdr.request_handle, 1);
+        assert_eq!(decoded_act_token.type_id, UaNodeId::numeric(0, 0));
+
+        let mut act_resp = ByteWriter::new();
+        ResponseHeader::ok(1).encode(&mut act_resp).unwrap();
+        act_resp.write_ua_byte_string(None).unwrap();
+        act_resp.write_i32(1);
+        act_resp.write_status_code(StatusCode::GOOD);
+        act_resp.write_i32(1);
+        act_resp.write_u8(0x00);
+        let hdr =
+            decode_activate_session_response(&mut ByteCursor::new(act_resp.as_slice())).unwrap();
+        assert_eq!(hdr.request_handle, 1);
+        hdr.verify_service_result().unwrap();
+
+        let mut read_resp = ByteWriter::new();
+        ResponseHeader::ok(1).encode(&mut read_resp).unwrap();
+        read_resp.write_i32(0);
+        read_resp.write_i32(1);
+        read_resp.write_u8(0x00);
+        assert_eq!(
+            decode_read_response(&mut ByteCursor::new(read_resp.as_slice()))
+                .unwrap()
+                .1
+                .len(),
+            0
+        );
+
+        let mut write_resp = ByteWriter::new();
+        ResponseHeader::ok(1).encode(&mut write_resp).unwrap();
+        write_resp.write_i32(0);
+        write_resp.write_i32(1);
+        write_resp.write_u8(0x00);
+        assert_eq!(
+            decode_write_response(&mut ByteCursor::new(write_resp.as_slice()))
+                .unwrap()
+                .1
+                .len(),
+            0
+        );
+
+        let closed = encode_close_session_response(&ResponseHeader::ok(5)).unwrap();
+        let closed_hdr = ResponseHeader::decode(&mut ByteCursor::new(&closed)).unwrap();
+        assert_eq!(closed_hdr.request_handle, 5);
+
+        let opn = encode_opn_frame(1, 1, 1, 446, &[]).unwrap();
+        let (opn_chan, opn_svc, _) = decode_opn_prefix(&opn[HEADER_LEN..]).unwrap();
+        assert_eq!((opn_chan, opn_svc), (1, 446));
+
+        let sym = encode_symmetric_frame(
+            MessageType::Msg,
+            SymmetricHeader {
+                channel_id: 1,
+                token_id: 2,
+                sequence_number: 3,
+                request_id: 4,
+            },
+            631,
+            &[],
+        )
+        .unwrap();
+        let (channel_id, token_id, sequence_number, request_id, service_id, _) =
+            decode_symmetric_prefix(&sym[HEADER_LEN..]).unwrap();
+        assert_eq!(
+            (
+                channel_id,
+                token_id,
+                sequence_number,
+                request_id,
+                service_id
+            ),
+            (1, 2, 3, 4, 631)
+        );
     }
 }
