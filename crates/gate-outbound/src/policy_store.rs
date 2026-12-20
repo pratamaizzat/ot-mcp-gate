@@ -125,14 +125,25 @@ fn create_unique_temp_file(
     file_name: &str,
 ) -> Result<(PathBuf, fs::File), GateError> {
     let pid = std::process::id();
-    for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
+    create_unique_temp_file_with(parent, || {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{file_name}.tmp-{pid}-{nanos}-{seq}");
-        let tmp_path = parent.join(tmp_name);
+        format!(".{file_name}.tmp-{pid}-{nanos}-{seq}")
+    })
+}
+
+fn create_unique_temp_file_with<F>(
+    parent: &Path,
+    mut next_name: F,
+) -> Result<(PathBuf, fs::File), GateError>
+where
+    F: FnMut() -> String,
+{
+    for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
+        let tmp_path = parent.join(next_name());
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -332,5 +343,64 @@ assets:
             serialize_policy_yaml(&policy),
             Err(GateError::PolicyInvalid { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn atomic_save_load_trailing_newline_and_temp_collisions() {
+        use gate_core::ports::policy_store::PolicyStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ot-mcp-gate-policy-unit-{}-{}",
+            std::process::id(),
+            super::TMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.yaml");
+        let policy = parse_policy_yaml(
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 5\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n",
+        )
+        .unwrap();
+
+        let serialized = serialize_policy_yaml(&policy).unwrap();
+        assert!(serialized.ends_with('\n'));
+        assert!(!serialized.ends_with("\n\n"));
+
+        let store = YamlPolicyStore::new(&policy_path);
+        store.save(&policy).await.unwrap();
+        let loaded = store.load().await.unwrap();
+        assert_eq!(loaded, policy);
+
+        let missing_dir_path = dir.join("nonexistent-sub").join("policy.yaml");
+        let missing_err =
+            super::write_file_atomically(&missing_dir_path, serialized.as_bytes()).unwrap_err();
+        assert!(
+            matches!(&missing_err, GateError::PolicyStoreError { reason } if reason.contains("failed to create temporary policy file")),
+            "unexpected missing-dir error: {missing_err:?}"
+        );
+
+        let occupied = dir.join("occupied.tmp");
+        std::fs::write(&occupied, b"busy").unwrap();
+        let mut attempt = 0_usize;
+        let (created_path, created_file) = super::create_unique_temp_file_with(&dir, || {
+            attempt = attempt.saturating_add(1);
+            if attempt == 1 {
+                "occupied.tmp".to_owned()
+            } else {
+                "fresh.tmp".to_owned()
+            }
+        })
+        .unwrap();
+        drop(created_file);
+        assert_eq!(attempt, 2);
+        assert_eq!(created_path, dir.join("fresh.tmp"));
+
+        let exhaust_err =
+            super::create_unique_temp_file_with(&dir, || "occupied.tmp".to_owned()).unwrap_err();
+        assert!(
+            matches!(&exhaust_err, GateError::PolicyStoreError { reason } if reason.contains("repeated collisions")),
+            "unexpected collision-exhaustion error: {exhaust_err:?}"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

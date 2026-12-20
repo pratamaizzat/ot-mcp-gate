@@ -142,6 +142,7 @@ pub fn encode_payload(value: &TagValue) -> Result<Vec<u8>, GateError> {
 
 #[cfg(test)]
 mod tests {
+    use gate_core::domain::error::GateError;
     use gate_core::domain::tag::{DataType, TagValue};
 
     use super::{decode_payload, encode_payload};
@@ -185,15 +186,24 @@ mod tests {
     fn rejects_invalid_and_mismatched_payloads() {
         for (bytes, data_type) in [
             (&[0xFF_u8, 0xFE_u8][..], DataType::String),
+            (&[0xFF_u8][..], DataType::Bool),
             (br#""true""#, DataType::Bool),
             (b"1", DataType::Bool),
+            (b"null", DataType::Bool),
+            (b"[true]", DataType::Bool),
+            (br#"{"v":true}"#, DataType::Bool),
             (b"1.5", DataType::Int64),
             (b"1.0", DataType::Int64),
             (br#""42""#, DataType::Int64),
             (b"true", DataType::Int64),
+            (b"null", DataType::Int64),
+            (b"[1]", DataType::Int64),
+            (br#"{"v":1}"#, DataType::Int64),
             (b"99999999999999999999999999", DataType::Int64),
             (br#""12.3""#, DataType::Float64),
             (b"false", DataType::Float64),
+            (b"null", DataType::Float64),
+            (b"[1.0]", DataType::Float64),
             (b"NaN", DataType::Float64),
             (b"Infinity", DataType::Float64),
             (b"1e309", DataType::Float64),
@@ -202,5 +212,48 @@ mod tests {
             let err = decode_payload(bytes, data_type).unwrap_err();
             assert_ne!(err.to_string(), "");
         }
+
+        assert_eq!(
+            decode_payload(b"null", DataType::Bool),
+            Err(GateError::TypeMismatch {
+                expected: "bool",
+                actual: "null",
+            })
+        );
+        assert_eq!(
+            decode_payload(b"true", DataType::Int64),
+            Err(GateError::TypeMismatch {
+                expected: "int64",
+                actual: "bool",
+            })
+        );
+        assert_eq!(
+            decode_payload(b"1", DataType::Bool),
+            Err(GateError::TypeMismatch {
+                expected: "bool",
+                actual: "number",
+            })
+        );
+        assert_eq!(
+            decode_payload(br#""txt""#, DataType::Bool),
+            Err(GateError::TypeMismatch {
+                expected: "bool",
+                actual: "string",
+            })
+        );
+        assert_eq!(
+            decode_payload(b"[1]", DataType::Float64),
+            Err(GateError::TypeMismatch {
+                expected: "float64",
+                actual: "array",
+            })
+        );
+        assert_eq!(
+            decode_payload(br#"{"a":1}"#, DataType::Float64),
+            Err(GateError::TypeMismatch {
+                expected: "float64",
+                actual: "object",
+            })
+        );
     }
 }

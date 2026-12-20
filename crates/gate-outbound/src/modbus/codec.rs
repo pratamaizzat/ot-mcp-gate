@@ -198,9 +198,6 @@ fn f64_to_finite_f32(value: f64) -> Result<f32, GateError> {
     let exp64 = (bits >> 52) & 0x7FF;
     let frac64 = bits & 0x000F_FFFF_FFFF_FFFF;
 
-    if exp64 == 0 && frac64 == 0 {
-        return Ok(f32::from_bits(sign_f32));
-    }
     if exp64 >= 1151 {
         return Err(GateError::ConnectorError {
             reason: format!("float value {value} overflows IEEE-754 f32 range"),
@@ -236,14 +233,16 @@ fn round_normal_f32(value: f64, sign_f32: u32, exp64: u64, frac64: u64) -> Resul
     let frac_u32 = u32::try_from(final_frac).map_err(|err| GateError::ConnectorError {
         reason: format!("f32 mantissa conversion overflow: {err}"),
     })?;
-    Ok(f32::from_bits(sign_f32 | (exp_u32 << 23) | frac_u32))
+    Ok(f32::from_bits(
+        sign_f32.wrapping_add(exp_u32 << 23).wrapping_add(frac_u32),
+    ))
 }
 
 fn round_subnormal_f32(sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, GateError> {
     if exp64 < 873 {
         return Ok(f32::from_bits(sign_f32));
     }
-    let sig = (1_u64 << 52) | frac64;
+    let sig = (1_u64 << 52).wrapping_add(frac64);
     let shift = 926_u64.saturating_sub(exp64);
     let shift_u32 = u32::try_from(shift).map_err(|err| GateError::ConnectorError {
         reason: format!("f32 subnormal shift conversion overflow: {err}"),
@@ -257,7 +256,7 @@ fn round_subnormal_f32(sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, Ga
     let mant_u32 = u32::try_from(rounded_mant).map_err(|err| GateError::ConnectorError {
         reason: format!("f32 subnormal mantissa conversion overflow: {err}"),
     })?;
-    Ok(f32::from_bits(sign_f32 | mant_u32))
+    Ok(f32::from_bits(sign_f32.wrapping_add(mant_u32)))
 }
 
 #[cfg(test)]
@@ -471,6 +470,22 @@ mod tests {
                 expected: "int64",
                 actual: "bool",
             })
+        );
+    }
+
+    #[test]
+    fn f64_to_finite_f32_rounds_normal_ties_and_above_half_correctly() {
+        let one_bits = 1.0_f64.to_bits();
+        let exact_tie_even = f64::from_bits(one_bits.wrapping_add(0x1000_0000));
+        assert_eq!(
+            f64_to_finite_f32(exact_tie_even).unwrap().to_bits(),
+            1.0_f32.to_bits()
+        );
+
+        let above_half_even = f64::from_bits(one_bits.wrapping_add(0x1000_0001));
+        assert_eq!(
+            f64_to_finite_f32(above_half_even).unwrap().to_bits(),
+            1.0_f32.to_bits().wrapping_add(1)
         );
     }
 }

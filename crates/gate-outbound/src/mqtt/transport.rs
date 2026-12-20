@@ -52,23 +52,19 @@ impl MqttStream {
         })
     }
 
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), GateError> {
+    async fn write_all_and_flush(&mut self, bytes: &[u8]) -> Result<(), GateError> {
         let res = match self {
-            Self::Plain(stream) => stream.write_all(bytes).await,
-            Self::Tls(stream) => stream.write_all(bytes).await,
+            Self::Plain(stream) => match stream.write_all(bytes).await {
+                Ok(()) => stream.flush().await,
+                Err(err) => Err(err),
+            },
+            Self::Tls(stream) => match stream.write_all(bytes).await {
+                Ok(()) => stream.flush().await,
+                Err(err) => Err(err),
+            },
         };
         res.map_err(|err| GateError::ConnectorError {
             reason: format!("MQTT socket write failed: {err}"),
-        })
-    }
-
-    async fn flush(&mut self) -> Result<(), GateError> {
-        let res = match self {
-            Self::Plain(stream) => stream.flush().await,
-            Self::Tls(stream) => stream.flush().await,
-        };
-        res.map_err(|err| GateError::ConnectorError {
-            reason: format!("MQTT socket flush failed: {err}"),
         })
     }
 }
@@ -236,8 +232,9 @@ impl MqttFramed {
                     reason: "MQTT inbound frame buffer exceeded maximum packet size".to_owned(),
                 });
             }
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
-            if n == 0 {
+            let before_len = self.read_buf.len();
+            let _bytes_read = self.stream.read_buf(&mut self.read_buf).await?;
+            if self.read_buf.len() == before_len {
                 return Err(GateError::ConnectorError {
                     reason: "MQTT broker closed connection unexpectedly".to_owned(),
                 });
@@ -442,8 +439,7 @@ impl MqttFramed {
     }
 
     async fn flush_write_buf(&mut self) -> Result<(), GateError> {
-        self.stream.write_all(&self.write_buf).await?;
-        self.stream.flush().await?;
+        self.stream.write_all_and_flush(&self.write_buf).await?;
         self.write_buf.clear();
         Ok(())
     }
@@ -574,9 +570,19 @@ fn map_v5_packet(packet: v5::Packet) -> Result<InboundPacket, GateError> {
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
+    use std::time::Duration;
 
-    use super::build_tls_config;
+    use bytes::Bytes;
+    use gate_core::domain::error::GateError;
+    use rumqttc::mqttbytes::{QoS as V4QoS, v4};
+    use rumqttc::v5::mqttbytes::{QoS as V5QoS, v5};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{
+        InboundPacket, MAX_PACKET_SIZE, MqttFramed, MqttProtocolVersion, MqttQos, MqttStream,
+        build_tls_config, map_v4_packet, map_v5_packet, open_stream,
+    };
 
     #[test]
     fn tls_config_fails_closed_on_missing_or_invalid_pem() {
@@ -592,5 +598,531 @@ mod tests {
             build_tls_config(Some(b"not a valid pem")),
             Err(GateError::ConnectorError { .. })
         ));
+        assert!(matches!(
+            build_tls_config(Some(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+            )),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn map_v4_packet_covers_ack_and_session_variants() {
+        assert!(matches!(
+            map_v4_packet(v4::Packet::ConnAck(v4::ConnAck::new(
+                v4::ConnectReturnCode::Success,
+                false
+            ))),
+            InboundPacket::ConnAck { ok: true, .. }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::ConnAck(v4::ConnAck::new(
+                v4::ConnectReturnCode::NotAuthorized,
+                false
+            ))),
+            InboundPacket::ConnAck { ok: false, .. }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::SubAck(v4::SubAck::new(1, Vec::new()))),
+            InboundPacket::SubAck {
+                pkid: 1,
+                all_ok: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::SubAck(v4::SubAck::new(
+                2,
+                vec![v4::SubscribeReasonCode::Failure]
+            ))),
+            InboundPacket::SubAck {
+                pkid: 2,
+                all_ok: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PubAck(v4::PubAck::new(3))),
+            InboundPacket::PubAck {
+                pkid: 3,
+                ok: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PubRec(v4::PubRec::new(4))),
+            InboundPacket::PubRec {
+                pkid: 4,
+                ok: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PubRel(v4::PubRel::new(5))),
+            InboundPacket::PubRel { pkid: 5 }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PubComp(v4::PubComp::new(6))),
+            InboundPacket::PubComp {
+                pkid: 6,
+                ok: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn map_v4_packet_covers_control_and_unexpected_variants() {
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PingResp),
+            InboundPacket::PingResp
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::Disconnect),
+            InboundPacket::Disconnect { .. }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::Connect(v4::Connect::new("c"))),
+            InboundPacket::Unexpected { kind: "CONNECT" }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::Subscribe(v4::Subscribe::new(
+                "t",
+                V4QoS::AtMostOnce
+            ))),
+            InboundPacket::Unexpected { kind: "SUBSCRIBE" }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::Unsubscribe(v4::Unsubscribe::new("t"))),
+            InboundPacket::Unexpected {
+                kind: "UNSUBSCRIBE"
+            }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::UnsubAck(v4::UnsubAck::new(7))),
+            InboundPacket::Unexpected { kind: "UNSUBACK" }
+        ));
+        assert!(matches!(
+            map_v4_packet(v4::Packet::PingReq),
+            InboundPacket::Unexpected { kind: "PINGREQ" }
+        ));
+    }
+
+    #[test]
+    fn map_v5_packet_covers_ack_variants_and_rejects_bad_utf8() {
+        assert!(matches!(
+            map_v5_packet(v5::Packet::ConnAck(v5::ConnAck {
+                session_present: false,
+                code: v5::ConnectReturnCode::NotAuthorized,
+                properties: None,
+            }))
+            .unwrap(),
+            InboundPacket::ConnAck { ok: false, .. }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::SubAck(v5::SubAck {
+                pkid: 1,
+                return_codes: vec![v5::SubscribeReasonCode::NotAuthorized],
+                properties: None,
+            }))
+            .unwrap(),
+            InboundPacket::SubAck {
+                pkid: 1,
+                all_ok: false,
+                ..
+            }
+        ));
+
+        let mut bad_pub = v5::Publish::new("ok", V5QoS::AtMostOnce, Bytes::new(), None);
+        bad_pub.topic = Bytes::from_static(&[0xFF, 0xFE]);
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Publish(bad_pub)),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut puback_no_sub = v5::PubAck::new(10, None);
+        puback_no_sub.reason = v5::PubAckReason::NoMatchingSubscribers;
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubAck(puback_no_sub)).unwrap(),
+            InboundPacket::PubAck {
+                pkid: 10,
+                ok: true,
+                ..
+            }
+        ));
+        let mut puback_err = v5::PubAck::new(11, None);
+        puback_err.reason = v5::PubAckReason::NotAuthorized;
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubAck(puback_err)).unwrap(),
+            InboundPacket::PubAck {
+                pkid: 11,
+                ok: false,
+                ..
+            }
+        ));
+
+        let mut pubrec_ok = v5::PubRec::new(12, None);
+        pubrec_ok.reason = v5::PubRecReason::NoMatchingSubscribers;
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubRec(pubrec_ok)).unwrap(),
+            InboundPacket::PubRec {
+                pkid: 12,
+                ok: true,
+                ..
+            }
+        ));
+        let mut pubrec_err = v5::PubRec::new(13, None);
+        pubrec_err.reason = v5::PubRecReason::UnspecifiedError;
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubRec(pubrec_err)).unwrap(),
+            InboundPacket::PubRec {
+                pkid: 13,
+                ok: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn map_v5_packet_covers_pubrel_pubcomp_and_session_controls() {
+        assert_eq!(MAX_PACKET_SIZE, 1_048_576);
+        assert_eq!(super::MAX_PACKET_SIZE_U32, 1_048_576);
+
+        let empty_suback = v5::SubAck {
+            pkid: 7,
+            return_codes: Vec::new(),
+            properties: None,
+        };
+        assert!(matches!(
+            map_v5_packet(v5::Packet::SubAck(empty_suback)).unwrap(),
+            InboundPacket::SubAck {
+                pkid: 7,
+                all_ok: false,
+                ..
+            }
+        ));
+        let ok_suback = v5::SubAck {
+            pkid: 8,
+            return_codes: vec![v5::SubscribeReasonCode::Success(V5QoS::AtMostOnce)],
+            properties: None,
+        };
+        assert!(matches!(
+            map_v5_packet(v5::Packet::SubAck(ok_suback)).unwrap(),
+            InboundPacket::SubAck {
+                pkid: 8,
+                all_ok: true,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubRel(v5::PubRel::new(14, None))).unwrap(),
+            InboundPacket::PubRel { pkid: 14 }
+        ));
+        let mut pubcomp_err = v5::PubComp::new(15, None);
+        pubcomp_err.reason = v5::PubCompReason::PacketIdentifierNotFound;
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PubComp(pubcomp_err)).unwrap(),
+            InboundPacket::PubComp {
+                pkid: 15,
+                ok: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PingResp(v5::PingResp)).unwrap(),
+            InboundPacket::PingResp
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Disconnect(v5::Disconnect::new(
+                v5::DisconnectReasonCode::NormalDisconnection
+            )))
+            .unwrap(),
+            InboundPacket::Disconnect { .. }
+        ));
+    }
+
+    #[test]
+    fn map_v5_packet_covers_unexpected_variants() {
+        let auth = v5::Auth::read(
+            v5::FixedHeader::new(0xF0, 1, 2),
+            Bytes::from_static(&[0xF0, 0x02, 0x00, 0x00]),
+        )
+        .unwrap();
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Auth(auth)).unwrap(),
+            InboundPacket::Unexpected { kind: "AUTH" }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Connect(
+                v5::Connect {
+                    keep_alive: 30,
+                    client_id: String::from("c"),
+                    clean_start: true,
+                    properties: None,
+                },
+                None,
+                None
+            ))
+            .unwrap(),
+            InboundPacket::Unexpected { kind: "CONNECT" }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Subscribe(v5::Subscribe::new(
+                v5::Filter::new("t", V5QoS::AtMostOnce),
+                None
+            )))
+            .unwrap(),
+            InboundPacket::Unexpected { kind: "SUBSCRIBE" }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::Unsubscribe(v5::Unsubscribe::new("t", None))).unwrap(),
+            InboundPacket::Unexpected {
+                kind: "UNSUBSCRIBE"
+            }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::UnsubAck(v5::UnsubAck {
+                pkid: 16,
+                reasons: Vec::new(),
+                properties: None,
+            }))
+            .unwrap(),
+            InboundPacket::Unexpected { kind: "UNSUBACK" }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::PingReq(v5::PingReq)).unwrap(),
+            InboundPacket::Unexpected { kind: "PINGREQ" }
+        ));
+    }
+
+    #[tokio::test]
+    async fn framed_stream_v4_encodes_controls_and_rejects_corrupt_frames() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let accept_task = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                match v4::Packet::read(&mut sbuf, MAX_PACKET_SIZE) {
+                    Ok(pkt) => got.push(pkt),
+                    Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v4 frame error: {err}"),
+                }
+            }
+            assert!(matches!(got[0], v4::Packet::PubRec(ref p) if p.pkid == 1));
+            assert!(matches!(got[1], v4::Packet::PubRel(ref p) if p.pkid == 1));
+            assert!(matches!(got[2], v4::Packet::PubComp(ref p) if p.pkid == 1));
+            assert!(matches!(got[3], v4::Packet::PingReq));
+            assert!(matches!(got[4], v4::Packet::Publish(ref p) if p.pkid == 0));
+            assert!(matches!(got[5], v4::Packet::Publish(ref p) if p.pkid == 77));
+            server.write_all(&[0x00, 0x00]).await.unwrap();
+            server.flush().await.unwrap();
+            done_rx.await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let stream = MqttStream::Plain(client);
+        assert!(format!("{stream:?}").contains("Plain"));
+        let mut framed = MqttFramed::new(stream, MqttProtocolVersion::V311);
+        framed.send_pubrec(1).await.unwrap();
+        framed.send_pubrel(1).await.unwrap();
+        framed.send_pubcomp(1).await.unwrap();
+        framed.send_pingreq().await.unwrap();
+        framed
+            .send_publish("t", MqttQos::AtMostOnce, false, 99, b"1".to_vec())
+            .await
+            .unwrap();
+        framed
+            .send_publish("t", MqttQos::AtLeastOnce, false, 77, b"2".to_vec())
+            .await
+            .unwrap();
+        let err_v4 = tokio::time::timeout(Duration::from_secs(1), framed.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_v4, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 3.1.1 packet")),
+            "unexpected v4 error: {err_v4:?}"
+        );
+        done_tx.send(()).unwrap();
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn framed_stream_v5_encodes_controls_and_rejects_corrupt_frames() {
+        use tokio::io::AsyncReadExt;
+
+        let listener_v5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_v5 = listener_v5.local_addr().unwrap();
+        let (done_v5_tx, done_v5_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_v5 = tokio::spawn(async move {
+            let (mut server, _) = listener_v5.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                match v5::Packet::read(&mut sbuf, Some(super::MAX_PACKET_SIZE_U32)) {
+                    Ok(pkt) => got.push(pkt),
+                    Err(rumqttc::v5::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v5 frame error: {err}"),
+                }
+            }
+            assert!(matches!(got[0], v5::Packet::PubRec(ref p) if p.pkid == 1));
+            assert!(matches!(got[1], v5::Packet::PubRel(ref p) if p.pkid == 1));
+            assert!(matches!(got[2], v5::Packet::PubComp(ref p) if p.pkid == 1));
+            assert!(matches!(got[3], v5::Packet::PingReq(_)));
+            assert!(matches!(got[4], v5::Packet::Publish(ref p) if p.pkid == 0));
+            assert!(matches!(got[5], v5::Packet::Publish(ref p) if p.pkid == 77));
+            server.write_all(&[0x00, 0x00]).await.unwrap();
+            server.flush().await.unwrap();
+            done_v5_rx.await.unwrap();
+        });
+        let client_v5 = TcpStream::connect(addr_v5).await.unwrap();
+        let mut framed_v5 = MqttFramed::new(MqttStream::Plain(client_v5), MqttProtocolVersion::V5);
+        framed_v5.send_pubrec(1).await.unwrap();
+        framed_v5.send_pubrel(1).await.unwrap();
+        framed_v5.send_pubcomp(1).await.unwrap();
+        framed_v5.send_pingreq().await.unwrap();
+        framed_v5
+            .send_publish("t", MqttQos::AtMostOnce, false, 99, b"1".to_vec())
+            .await
+            .unwrap();
+        framed_v5
+            .send_publish("t", MqttQos::AtLeastOnce, false, 77, b"2".to_vec())
+            .await
+            .unwrap();
+        let err_v5 = tokio::time::timeout(Duration::from_secs(1), framed_v5.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_v5, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 5.0 packet")),
+            "unexpected v5 error: {err_v5:?}"
+        );
+        done_v5_tx.send(()).unwrap();
+        accept_v5.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn framed_stream_rejects_eof_oversized_buffer_and_refused_connect() {
+        let listener_eof = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_eof = listener_eof.local_addr().unwrap();
+        let accept_eof = tokio::spawn(async move {
+            let (server, _) = listener_eof.accept().await.unwrap();
+            drop(server);
+        });
+        let client_eof = TcpStream::connect(addr_eof).await.unwrap();
+        let mut framed_eof =
+            MqttFramed::new(MqttStream::Plain(client_eof), MqttProtocolVersion::V311);
+        let err_eof = tokio::time::timeout(Duration::from_secs(1), framed_eof.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_eof, GateError::ConnectorError { reason } if reason.contains("closed connection unexpectedly")),
+            "unexpected eof error: {err_eof:?}"
+        );
+        accept_eof.await.unwrap();
+
+        let listener_exact = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_exact = listener_exact.local_addr().unwrap();
+        let accept_exact = tokio::spawn(async move {
+            let (server, _) = listener_exact.accept().await.unwrap();
+            drop(server);
+        });
+        let client_exact = TcpStream::connect(addr_exact).await.unwrap();
+        let mut framed_exact =
+            MqttFramed::new(MqttStream::Plain(client_exact), MqttProtocolVersion::V311);
+        framed_exact
+            .read_buf
+            .extend_from_slice(&[0x30, 0x80, 0x80, 0x40]);
+        framed_exact.read_buf.resize(MAX_PACKET_SIZE, 0x01);
+        let err_exact = tokio::time::timeout(Duration::from_secs(1), framed_exact.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_exact, GateError::ConnectorError { reason } if reason.contains("closed connection unexpectedly")),
+            "unexpected exact-limit error: {err_exact:?}"
+        );
+        accept_exact.await.unwrap();
+
+        let listener_big = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_big = listener_big.local_addr().unwrap();
+        let (done_big_tx, done_big_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_big = tokio::spawn(async move {
+            let (_s, _) = listener_big.accept().await.unwrap();
+            done_big_rx.await.unwrap();
+        });
+        let client_big = TcpStream::connect(addr_big).await.unwrap();
+        let mut framed_big =
+            MqttFramed::new(MqttStream::Plain(client_big), MqttProtocolVersion::V311);
+        framed_big
+            .read_buf
+            .extend_from_slice(&[0x30, 0xFF, 0xFF, 0x7F]);
+        let err_hdr = tokio::time::timeout(Duration::from_secs(1), framed_big.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_hdr, GateError::ConnectorError { reason } if reason.contains("invalid MQTT 3.1.1 packet")),
+            "unexpected oversized-header error: {err_hdr:?}"
+        );
+
+        framed_big.read_buf.clear();
+        framed_big
+            .read_buf
+            .extend_from_slice(&[0x30, 0x80, 0x80, 0x40]);
+        framed_big.read_buf.resize(MAX_PACKET_SIZE + 1, 0x01);
+        let err_buf = tokio::time::timeout(Duration::from_secs(1), framed_big.read_packet())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err_buf, GateError::ConnectorError { reason } if reason.contains("exceeded maximum packet size")),
+            "unexpected buffer-limit error: {err_buf:?}"
+        );
+        done_big_tx.send(()).unwrap();
+        accept_big.await.unwrap();
+
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let err_conn = open_stream(
+            false,
+            "127.0.0.1",
+            closed_port,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_conn, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
+            "unexpected connect error: {err_conn:?}"
+        );
     }
 }

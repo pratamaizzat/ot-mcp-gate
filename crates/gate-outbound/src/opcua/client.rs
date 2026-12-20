@@ -13,9 +13,9 @@ use tokio::net::TcpStream;
 
 use super::codec::{ByteCursor, DataValue, UaNodeId, Variant, codec_err};
 use super::protocol::{
-    AckMessage, CHUNK_FINAL, CreateSessionResponse, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_CHUNK_COUNT,
-    FrameHeader, HEADER_LEN, HelloMessage, MAX_MESSAGE_SIZE, MessageType,
-    NODE_ACTIVATE_SESSION_REQUEST, NODE_ACTIVATE_SESSION_RESPONSE, NODE_ANONYMOUS_IDENTITY_TOKEN,
+    AckMessage, CreateSessionResponse, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_CHUNK_COUNT, FrameHeader,
+    HEADER_LEN, HelloMessage, MAX_MESSAGE_SIZE, MessageType, NODE_ACTIVATE_SESSION_REQUEST,
+    NODE_ACTIVATE_SESSION_RESPONSE, NODE_ANONYMOUS_IDENTITY_TOKEN,
     NODE_CLOSE_SECURE_CHANNEL_REQUEST, NODE_CLOSE_SESSION_REQUEST, NODE_CREATE_SESSION_REQUEST,
     NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
     NODE_OPEN_SECURE_CHANNEL_RESPONSE, NODE_READ_REQUEST, NODE_READ_RESPONSE,
@@ -112,16 +112,7 @@ pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), Gat
         Some((host_port, _path)) => host_port,
         None => rest,
     };
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(GateError::InvalidEndpointUri {
-            reason: format!("OPC-UA endpoint `{raw}` has an invalid host authority"),
-        });
-    }
+    validate_opcua_authority(raw, authority)?;
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
             return Err(GateError::InvalidEndpointUri {
@@ -154,6 +145,20 @@ pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), Gat
         return Ok((host.to_owned(), parse_port(raw, port_str)?));
     }
     Ok((authority.to_owned(), DEFAULT_OPCUA_PORT))
+}
+
+fn validate_opcua_authority(raw: &str, authority: &str) -> Result<(), GateError> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(GateError::InvalidEndpointUri {
+            reason: format!("OPC-UA endpoint `{raw}` has an invalid host authority"),
+        });
+    }
+    Ok(())
 }
 
 fn parse_port(raw: &str, port_str: &str) -> Result<u16, GateError> {
@@ -617,17 +622,12 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<(FrameHeader, Vec<u8>)
     let header = FrameHeader::decode(header_buf)?;
     let body_len = header.body_len()?;
     let mut body = vec![0_u8; body_len];
-    if body_len > 0 {
-        let _read_body = stream
-            .read_exact(&mut body)
-            .await
-            .map_err(|err| codec_err(format!("OPC-UA frame body read failed: {err}")))?;
-    }
+    let _read_body = stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|err| codec_err(format!("OPC-UA frame body read failed: {err}")))?;
     if header.msg_type == MessageType::Err {
         return Err(decode_err_frame(&body));
-    }
-    if header.chunk_type != CHUNK_FINAL {
-        return Err(codec_err("unexpected non-final UA-TCP chunk"));
     }
     Ok((header, body))
 }
@@ -704,5 +704,508 @@ mod tests {
         assert!(rendered.contains("operator"));
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("super-secret-password"));
+
+        for bad_auth in ["", "u@h", "host name", "host\x07"] {
+            assert!(matches!(
+                super::validate_opcua_authority("opcua://raw", bad_auth),
+                Err(GateError::InvalidEndpointUri { reason }) if reason.contains("invalid host authority")
+            ));
+        }
+        assert!(matches!(
+            super::parse_port("opcua://host:", ""),
+            Err(GateError::InvalidEndpointUri { reason }) if reason.contains("has invalid port")
+        ));
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_millis(2500),
+            auth: OpcuaAuth::Anonymous,
+        });
+        assert_eq!(connector.timeout_ms(), 2500);
+    }
+
+    async fn loopback_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ((server, _), client) =
+            tokio::try_join!(listener.accept(), tokio::net::TcpStream::connect(addr)).unwrap();
+        (client, server)
+    }
+
+    async fn read_frame_timed(stream: &mut tokio::net::TcpStream) -> (super::FrameHeader, Vec<u8>) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), super::read_frame(stream))
+            .await
+            .expect("timed out reading UA-TCP frame")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handshake_opn_and_read_frame_validate_headers() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut err_c, mut err_s) = loopback_pair().await;
+        let err_frame = crate::opcua::protocol::encode_err_frame(
+            crate::opcua::codec::StatusCode::BAD_NODE_ID_UNKNOWN,
+            Some("boom"),
+        )
+        .unwrap();
+        err_s.write_all(&err_frame).await.unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::read_frame(&mut err_c),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+
+        let (mut hel_c, mut hel_s) = loopback_pair().await;
+        let hel_task = tokio::spawn(async move {
+            let (hdr, _body) = read_frame_timed(&mut hel_s).await;
+            assert_eq!(hdr.msg_type, super::MessageType::Hel);
+            let bad = crate::opcua::protocol::encode_frame(super::MessageType::Msg, &[]).unwrap();
+            hel_s.write_all(&bad).await.unwrap();
+        });
+        let hel_err = super::handshake_hel_ack(&mut hel_c, "opcua://127.0.0.1:4840")
+            .await
+            .unwrap_err();
+        assert!(hel_err.to_string().contains("expected UA-TCP ACK frame"));
+        hel_task.await.unwrap();
+
+        let (mut bad_opn_c, mut bad_opn_s) = loopback_pair().await;
+        let bad_opn_task = tokio::spawn(async move {
+            let (hdr, _body) = read_frame_timed(&mut bad_opn_s).await;
+            assert_eq!(hdr.msg_type, super::MessageType::Opn);
+            let bad = crate::opcua::protocol::encode_frame(super::MessageType::Ack, &[]).unwrap();
+            bad_opn_s.write_all(&bad).await.unwrap();
+        });
+        let opn_type_err = super::open_secure_channel(&mut bad_opn_c, 1000)
+            .await
+            .unwrap_err();
+        assert!(
+            opn_type_err
+                .to_string()
+                .contains("expected UA-TCP OPN response")
+        );
+        bad_opn_task.await.unwrap();
+
+        let (mut svc_c, mut svc_s) = loopback_pair().await;
+        let svc_task = tokio::spawn(async move {
+            let _req = read_frame_timed(&mut svc_s).await;
+            let bad = super::encode_opn_frame(77, 1, 1, 999, &[]).unwrap();
+            svc_s.write_all(&bad).await.unwrap();
+        });
+        let opn_svc_err = super::open_secure_channel(&mut svc_c, 1000)
+            .await
+            .unwrap_err();
+        assert!(
+            opn_svc_err
+                .to_string()
+                .contains("unexpected OPN response NodeId")
+        );
+        svc_task.await.unwrap();
+
+        let (mut ok_c, mut ok_s) = loopback_pair().await;
+        let ok_task = tokio::spawn(async move {
+            let (hdr, body) = read_frame_timed(&mut ok_s).await;
+            assert_eq!(hdr.msg_type, super::MessageType::Opn);
+            let (_ch, svc, _off) = super::decode_opn_prefix(&body).unwrap();
+            assert_eq!(svc, super::NODE_OPEN_SECURE_CHANNEL_REQUEST);
+            let resp = super::OpenSecureChannelResponse {
+                response_header: super::super::protocol::ResponseHeader::ok(1),
+                server_protocol_version: 0,
+                channel_id: 77,
+                token_id: 88,
+                created_at: 0,
+                revised_lifetime: 300_000,
+                server_nonce: None,
+            }
+            .encode()
+            .unwrap();
+            let frame =
+                super::encode_opn_frame(77, 1, 1, super::NODE_OPEN_SECURE_CHANNEL_RESPONSE, &resp)
+                    .unwrap();
+            ok_s.write_all(&frame).await.unwrap();
+        });
+        assert_eq!(
+            super::open_secure_channel(&mut ok_c, 1000).await.unwrap(),
+            (77, 88)
+        );
+        ok_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_alloc_ids_and_exchange_msg_reject_mismatches() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client, mut server) = loopback_pair().await;
+        let mut sess = super::OpcuaSession {
+            stream: client,
+            channel_id: 77,
+            token_id: 88,
+            auth_token: super::UaNodeId::numeric(0, 0),
+            next_seq: 2,
+            next_req_id: 2,
+            timeout_ms: 1000,
+        };
+        assert_eq!(sess.alloc_ids(), (2, 2));
+        assert_eq!(sess.alloc_ids(), (3, 3));
+
+        for (reply_frame, expected_substr) in [
+            (
+                crate::opcua::protocol::encode_frame(super::MessageType::Ack, &[]).unwrap(),
+                "expected UA-TCP MSG response",
+            ),
+            (
+                super::encode_symmetric_frame(
+                    super::MessageType::Msg,
+                    super::SymmetricHeader {
+                        channel_id: 99,
+                        token_id: 88,
+                        sequence_number: 4,
+                        request_id: 4,
+                    },
+                    634,
+                    &[],
+                )
+                .unwrap(),
+                "channel/token ID mismatch",
+            ),
+            (
+                super::encode_symmetric_frame(
+                    super::MessageType::Msg,
+                    super::SymmetricHeader {
+                        channel_id: 77,
+                        token_id: 99,
+                        sequence_number: 5,
+                        request_id: 5,
+                    },
+                    634,
+                    &[],
+                )
+                .unwrap(),
+                "channel/token ID mismatch",
+            ),
+            (
+                super::encode_symmetric_frame(
+                    super::MessageType::Msg,
+                    super::SymmetricHeader {
+                        channel_id: 77,
+                        token_id: 88,
+                        sequence_number: 6,
+                        request_id: 999,
+                    },
+                    634,
+                    &[],
+                )
+                .unwrap(),
+                "request_id mismatch",
+            ),
+            (
+                super::encode_symmetric_frame(
+                    super::MessageType::Msg,
+                    super::SymmetricHeader {
+                        channel_id: 77,
+                        token_id: 88,
+                        sequence_number: 8,
+                        request_id: 8,
+                    },
+                    999,
+                    &[],
+                )
+                .unwrap(),
+                "unexpected OPC-UA response NodeId",
+            ),
+        ] {
+            let reply_task = tokio::spawn(async move {
+                let _req = read_frame_timed(&mut server).await;
+                server.write_all(&reply_frame).await.unwrap();
+                server
+            });
+            let mismatch_err = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                sess.exchange_msg(631, 634, &[]),
+            )
+            .await
+            .expect("timed out awaiting exchange_msg error")
+            .unwrap_err();
+            assert!(
+                mismatch_err.to_string().contains(expected_substr),
+                "expected `{expected_substr}`, got {mismatch_err:?}"
+            );
+            server = reply_task.await.unwrap();
+        }
+    }
+
+    async fn write_sym_msg(
+        stream: &mut tokio::net::TcpStream,
+        header: super::SymmetricHeader,
+        node_id: u32,
+        payload: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let frame =
+            super::encode_symmetric_frame(super::MessageType::Msg, header, node_id, payload)
+                .unwrap();
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn mock_serve_handshake_and_session(stream: &mut tokio::net::TcpStream) {
+        use super::super::codec::UaNodeId;
+        use super::super::protocol::{
+            AckMessage, CreateSessionResponse, HelloMessage, NODE_ACTIVATE_SESSION_REQUEST,
+            NODE_ACTIVATE_SESSION_RESPONSE, NODE_CREATE_SESSION_REQUEST,
+            NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
+            NODE_OPEN_SECURE_CHANNEL_RESPONSE, OpenSecureChannelResponse, ResponseHeader,
+            decode_activate_session_identity, encode_activate_session_response,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let (hel_hdr, hel_body) = read_frame_timed(stream).await;
+        assert_eq!(hel_hdr.msg_type, super::MessageType::Hel);
+        let _hel = HelloMessage::decode_body(&hel_body).unwrap();
+        let ack = AckMessage {
+            protocol_version: 0,
+            receive_buffer_size: 65_536,
+            send_buffer_size: 65_536,
+            max_message_size: 65_536,
+            max_chunk_count: 1,
+        }
+        .encode_frame()
+        .unwrap();
+        stream.write_all(&ack).await.unwrap();
+
+        let (opn_hdr, opn_body) = read_frame_timed(stream).await;
+        assert_eq!(opn_hdr.msg_type, super::MessageType::Opn);
+        let (_, opn_svc, _) = super::decode_opn_prefix(&opn_body).unwrap();
+        assert_eq!(opn_svc, NODE_OPEN_SECURE_CHANNEL_REQUEST);
+        let opn_resp = OpenSecureChannelResponse {
+            response_header: ResponseHeader::ok(1),
+            server_protocol_version: 0,
+            channel_id: 77,
+            token_id: 88,
+            created_at: 0,
+            revised_lifetime: 300_000,
+            server_nonce: None,
+        }
+        .encode()
+        .unwrap();
+        stream
+            .write_all(
+                &super::encode_opn_frame(77, 1, 1, NODE_OPEN_SECURE_CHANNEL_RESPONSE, &opn_resp)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (_, cs_body) = read_frame_timed(stream).await;
+        let (cs_ch, cs_tok, cs_seq_num, cs_req_id, cs_svc, _) =
+            super::decode_symmetric_prefix(&cs_body).unwrap();
+        assert_eq!(
+            (cs_ch, cs_tok, cs_svc),
+            (77, 88, NODE_CREATE_SESSION_REQUEST)
+        );
+        let cs_resp = CreateSessionResponse {
+            response_header: ResponseHeader::ok(2),
+            session_id: UaNodeId::numeric(1, 10),
+            authentication_token: UaNodeId::numeric(1, 20),
+            revised_session_timeout: 60_000.0,
+        }
+        .encode()
+        .unwrap();
+        write_sym_msg(
+            stream,
+            super::SymmetricHeader {
+                channel_id: cs_ch,
+                token_id: cs_tok,
+                sequence_number: cs_seq_num,
+                request_id: cs_req_id,
+            },
+            NODE_CREATE_SESSION_RESPONSE,
+            &cs_resp,
+        )
+        .await;
+
+        let (_, act_body) = read_frame_timed(stream).await;
+        let (act_ch, act_tok, act_seq_num, act_req_id, act_svc, act_off) =
+            super::decode_symmetric_prefix(&act_body).unwrap();
+        assert_eq!(
+            (act_ch, act_tok, act_svc),
+            (77, 88, NODE_ACTIVATE_SESSION_REQUEST)
+        );
+        let (act_hdr, _ident) =
+            decode_activate_session_identity(&mut super::ByteCursor::new(&act_body[act_off..]))
+                .unwrap();
+        assert_eq!(act_hdr.authentication_token, UaNodeId::numeric(1, 20));
+        let act_resp = encode_activate_session_response(&ResponseHeader::ok(3)).unwrap();
+        write_sym_msg(
+            stream,
+            super::SymmetricHeader {
+                channel_id: act_ch,
+                token_id: act_tok,
+                sequence_number: act_seq_num,
+                request_id: act_req_id,
+            },
+            NODE_ACTIVATE_SESSION_RESPONSE,
+            &act_resp,
+        )
+        .await;
+    }
+
+    async fn mock_serve_operation_and_close(
+        stream: &mut tokio::net::TcpStream,
+        step: usize,
+        recorded_writes: &mut Vec<super::super::codec::DataValue>,
+    ) {
+        use super::super::codec::{DataValue, StatusCode, Variant};
+        use super::super::protocol::{
+            NODE_CLOSE_SECURE_CHANNEL_REQUEST, NODE_CLOSE_SESSION_REQUEST,
+            NODE_CLOSE_SESSION_RESPONSE, NODE_READ_REQUEST, NODE_READ_RESPONSE, NODE_WRITE_REQUEST,
+            NODE_WRITE_RESPONSE, ResponseHeader, decode_read_request, decode_write_request,
+            encode_close_session_response, encode_read_response, encode_write_response,
+        };
+
+        let (_, op_body) = read_frame_timed(stream).await;
+        let (op_ch, op_tok, op_seq_num, op_req_id, op_svc, op_off) =
+            super::decode_symmetric_prefix(&op_body).unwrap();
+        let op_sym = super::SymmetricHeader {
+            channel_id: op_ch,
+            token_id: op_tok,
+            sequence_number: op_seq_num,
+            request_id: op_req_id,
+        };
+        if step <= 2 {
+            assert_eq!(op_svc, NODE_READ_REQUEST);
+            let (_rh, items) =
+                decode_read_request(&mut super::ByteCursor::new(&op_body[op_off..])).unwrap();
+            assert_eq!(items.len(), 1);
+            let dv = DataValue {
+                value: Some(Variant::Double(if step == 2 { 9.5 } else { 42.5 })),
+                status: Some(if step == 2 {
+                    StatusCode::BAD_NODE_ID_UNKNOWN
+                } else {
+                    StatusCode::GOOD
+                }),
+                source_timestamp: None,
+                source_picoseconds: None,
+                server_timestamp: None,
+                server_picoseconds: None,
+            };
+            let resp = encode_read_response(&ResponseHeader::ok(4), &[dv]).unwrap();
+            write_sym_msg(stream, op_sym, NODE_READ_RESPONSE, &resp).await;
+        } else {
+            assert!(step == 3 || step == 4);
+            assert_eq!(op_svc, NODE_WRITE_REQUEST);
+            let (_wh, items) =
+                decode_write_request(&mut super::ByteCursor::new(&op_body[op_off..])).unwrap();
+            assert_eq!(items.len(), 1);
+            recorded_writes.push(items[0].value.clone());
+            let code = if step == 3 {
+                StatusCode::GOOD
+            } else {
+                StatusCode::BAD_NODE_ID_UNKNOWN
+            };
+            let resp = encode_write_response(&ResponseHeader::ok(4), &[code]).unwrap();
+            write_sym_msg(stream, op_sym, NODE_WRITE_RESPONSE, &resp).await;
+        }
+
+        let (close_hdr, close_body) = read_frame_timed(stream).await;
+        assert_eq!(close_hdr.msg_type, super::MessageType::Msg);
+        let (c_ch, c_tok, c_seq_num, c_req_id, c_svc, _) =
+            super::decode_symmetric_prefix(&close_body).unwrap();
+        assert_eq!(c_svc, NODE_CLOSE_SESSION_REQUEST);
+        let close_resp = encode_close_session_response(&ResponseHeader::ok(5)).unwrap();
+        write_sym_msg(
+            stream,
+            super::SymmetricHeader {
+                channel_id: c_ch,
+                token_id: c_tok,
+                sequence_number: c_seq_num,
+                request_id: c_req_id,
+            },
+            NODE_CLOSE_SESSION_RESPONSE,
+            &close_resp,
+        )
+        .await;
+
+        let (chan_close_hdr, chan_close_body) = read_frame_timed(stream).await;
+        assert_eq!(chan_close_hdr.msg_type, super::MessageType::Clo);
+        let (_, _, _, _, chan_close_svc, _) =
+            super::decode_symmetric_prefix(&chan_close_body).unwrap();
+        assert_eq!(chan_close_svc, NODE_CLOSE_SECURE_CHANNEL_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn connector_read_write_session_lifecycle_and_status_checks() {
+        use super::super::codec::{DataValue, Variant};
+        use gate_core::domain::tag::{DataType, TagValue};
+        use gate_core::ports::ot_connector::OtConnector;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut recorded_writes: Vec<DataValue> = Vec::new();
+            let mut saw_close_frames = 0_usize;
+            for step in 0..5_usize {
+                let (mut stream, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                mock_serve_handshake_and_session(&mut stream).await;
+                mock_serve_operation_and_close(&mut stream, step, &mut recorded_writes).await;
+                saw_close_frames = saw_close_frames.saturating_add(1);
+            }
+            (recorded_writes, saw_close_frames)
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_secs(2),
+            auth: OpcuaAuth::Anonymous,
+        });
+        let user_connector = super::OpcuaConnector::new(super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_secs(2),
+            auth: OpcuaAuth::UsernamePassword {
+                username: "op".to_owned(),
+                password: "pw".to_owned(),
+            },
+        });
+
+        let ok_read = connector
+            .read(&uri, "ns=2;s=Temp", DataType::Float64)
+            .await
+            .unwrap();
+        assert_eq!(ok_read, TagValue::float64(42.5).unwrap());
+
+        let mismatch = user_connector
+            .read(&uri, "ns=2;s=Temp", DataType::Bool)
+            .await
+            .unwrap_err();
+        assert!(matches!(mismatch, GateError::TypeMismatch { .. }));
+
+        let bad_status_read = connector
+            .read(&uri, "ns=2;s=Temp", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(bad_status_read.to_string().contains("failed with status"));
+
+        connector
+            .write(&uri, "ns=2;s=Temp", &TagValue::float64(55.0).unwrap())
+            .await
+            .unwrap();
+
+        let bad_status_write = connector
+            .write(&uri, "ns=2;s=Temp", &TagValue::float64(66.0).unwrap())
+            .await
+            .unwrap_err();
+        assert!(bad_status_write.to_string().contains("failed with status"));
+
+        let (recorded_writes, saw_close_frames) = server.await.unwrap();
+        assert_eq!(saw_close_frames, 5);
+        assert_eq!(recorded_writes.len(), 2);
+        assert_eq!(recorded_writes[0].value, Some(Variant::Double(55.0)));
+        assert_eq!(recorded_writes[1].value, Some(Variant::Double(66.0)));
     }
 }

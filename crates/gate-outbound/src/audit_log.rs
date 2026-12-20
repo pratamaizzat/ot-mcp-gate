@@ -398,6 +398,14 @@ mod tests {
             count: 3,
         };
         let encoded_event = serialize_canonical_event(&event).unwrap();
+        assert_eq!(
+            encoded_event,
+            json!({
+                "count": 3,
+                "prefix": "acme",
+                "type": "assets_listed"
+            })
+        );
         let hash_a =
             compute_entry_hash(1, 1_700_000_000_000, GENESIS_PREV_HASH, &encoded_event).unwrap();
         let reparsed: Value =
@@ -414,6 +422,87 @@ mod tests {
     }
 
     #[test]
+    fn verify_accepts_valid_chain_and_rejects_seq_and_hash_tampering() {
+        let ev1 = serialize_canonical_event(&AuditEvent::AssetsListed {
+            timestamp_utc_ms: 100,
+            prefix: None,
+            count: 1,
+        })
+        .unwrap();
+        let h1 = compute_entry_hash(1, 100, GENESIS_PREV_HASH, &ev1).unwrap();
+        let line1 =
+            super::dto::serialize_envelope_line(1, 100, GENESIS_PREV_HASH, &h1, &ev1).unwrap();
+        assert!(line1.ends_with('\n'));
+
+        let ev2 = serialize_canonical_event(&AuditEvent::AssetsListed {
+            timestamp_utc_ms: 200,
+            prefix: Some("site".to_owned()),
+            count: 2,
+        })
+        .unwrap();
+        let h2 = compute_entry_hash(2, 200, &h1, &ev2).unwrap();
+        let line2 = super::dto::serialize_envelope_line(2, 200, &h1, &h2, &ev2).unwrap();
+
+        let valid = format!("{line1}{line2}");
+        let report = verify_audit_bytes(valid.as_bytes()).unwrap();
+        assert_eq!(report.verified_entries, 2);
+        assert_eq!(report.last_seq, 2);
+        assert_eq!(report.last_entry_hash, h2);
+
+        let bad_seq_hash = compute_entry_hash(9, 100, GENESIS_PREV_HASH, &ev1).unwrap();
+        let bad_seq =
+            super::dto::serialize_envelope_line(9, 100, GENESIS_PREV_HASH, &bad_seq_hash, &ev1)
+                .unwrap();
+        assert!(
+            verify_audit_bytes(bad_seq.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("expected seq 1, got seq 9")
+        );
+
+        let wrong_entry_hash = format!("{}{}", "f".repeat(63), "0");
+        let bad_eh =
+            super::dto::serialize_envelope_line(1, 100, GENESIS_PREV_HASH, &wrong_entry_hash, &ev1)
+                .unwrap();
+        assert!(
+            verify_audit_bytes(bad_eh.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("entry_hash mismatch")
+        );
+
+        let invalid_prev_line =
+            super::dto::serialize_envelope_line(1, 100, "NOT-HEX", &h1, &ev1).unwrap();
+        assert!(
+            verify_audit_bytes(invalid_prev_line.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid prev_hash format")
+        );
+
+        let wrong_prev = "a".repeat(64);
+        let h_wrong_prev = compute_entry_hash(1, 100, &wrong_prev, &ev1).unwrap();
+        let mismatch_prev =
+            super::dto::serialize_envelope_line(1, 100, &wrong_prev, &h_wrong_prev, &ev1).unwrap();
+        assert!(
+            verify_audit_bytes(mismatch_prev.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("prev_hash mismatch")
+        );
+
+        let invalid_eh_line =
+            super::dto::serialize_envelope_line(1, 100, GENESIS_PREV_HASH, "NOT-HEX", &ev1)
+                .unwrap();
+        assert!(
+            verify_audit_bytes(invalid_eh_line.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid entry_hash format")
+        );
+    }
+
+    #[test]
     fn verify_rejects_duplicate_envelope_keys_and_non_object_event() {
         let event = json!({"type": "assets_listed", "count": 1, "prefix": null});
         let hash = compute_entry_hash(1, 10, GENESIS_PREV_HASH, &canonicalize_value(event.clone()))
@@ -422,7 +511,7 @@ mod tests {
             r#"{{"seq":1,"seq":1,"timestamp":10,"prev_hash":"{GENESIS_PREV_HASH}","entry_hash":"{hash}","event":{event}}}"#
         ) + "\n";
         let dup_err = verify_audit_bytes(dup_line.as_bytes()).unwrap_err();
-        assert!(dup_err.to_string().contains("line 1"));
+        assert!(dup_err.to_string().contains("line 1 ("));
 
         let bad_event = json!("not-an-object");
         let bad_hash = compute_entry_hash(1, 10, GENESIS_PREV_HASH, &bad_event).unwrap();
@@ -430,7 +519,7 @@ mod tests {
             r#"{{"seq":1,"timestamp":10,"prev_hash":"{GENESIS_PREV_HASH}","entry_hash":"{bad_hash}","event":"not-an-object"}}"#
         ) + "\n";
         let bad_err = verify_audit_bytes(bad_line.as_bytes()).unwrap_err();
-        assert!(bad_err.to_string().contains("line 1"));
+        assert!(bad_err.to_string().contains("line 1 "));
         assert!(bad_err.to_string().contains("seq 1"));
     }
 
@@ -446,6 +535,6 @@ mod tests {
         bytes.push(b'\n');
         bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
         let err = verify_audit_bytes(&bytes).unwrap_err();
-        assert!(err.to_string().contains("line 2"));
+        assert!(err.to_string().contains("line 2:"));
     }
 }

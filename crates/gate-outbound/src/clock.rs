@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn wall_clock_is_positive_and_monotonic_is_non_decreasing() {
         let clock = SystemClock::default();
-        assert!(clock.now_utc_ms() > 0);
+        assert!(clock.now_utc_ms() > 1_700_000_000_000);
         let first = clock.monotonic_now();
         let second = clock.monotonic_now();
         assert!(second >= first);

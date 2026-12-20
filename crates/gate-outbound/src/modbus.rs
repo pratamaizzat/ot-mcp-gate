@@ -273,3 +273,171 @@ fn map_modbus_result<T>(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use gate_core::domain::error::GateError;
+    use gate_core::domain::policy::EndpointUri;
+    use gate_core::domain::tag::{DataType, TagValue};
+    use gate_core::ports::ot_connector::OtConnector;
+    use tokio::net::TcpListener;
+    use tokio_modbus::ExceptionCode;
+
+    use super::address::{ModbusNode, RegisterKind, WireType, WordOrder};
+    use super::{
+        ModbusConfig, ModbusConnector, WritePayload, decode_single_bit, execute_write,
+        map_modbus_result, prepare_write_payload, resolve_socket_addr,
+    };
+
+    #[test]
+    fn prepare_write_payload_and_result_mappers_fail_closed() {
+        let coil_node = ModbusNode {
+            kind: RegisterKind::Coil,
+            address: 0,
+            wire_type: WireType::Bool,
+            word_order: WordOrder::BigEndian,
+        };
+        assert!(matches!(
+            prepare_write_payload(coil_node, &TagValue::Int64(1)),
+            Err(GateError::TypeMismatch { .. })
+        ));
+
+        let input_node = ModbusNode {
+            kind: RegisterKind::Input,
+            address: 0,
+            wire_type: WireType::U16,
+            word_order: WordOrder::BigEndian,
+        };
+        assert!(matches!(
+            prepare_write_payload(input_node, &TagValue::Int64(1)),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let discrete_node = ModbusNode {
+            kind: RegisterKind::DiscreteInput,
+            address: 0,
+            wire_type: WireType::Bool,
+            word_order: WordOrder::BigEndian,
+        };
+        assert!(matches!(
+            prepare_write_payload(discrete_node, &TagValue::Bool(true)),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        assert!(matches!(
+            decode_single_bit(Ok(Ok(vec![]))),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            decode_single_bit(Ok(Ok(vec![true, false]))),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            map_modbus_result::<u16>(Ok(Err(ExceptionCode::IllegalDataAddress))),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            map_modbus_result::<u16>(Err(tokio_modbus::Error::Transport(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "broken"
+            )))),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_write_mismatch_timeout_and_connect_errors_fail_closed() {
+        let ip_resolved = resolve_socket_addr("127.0.0.1", 502).await.unwrap();
+        assert_eq!(ip_resolved.port(), 502);
+        let resolved = resolve_socket_addr("localhost", 502).await.unwrap();
+        assert_eq!(resolved.port(), 502);
+
+        let connector = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_millis(150),
+        });
+        let ep_bad = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
+        assert!(matches!(
+            connector
+                .read(&ep_bad, "holding:0:u16", DataType::Bool)
+                .await,
+            Err(GateError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            connector
+                .write(&ep_bad, "holding:0:u16", &TagValue::Bool(true))
+                .await,
+            Err(GateError::TypeMismatch { .. })
+        ));
+
+        let closed_connector = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(5),
+        });
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = unused.local_addr().unwrap();
+        drop(unused);
+        let closed_ep = EndpointUri::parse(&format!("modbus://{closed_addr}/1")).unwrap();
+        let closed_read_err = closed_connector
+            .read(&closed_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&closed_read_err, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
+            "unexpected closed-port read error: {closed_read_err:?}"
+        );
+        let closed_err = closed_connector
+            .write(&closed_ep, "holding:0:u16", &TagValue::Int64(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&closed_err, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
+            "unexpected closed-port error: {closed_err:?}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = listener.local_addr().unwrap();
+        let (stall_done_tx, stall_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let stall_task = tokio::spawn(async move {
+            let Ok((_s, _)) = listener.accept().await else {
+                return;
+            };
+            drop(stall_done_rx.await);
+        });
+        let stall_ep = EndpointUri::parse(&format!("modbus://{stall_addr}/1")).unwrap();
+        let stall_err = connector
+            .write(&stall_ep, "holding:0:u16", &TagValue::Int64(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&stall_err, GateError::ConnectorError { reason } if reason.contains("timed out")),
+            "unexpected timeout error: {stall_err:?}"
+        );
+        let _stall_sent = stall_done_tx.send(());
+        stall_task.await.unwrap();
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let (live_done_tx, live_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let _accepted = live_listener.accept().await;
+            let _done = live_done_rx.await;
+        });
+        let empty_err = execute_write(
+            "127.0.0.1",
+            live_addr.port(),
+            1,
+            0,
+            WritePayload::Holding(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&empty_err, GateError::ConnectorError { reason } if reason.contains("empty")),
+            "unexpected empty-write error: {empty_err:?}"
+        );
+        let _live_sent = live_done_tx.send(());
+        accept_task.await.unwrap();
+    }
+}

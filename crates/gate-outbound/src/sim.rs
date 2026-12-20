@@ -392,6 +392,8 @@ mod tests {
             Err(GateError::ConnectorError { .. })
         ));
 
+        sim.link_setpoint_tracker(&ep, "pv_temp", "sp_temp", 1.0)
+            .unwrap();
         for bad_ratio in [0.0, -0.5, 1.5] {
             assert!(matches!(
                 sim.link_setpoint_tracker(&ep, "pv_temp", "sp_temp", bad_ratio),
