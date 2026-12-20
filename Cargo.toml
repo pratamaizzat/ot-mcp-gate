@@ -42,8 +42,17 @@ exclude = [
 [dependencies]
 
 [dev-dependencies]
+bytes = "1.10.1"
 gate-core = { version = "0.1.0", path = "crates/gate-core" }
+gate-outbound = { version = "0.1.0", path = "crates/gate-outbound" }
 proptest = { version = "1.6.0", default-features = false, features = ["std"] }
+rumqttc = { version = "0.25.1", default-features = false }
+rustls = { version = "0.23.25", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.11.0"
+tempfile = "3.19.1"
+tokio = { version = "1.44.2", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio-modbus = { version = "0.17.0", default-features = false, features = ["tcp-server"] }
+tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]
 # Keep default `panic = "unwind"` so an isolated task error does not abort a 24/7 DMZ daemon.

@@ -34,7 +34,10 @@ exceptions = []
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
-deny = []
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
 skip = []
 skip-tree = []
 
