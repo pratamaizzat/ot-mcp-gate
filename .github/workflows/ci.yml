@@ -137,9 +137,13 @@ jobs:
           tool: cargo-machete
       - run: cargo machete
 
-  mutants:
-    name: Mutation Testing (PR Diff)
+  mutants-shard:
+    name: Mutation Testing (Shard ${{ matrix.shard }}/4)
     if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -154,8 +158,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: cargo-mutants
-      - name: Run cargo-mutants on PR diff
+          tool: cargo-mutants,cargo-nextest
+      - name: Run cargo-mutants shard on PR diff
         shell: bash
         run: |
           set -euo pipefail
@@ -164,14 +168,38 @@ jobs:
             echo "No Rust source changes in PR diff; skipping mutation testing."
             exit 0
           fi
-          cargo mutants --in-diff pr.diff --workspace --all-features --cargo-arg=--locked
+          COUNT=$(cargo mutants --list --in-diff pr.diff --workspace --all-features --shard "${{ matrix.shard }}/4" --sharding round-robin | wc -l | tr -d ' ')
+          if [[ "${COUNT}" == "0" ]]; then
+            echo "No mutants assigned to shard ${{ matrix.shard }}/4."
+            exit 0
+          fi
+          echo "Running ${COUNT} mutant(s) in shard ${{ matrix.shard }}/4."
+          cargo mutants --in-diff pr.diff --workspace --all-features --test-tool=nextest --jobs 2 --shard "${{ matrix.shard }}/4" --sharding round-robin --cargo-arg=--locked
       - name: Upload mutant report on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mutants-out
+          name: mutants-out-shard-${{ matrix.shard }}
           path: mutants.out/
           if-no-files-found: ignore
+
+  mutants:
+    name: Mutation Testing (PR Diff)
+    needs: [mutants-shard]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify all mutation testing shards passed
+        shell: bash
+        env:
+          SHARDS_RESULT: ${{ needs.mutants-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "Mutation testing shards result: ${SHARDS_RESULT}"
+          if [[ "${SHARDS_RESULT}" != "success" ]]; then
+            exit 1
+          fi
 
   test-integrity:
     name: Test Integrity

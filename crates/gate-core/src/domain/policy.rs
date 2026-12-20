@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use super::circuit_breaker::BreakerStatusSnapshot;
 use super::error::GateError;
 use super::isa95::{Isa95Path, Isa95Prefix};
 use super::tag::{DataType, TagName, ValueBounds};
@@ -501,6 +502,31 @@ impl Policy {
             .filter(|asset| prefix.is_none_or(|p| asset.path.starts_with(p)))
             .collect()
     }
+}
+
+/// Read-only asset health projection exposing rate budget and breaker telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetHealth {
+    /// Canonical ISA-95 path.
+    pub path: Isa95Path,
+    /// Protocol scheme of the configured connector endpoint.
+    pub scheme: ProtocolScheme,
+    /// Endpoint URI string.
+    pub endpoint: EndpointUri,
+    /// Maximum steady-state PLC polls per second.
+    pub max_polls_per_second: u32,
+    /// Token-bucket burst capacity.
+    pub burst: u32,
+    /// Read coalescing window in milliseconds.
+    pub coalesce_window_ms: u64,
+    /// Detailed circuit breaker snapshot.
+    pub breaker: BreakerStatusSnapshot,
+    /// Number of read-only allowlisted tags.
+    pub read_only_tag_count: usize,
+    /// Number of writable HITL-gated allowlisted tags.
+    pub writable_tag_count: usize,
+    /// Whether the asset circuit breaker is currently `Closed`.
+    pub healthy: bool,
 }
 
 /// Read-only asset summary projection returned by `list_assets`.
