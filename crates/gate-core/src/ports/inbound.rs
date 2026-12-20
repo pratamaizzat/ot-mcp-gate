@@ -3,7 +3,7 @@
 use crate::domain::error::GateError;
 use crate::domain::hitl::{ApprovalId, ClientMetadata, HitlRequest, OperatorId};
 use crate::domain::isa95::{Isa95Path, Isa95Prefix};
-use crate::domain::policy::{AssetSummary, Policy, PolicyMode, TagSummary};
+use crate::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
 use crate::domain::tag::{TagName, TagValue};
 use crate::ports::future::BoxFuture;
 use crate::ports::ot_connector::ReadOutcome;
@@ -162,4 +162,10 @@ pub trait GateInbound: Send + Sync {
         &self,
         request: SetPolicyModeRequest,
     ) -> BoxFuture<'_, Result<PolicyMode, GateError>>;
+
+    /// Returns a read-only snapshot of the currently active policy.
+    fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>>;
+
+    /// Returns deterministic per-asset rate budget and circuit breaker snapshots.
+    fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>>;
 }

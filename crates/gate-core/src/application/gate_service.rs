@@ -11,12 +11,13 @@ use crate::application::hitl_coordinator::{
 use crate::application::read_coalescer::{CoalesceDecision, LeaderGuard, ReadCoalescer};
 use crate::domain::audit::AuditEvent;
 use crate::domain::circuit_breaker::{
-    BreakerState, CallPermit, CircuitBreaker, FailureOutcome, MonotonicMillis, RateLimiter,
+    BreakerState, BreakerStatusSnapshot, CallPermit, CircuitBreaker, FailureOutcome,
+    MonotonicMillis, RateLimiter,
 };
 use crate::domain::error::GateError;
 use crate::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
 use crate::domain::isa95::{Isa95Path, Isa95Prefix};
-use crate::domain::policy::{AssetSummary, Policy, PolicyMode, TagSummary};
+use crate::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
 use crate::domain::tag::{DataType, TagValue};
 use crate::ports::audit_sink::AuditSink;
 use crate::ports::clock::Clock;
@@ -1243,6 +1244,50 @@ impl GateInbound for GateService {
             Ok(applied.default_mode)
         })
     }
+
+    fn current_policy(&self) -> BoxFuture<'_, Result<Policy, GateError>> {
+        Box::pin(async move { self.snapshot_policy() })
+    }
+
+    fn asset_health(&self) -> BoxFuture<'_, Result<Vec<AssetHealth>, GateError>> {
+        Box::pin(async move {
+            let policy = self.snapshot_policy()?;
+            let runtimes =
+                self.runtimes
+                    .lock()
+                    .map_err(|_poison| GateError::InternalLockPoisoned {
+                        context: "runtimes",
+                    })?;
+            let mut snapshots = Vec::with_capacity(policy.assets.len());
+            for asset in policy.assets.values() {
+                let (read_only_tag_count, writable_tag_count) = asset.access_counts();
+                let breaker = runtimes.get(&asset.path).map_or(
+                    BreakerStatusSnapshot {
+                        state: BreakerState::Closed {
+                            consecutive_failures: 0,
+                        },
+                        failure_threshold: asset.failure_threshold,
+                        cooldown_duration: asset.cooldown_duration,
+                    },
+                    |rt| rt.breaker.snapshot(),
+                );
+                let healthy = matches!(breaker.state, BreakerState::Closed { .. });
+                snapshots.push(AssetHealth {
+                    path: asset.path.clone(),
+                    scheme: asset.endpoint.scheme(),
+                    endpoint: asset.endpoint.clone(),
+                    max_polls_per_second: asset.max_polls_per_second,
+                    burst: asset.burst,
+                    coalesce_window_ms: asset.coalesce_window_ms,
+                    breaker,
+                    read_only_tag_count,
+                    writable_tag_count,
+                    healthy,
+                });
+            }
+            Ok(snapshots)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1929,5 +1974,61 @@ mod tests {
             block_on(fx.service.read_tag(plant2_read)),
             Err(GateError::RateLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn current_policy_and_asset_health_reflect_mode_and_breaker_states() {
+        let fx = build_fixture(PolicyMode::HitlWrites, 10, 250);
+        let policy = block_on(fx.service.current_policy()).unwrap();
+        assert_eq!(policy.default_mode, PolicyMode::HitlWrites);
+        assert_eq!(policy.assets.len(), 1);
+
+        let initial = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].healthy);
+        assert_eq!(initial[0].max_polls_per_second, 5);
+        assert_eq!(initial[0].burst, 10);
+        assert_eq!(initial[0].coalesce_window_ms, 250);
+        assert_eq!(initial[0].read_only_tag_count, 1);
+        assert_eq!(initial[0].writable_tag_count, 1);
+        assert_eq!(initial[0].breaker.failure_threshold, 2);
+        assert_eq!(
+            initial[0].breaker.cooldown_duration,
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            initial[0].breaker.state,
+            crate::domain::circuit_breaker::BreakerState::Closed {
+                consecutive_failures: 0
+            }
+        );
+
+        let read_req = ReadTagRequest {
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("pv").unwrap(),
+        };
+        fx.connector.fail_reads.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            block_on(fx.service.read_tag(read_req.clone())),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            block_on(fx.service.read_tag(read_req)),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let tripped = block_on(fx.service.asset_health()).unwrap();
+        assert!(!tripped[0].healthy);
+        assert_eq!(tripped[0].breaker.state.as_str(), "open");
+
+        let _ = block_on(fx.service.set_policy_mode(SetPolicyModeRequest {
+            mode: PolicyMode::ReadOnly,
+            operator_id: OperatorId::parse("op-1").unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(
+            block_on(fx.service.current_policy()).unwrap().default_mode,
+            PolicyMode::ReadOnly
+        );
     }
 }
