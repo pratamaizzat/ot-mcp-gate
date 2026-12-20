@@ -3,10 +3,417 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ot-mcp-gate</title>
+    <meta name="referrer" content="no-referrer" />
+    <title>ot-mcp-gate — Operator Control Room</title>
     <link rel="stylesheet" href="/app.css" />
   </head>
   <body>
+    <div id="app-shell" class="app-shell">
+      <header class="safety-banner" role="alert" aria-label="Non-SIS Safety Boundary">
+        <span class="safety-tag">NON-SIS / NON-SIL BOUNDARY</span>
+        <span class="safety-copy">Software OT/IT DMZ defense-in-depth proxy only &mdash; never replaces PLC/DCS hardware interlocks or SIL-rated safety controls</span>
+      </header>
+
+      <div class="top-utility-bar" role="banner">
+        <div class="top-brand-cluster">
+          <span class="brand-title">ot-mcp-gate</span>
+          <span id="ui-version-chip" class="meta-chip mono">v0.1.0</span>
+          <span id="ui-bind-summary" class="bind-summary mono">UI 127.0.0.1:8787 | MCP 127.0.0.1:8788</span>
+        </div>
+        <div class="top-status-cluster">
+          <span id="pill-mode" class="status-pill pill-safe">MODE: READ_ONLY</span>
+          <span id="pill-sse" class="status-pill pill-danger">SSE: DISCONNECTED</span>
+          <span id="pill-auth" class="status-pill pill-info">AUTH: LOOPBACK 127.0.0.1</span>
+        </div>
+      </div>
+
+      <div id="global-alert-stack" class="global-alert-stack" aria-live="assertive">
+        <div id="banner-sse-offline" class="global-alert alert-danger hidden" role="alert">
+          <div class="alert-text">
+            <strong>SSE /api/events DISCONNECTED &mdash; UNSAFE BLIND APPROVALS BLOCKED.</strong>
+            <span id="sse-reconnect-copy" class="alert-sub mono">Attempting reconnection...</span>
+          </div>
+          <button id="btn-resync-queue" type="button" class="btn btn-secondary">Resync Queue Snapshot</button>
+        </div>
+
+        <div id="banner-audit-tamper" class="global-alert alert-danger hidden" role="alert">
+          <div class="alert-text">
+            <strong>AUDIT CHAIN TAMPER DETECTED &mdash; FAIL-CLOSED INTEGRITY ALERT.</strong>
+            <span id="audit-tamper-copy" class="alert-sub mono">Hash-chain verification failed.</span>
+          </div>
+          <button id="btn-tamper-inspect" type="button" class="btn btn-secondary">Inspect Audit Log</button>
+        </div>
+
+        <div id="banner-runtime-error" class="global-alert alert-danger hidden" role="alert">
+          <div class="alert-text">
+            <strong id="runtime-error-title">REQUEST FAILED</strong>
+            <span id="runtime-error-copy" class="alert-sub mono"></span>
+          </div>
+          <button id="btn-dismiss-error" type="button" class="btn btn-secondary">Dismiss</button>
+        </div>
+      </div>
+
+      <div class="workspace-frame">
+        <nav class="side-nav-rail" aria-label="Operator Views">
+          <div class="nav-list">
+            <button type="button" class="nav-item active" data-view="overview" aria-current="page">
+              <span class="nav-index mono">01</span>
+              <span class="nav-label">Overview &amp; PLC Health</span>
+            </button>
+            <button type="button" class="nav-item" data-view="approvals">
+              <span class="nav-index mono">02</span>
+              <span class="nav-label">HITL Approval Queue <span id="nav-hitl-count" class="nav-count mono">(0)</span></span>
+            </button>
+            <button type="button" class="nav-item" data-view="browser">
+              <span class="nav-index mono">03</span>
+              <span class="nav-label">ISA-95 Asset &amp; Tag Browser</span>
+            </button>
+            <button type="button" class="nav-item" data-view="policy">
+              <span class="nav-index mono">04</span>
+              <span class="nav-label">Policy Controls</span>
+            </button>
+            <button type="button" class="nav-item" data-view="audit">
+              <span class="nav-index mono">05</span>
+              <span class="nav-label">Live Audit Log Viewer</span>
+            </button>
+          </div>
+
+          <aside id="gate-integrity-card" class="gate-integrity-card integrity-safe" aria-label="Gate Integrity Status">
+            <div class="integrity-header">GATE INTEGRITY</div>
+            <div id="integrity-chain-label" class="integrity-status">Chain: VERIFIED (SHA-256)</div>
+            <div id="integrity-seq-label" class="integrity-meta mono">seq #0 &middot; fsync: ON</div>
+            <div id="integrity-policy-label" class="integrity-meta mono">Policy: policy.yaml</div>
+          </aside>
+        </nav>
+
+        <main id="main-content" class="main-content">
+          <section id="view-overview" class="operator-view active" aria-labelledby="heading-overview">
+            <div class="page-header-row">
+              <div>
+                <h1 id="heading-overview" class="page-title">Overview &amp; PLC Health</h1>
+                <p class="page-subtitle">Situational awareness of write posture, asset rate budgets, circuit breakers, and pending approvals.</p>
+              </div>
+              <button id="btn-refresh-overview" type="button" class="btn btn-secondary">Refresh Snapshot</button>
+            </div>
+
+            <div class="kpi-grid">
+              <article class="kpi-card">
+                <div class="kpi-label">GLOBAL GATE MODE</div>
+                <div id="kpi-mode-value" class="kpi-value mono">READ_ONLY</div>
+                <div id="kpi-mode-sub" class="kpi-sub">Master kill-switch active</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">ALLOWLISTED ASSETS</div>
+                <div id="kpi-assets-value" class="kpi-value mono">0</div>
+                <div id="kpi-assets-sub" class="kpi-sub mono">No assets loaded</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">CIRCUIT BREAKERS</div>
+                <div id="kpi-breakers-value" class="kpi-value mono">ALL CLOSED</div>
+                <div id="kpi-breakers-sub" class="kpi-sub">Per-asset fault isolation</div>
+              </article>
+              <article class="kpi-card">
+                <div class="kpi-label">PENDING HITL QUEUE</div>
+                <div id="kpi-hitl-value" class="kpi-value mono">0</div>
+                <div id="kpi-hitl-sub" class="kpi-sub mono">TTL 120s &middot; Sync blocking writes</div>
+              </article>
+            </div>
+
+            <section class="panel-card">
+              <div class="panel-header">
+                <h2 class="panel-title">Allowlisted Assets &amp; Circuit Breakers</h2>
+                <span class="meta-chip mono">Live Snapshot + SSE</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>ISA-95 PATH</th>
+                      <th>ADAPTER / ENDPOINT</th>
+                      <th>RATE BUDGET</th>
+                      <th>BREAKER STATE</th>
+                      <th>FAILURES / COOLDOWN</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-assets-tbody">
+                    <tr>
+                      <td colspan="5" class="empty-cell">No allowlisted assets reported.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <div class="split-grid-equal">
+              <section class="panel-card">
+                <div class="panel-header">
+                  <h2 class="panel-title">MCP Surface Summary</h2>
+                  <span id="overview-mcp-status" class="status-pill pill-info">6 TOOLS</span>
+                </div>
+                <div id="overview-mcp-meta" class="summary-meta mono">Streamable HTTP: 127.0.0.1:8788 | stdio: OFF</div>
+                <div id="overview-mcp-tools" class="tool-chip-grid"></div>
+              </section>
+
+              <section class="panel-card">
+                <div class="panel-header">
+                  <h2 class="panel-title">Recent Audit Tail</h2>
+                  <span class="meta-chip mono">Last 3 Decisions</span>
+                </div>
+                <div id="overview-audit-tail" class="audit-tail-list">
+                  <div class="empty-state">No audit records yet.</div>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section id="view-approvals" class="operator-view" aria-labelledby="heading-approvals">
+            <div class="page-header-row">
+              <div>
+                <h1 id="heading-approvals" class="page-title">HITL Approval Queue</h1>
+                <p class="page-subtitle">Review and resolve synchronously blocked MCP write proposals before TTL expiration.</p>
+              </div>
+              <div class="header-actions">
+                <span class="status-pill pill-warn">SIGN-OFF REQUIRED</span>
+                <button id="btn-refresh-approvals" type="button" class="btn btn-secondary">Refresh Queue</button>
+              </div>
+            </div>
+
+            <div class="panel-card signoff-bar">
+              <div class="field-group">
+                <label for="hitl-operator-id" class="field-label">OPERATOR_ID (REQUIRED)</label>
+                <input id="hitl-operator-id" type="text" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="e.g. op.alice" />
+                <div id="hitl-operator-error" class="field-error hidden" role="alert">operator_id must be non-empty and non-whitespace</div>
+              </div>
+              <div class="field-group field-grow">
+                <label for="hitl-decision-note" class="field-label">DECISION NOTE / REASON (OPTIONAL &rarr; AUDIT LOG)</label>
+                <input id="hitl-decision-note" type="text" class="text-input" autocomplete="off" placeholder="Shift handover, work-order ticket, or rejection reason" />
+              </div>
+            </div>
+
+            <div id="approvals-queue-list" class="queue-list">
+              <div class="panel-card empty-state">No pending HITL write approvals.</div>
+            </div>
+
+            <section id="approvals-history-section" class="panel-card hidden">
+              <div class="panel-header">
+                <h2 class="panel-title">Session Resolved &amp; Terminal Decisions</h2>
+                <span class="meta-chip mono">Read-only projection</span>
+              </div>
+              <div id="approvals-history-list" class="queue-list"></div>
+            </section>
+          </section>
+
+          <section id="view-browser" class="operator-view" aria-labelledby="heading-browser">
+            <div class="page-header-row">
+              <div>
+                <h1 id="heading-browser" class="page-title">ISA-95 Asset &amp; Tag Browser</h1>
+                <p class="page-subtitle">Inspect the 2&ndash;5 segment allowlist hierarchy and run audited on-demand read previews.</p>
+              </div>
+              <div class="header-actions">
+                <span class="status-pill pill-info">NO BYPASS: GateService::read_tag</span>
+                <button id="btn-refresh-assets" type="button" class="btn btn-secondary">Reload Assets</button>
+              </div>
+            </div>
+
+            <div class="browser-split">
+              <section class="panel-card tree-pane">
+                <div class="field-group">
+                  <label for="asset-tree-filter" class="field-label">FILTER ISA-95 PATH</label>
+                  <input id="asset-tree-filter" type="text" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="enterprise/site/..." />
+                </div>
+                <div id="asset-tree-list" class="tree-list" role="tree" aria-label="ISA-95 Asset Hierarchy">
+                  <div class="empty-state">No assets loaded.</div>
+                </div>
+                <div class="strict-hint mono">Strict 2&ndash;5 segment ISA-95 paths: enterprise/site[/area[/work-center[/work-unit]]]</div>
+              </section>
+
+              <div class="browser-detail-pane">
+                <section id="asset-header-bar" class="panel-card asset-header-bar">
+                  <div class="asset-header-info">
+                    <div id="selected-asset-path" class="asset-path-title mono">Select an ISA-95 asset</div>
+                    <div id="selected-asset-meta" class="asset-meta mono">Click an asset node on the left to inspect its allowlisted tags.</div>
+                  </div>
+                  <span id="selected-asset-breaker" class="breaker-badge breaker-neutral">NO ASSET</span>
+                </section>
+
+                <section class="panel-card">
+                  <div class="panel-header">
+                    <h2 class="panel-title">Allowlisted Tags</h2>
+                    <span id="selected-tag-count" class="meta-chip mono">0 tags</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>TAG NAME</th>
+                          <th>DATA TYPE</th>
+                          <th>ACCESS &amp; APPROVAL</th>
+                          <th>VALUE BOUNDS</th>
+                          <th>ACTION</th>
+                        </tr>
+                      </thead>
+                      <tbody id="browser-tags-tbody">
+                        <tr>
+                          <td colspan="5" class="empty-cell">Select an asset to view allowlisted tags.</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section id="read-preview-box" class="panel-card read-preview-box">
+                  <div class="panel-header">
+                    <h2 class="panel-title">Read Preview Output</h2>
+                    <span id="read-preview-badge" class="status-pill pill-info">IDLE</span>
+                  </div>
+                  <div id="read-preview-body" class="preview-body mono">Trigger Read Preview on any allowlisted tag to execute an audited read through the gate pipeline.</div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section id="view-policy" class="operator-view" aria-labelledby="heading-policy">
+            <div class="page-header-row">
+              <div>
+                <h1 id="heading-policy" class="page-title">Policy Controls</h1>
+                <p class="page-subtitle">Manage the global read-only kill-switch, inspect tag invariants, and validate YAML changes atomically.</p>
+              </div>
+              <div class="header-actions">
+                <span class="status-pill pill-safe">ATOMIC SAVE + AUDIT LOGGED</span>
+                <button id="btn-reload-policy" type="button" class="btn btn-secondary">Reload Policy</button>
+              </div>
+            </div>
+
+            <section id="master-switch-card" class="panel-card master-switch-card">
+              <div class="master-switch-info">
+                <div class="panel-title">Global Master Kill-Switch</div>
+                <p id="master-switch-copy" class="page-subtitle">When READ_ONLY is active, all write and setpoint requests are denied unconditionally prior to HITL enqueue.</p>
+              </div>
+              <div class="master-switch-controls">
+                <div class="segmented-control" role="group" aria-label="Global Policy Mode">
+                  <button id="btn-mode-readonly" type="button" class="seg-btn active-safe">read_only</button>
+                  <button id="btn-mode-hitl" type="button" class="seg-btn">hitl_writes</button>
+                </div>
+                <div id="policy-mode-feedback" class="field-hint mono"></div>
+              </div>
+            </section>
+
+            <div class="policy-split">
+              <section class="panel-card per-tag-pane">
+                <div class="panel-header">
+                  <h2 class="panel-title">Per-Tag Policy Summary</h2>
+                  <span id="policy-batch-chip" class="meta-chip mono">batch max: -</span>
+                </div>
+                <div class="strict-hint mono">Every writable tag must declare approval: hitl_required.</div>
+                <div id="policy-tag-cards" class="policy-tag-list">
+                  <div class="empty-state">No policy loaded.</div>
+                </div>
+              </section>
+
+              <section class="panel-card yaml-editor-pane">
+                <div class="panel-header">
+                  <h2 class="panel-title">Policy YAML Editor</h2>
+                  <span id="policy-dryrun-pill" class="status-pill pill-info">DRY-RUN: IDLE</span>
+                </div>
+
+                <div class="field-group">
+                  <label for="policy-operator-id" class="field-label">OPERATOR_ID (REQUIRED FOR MODE TOGGLE &amp; ATOMIC SAVE)</label>
+                  <input id="policy-operator-id" type="text" class="text-input mono" autocomplete="off" spellcheck="false" placeholder="e.g. op.alice" />
+                  <div id="policy-operator-error" class="field-error hidden" role="alert">operator_id must be non-empty and non-whitespace</div>
+                </div>
+
+                <div class="field-group field-grow">
+                  <label for="policy-yaml-textarea" class="field-label">POLICY YAML DOCUMENT</label>
+                  <textarea id="policy-yaml-textarea" class="yaml-textarea mono" spellcheck="false" aria-label="Policy YAML Editor"></textarea>
+                </div>
+
+                <div id="policy-validation-panel" class="validation-panel hidden" role="alert">
+                  <div id="policy-validation-title" class="validation-title">Validation failed</div>
+                  <ul id="policy-validation-errors" class="validation-error-list mono"></ul>
+                </div>
+
+                <div id="policy-save-feedback" class="save-feedback mono hidden"></div>
+
+                <div class="editor-actions">
+                  <button id="btn-policy-validate" type="button" class="btn btn-secondary">Dry-Run Validate</button>
+                  <button id="btn-policy-save" type="button" class="btn btn-primary">Validate &amp; Save Atomically</button>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section id="view-audit" class="operator-view" aria-labelledby="heading-audit">
+            <div class="page-header-row">
+              <div>
+                <h1 id="heading-audit" class="page-title">Live Audit Log Viewer</h1>
+                <p class="page-subtitle">Append-only SHA-256 hash-chained JSONL audit trail with on-demand full chain verification.</p>
+              </div>
+              <span id="audit-chain-pill" class="status-pill pill-safe">CHAIN VERIFIED</span>
+            </div>
+
+            <div class="panel-card audit-filter-bar">
+              <div class="chip-group" role="group" aria-label="Audit Event Categories">
+                <button type="button" class="filter-chip active" data-category="ALL">ALL</button>
+                <button type="button" class="filter-chip" data-category="ALLOW">ALLOW</button>
+                <button type="button" class="filter-chip" data-category="DENY">DENY</button>
+                <button type="button" class="filter-chip" data-category="HITL">HITL</button>
+                <button type="button" class="filter-chip" data-category="TRIP">TRIP</button>
+                <button type="button" class="filter-chip" data-category="POLICY">POLICY</button>
+              </div>
+              <div class="audit-filter-right">
+                <input id="audit-search-input" type="text" class="text-input mono audit-search" autocomplete="off" spellcheck="false" placeholder="Search target, event, operator..." />
+                <span class="meta-chip mono">Tail: 200</span>
+                <button id="btn-verify-chain" type="button" class="btn btn-primary">Verify Full Chain</button>
+              </div>
+            </div>
+
+            <section class="panel-card">
+              <div class="table-wrap">
+                <table class="data-table mono">
+                  <thead>
+                    <tr>
+                      <th>SEQ</th>
+                      <th>UTC TIMESTAMP</th>
+                      <th>EVENT / DECISION</th>
+                      <th>ISA-95 / TARGET</th>
+                      <th>OPERATOR SIGN-OFF</th>
+                      <th>ENTRY HASH (SHA-256)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-log-tbody">
+                    <tr>
+                      <td colspan="6" class="empty-cell">No audit entries loaded.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div id="auth-gate-overlay" class="auth-gate-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+      <form id="auth-gate-form" class="auth-gate-card">
+        <div class="auth-gate-safety mono">NON-SIS / NON-SIL BOUNDARY &middot; FAIL-CLOSED AUTH</div>
+        <div class="auth-gate-header">
+          <h1 id="auth-gate-title" class="page-title">Operator Authentication Required</h1>
+          <span class="status-pill pill-danger">401 UNAUTHORIZED</span>
+        </div>
+        <p class="page-subtitle">This Web UI instance requires a valid bearer/session token before exposing OT telemetry, HITL approvals, or SSE events.</p>
+        <div class="field-group">
+          <label for="auth-token-input" class="field-label">OPERATOR ACCESS TOKEN</label>
+          <input id="auth-token-input" type="password" class="text-input mono" autocomplete="off" placeholder="Enter OT_MCP_GATE_UI_TOKEN" />
+          <div id="auth-gate-error" class="field-error hidden" role="alert"></div>
+        </div>
+        <div class="auth-gate-actions">
+          <button id="btn-auth-submit" type="submit" class="btn btn-primary btn-block">Authenticate Session</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
     <script src="/app.js"></script>
   </body>
 </html>
