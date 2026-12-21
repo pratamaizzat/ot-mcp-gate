@@ -205,7 +205,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/systemd/ot-mcp-gate.service"),
         )
         .unwrap();
-        assert_eq!(rendered, packaged);
+        assert_eq!(rendered, packaged.replace("\r\n", "\n"));
         assert!(SYSTEMD_UNIT_PATH.ends_with("ot-mcp-gate.service"));
     }
 
