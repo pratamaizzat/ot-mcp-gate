@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::tag::TagValue;
 
 /// Maximum permitted length for a decoded OPC-UA string or byte string.
 pub const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -1029,8 +1029,8 @@ mod tests {
         ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_STRING_BYTES, QualifiedName,
         StatusCode, UaNodeId, Variant,
     };
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::tag::TagValue;
 
     #[test]
     fn node_id_parse_and_binary_roundtrip() {

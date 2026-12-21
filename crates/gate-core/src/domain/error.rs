@@ -1,4 +1,4 @@
-//! Structured fail-closed error types for `gate-core`.
+//! Structured fail-closed error types for `ot-mcp-gate-core`.
 
 use std::fmt;
 

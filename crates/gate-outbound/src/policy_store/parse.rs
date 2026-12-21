@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::isa95::Isa95Path;
-use gate_core::domain::policy::{
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::isa95::Isa95Path;
+use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, EndpointUri,
     Policy, PolicyMode, TagAccess, TagPolicy,
 };
-use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
 use yaml_rust2::yaml::Hash as YamlHash;
 use yaml_rust2::{Yaml, YamlLoader};
 

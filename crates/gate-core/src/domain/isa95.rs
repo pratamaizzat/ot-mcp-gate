@@ -23,7 +23,7 @@ pub const MAX_SEGMENT_LEN: usize = 64;
 /// # Examples
 ///
 /// ```
-/// use gate_core::domain::isa95::Isa95Path;
+/// use ot_mcp_gate_core::domain::isa95::Isa95Path;
 ///
 /// let path = Isa95Path::parse("acme/plant-1/line_2").unwrap();
 /// assert_eq!(path.segments().len(), 3);

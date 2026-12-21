@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use gate_core::domain::policy::EndpointUri;
-use gate_outbound::opcua::client::read_frame;
-use gate_outbound::opcua::codec::{
+use ot_mcp_gate_core::domain::policy::EndpointUri;
+use ot_mcp_gate_outbound::opcua::client::read_frame;
+use ot_mcp_gate_outbound::opcua::codec::{
     ByteCursor, DataValue, MAX_STRING_BYTES, StatusCode, UaNodeId, Variant,
 };
-use gate_outbound::opcua::protocol::{
+use ot_mcp_gate_outbound::opcua::protocol::{
     AckMessage, CreateSessionResponse, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_CHUNK_COUNT, HelloMessage,
     MAX_MESSAGE_SIZE, MessageType, NODE_ACTIVATE_SESSION_REQUEST, NODE_ACTIVATE_SESSION_RESPONSE,
     NODE_ANONYMOUS_IDENTITY_TOKEN, NODE_CLOSE_SESSION_REQUEST, NODE_CLOSE_SESSION_RESPONSE,
@@ -235,7 +235,7 @@ fn handle_service(
 }
 
 fn verify_identity_token(
-    token: &gate_outbound::opcua::protocol::ExtensionObject,
+    token: &ot_mcp_gate_outbound::opcua::protocol::ExtensionObject,
     expected_auth: Option<&(String, String)>,
 ) -> StatusCode {
     match expected_auth {
@@ -314,13 +314,13 @@ async fn spawn_raw_frame_server(bytes: Vec<u8>) -> (EndpointUri, JoinHandle<()>)
 mod tests {
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::{DataType, TagValue};
-    use gate_core::ports::ot_connector::OtConnector;
-    use gate_outbound::opcua::codec::StatusCode;
-    use gate_outbound::opcua::protocol::{HEADER_LEN, MAX_MESSAGE_SIZE, encode_err_frame};
-    use gate_outbound::opcua::{OpcuaAuth, OpcuaConfig, OpcuaConnector};
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_outbound::opcua::codec::StatusCode;
+    use ot_mcp_gate_outbound::opcua::protocol::{HEADER_LEN, MAX_MESSAGE_SIZE, encode_err_frame};
+    use ot_mcp_gate_outbound::opcua::{OpcuaAuth, OpcuaConfig, OpcuaConnector};
     use tokio::net::TcpListener;
 
     use super::{MockServerConfig, sample_nodes, spawn_mock_server, spawn_raw_frame_server};

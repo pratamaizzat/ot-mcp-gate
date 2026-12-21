@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Namespaced the three workspace library crates to `ot-mcp-gate-core`, `ot-mcp-gate-inbound`, and `ot-mcp-gate-outbound` (keeping `crates/gate-{core,inbound,outbound}` directory paths unchanged and keeping `version = "0.1.0"`) ahead of initial crates.io publishing, and added `documentation` links to their manifests.
+- Added a SHA-pinned crates.io Trusted Publishing (`OIDC`) job (`publish-crates`) to `.github/workflows/release.yml` for future `v*` tag releases, publishing in strict Hexagonal DAG order.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

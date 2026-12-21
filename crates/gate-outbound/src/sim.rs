@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, ProtocolScheme};
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 
 const DEMO_ENDPOINT: &str = "sim://reactor-1";
 const DEMO_STEP_RATIO: f64 = 0.25;
@@ -259,10 +259,10 @@ fn lookup_float64(
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::{DataType, TagValue};
-    use gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 
     use super::{DEMO_ENDPOINT, DEMO_STEP_RATIO, SimConnector};
 

@@ -1,7 +1,7 @@
 //! Pure Modbus 16-bit register encoding and decoding helpers.
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::tag::TagValue;
 
 use super::address::{WireType, WordOrder};
 
@@ -261,8 +261,8 @@ fn round_subnormal_f32(sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, Ga
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::tag::TagValue;
 
     use super::{decode_registers, encode_registers, f64_to_finite_f32};
     use crate::modbus::address::{WireType, WordOrder};

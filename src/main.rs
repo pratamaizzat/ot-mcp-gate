@@ -9,8 +9,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use gate_outbound::audit_log::verify_audit_log;
-use gate_outbound::policy_store::parse_policy_yaml;
+use ot_mcp_gate_outbound::audit_log::verify_audit_log;
+use ot_mcp_gate_outbound::policy_store::parse_policy_yaml;
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::{AuditVerifyArgs, CliAction, InitArgs, ValidateArgs, parse_cli};
@@ -142,9 +142,9 @@ fn run_audit_verify(args: &AuditVerifyArgs, stdout: &mut impl Write) -> Result<(
 mod tests {
     use std::fs;
 
-    use gate_core::domain::audit::AuditEvent;
-    use gate_core::ports::audit_sink::AuditSink;
-    use gate_outbound::audit_log::JsonlAuditLog;
+    use ot_mcp_gate_core::domain::audit::AuditEvent;
+    use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+    use ot_mcp_gate_outbound::audit_log::JsonlAuditLog;
     use tempfile::tempdir;
 
     use super::{run_audit_verify, run_init, run_validate};

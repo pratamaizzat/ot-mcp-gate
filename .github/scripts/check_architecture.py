@@ -30,12 +30,15 @@ EXPECTED_WORKSPACE_MEMBERS: tuple[str, ...] = (
 )
 
 ROOT_CRATE_NAME = "ot-mcp-gate"
+CORE_CRATE_NAME = "ot-mcp-gate-core"
 
 ALLOWED_INTERNAL_DEPS: dict[str, frozenset[str]] = {
-    "gate-core": frozenset(),
-    "gate-inbound": frozenset({"gate-core"}),
-    "gate-outbound": frozenset({"gate-core"}),
-    "ot-mcp-gate": frozenset({"gate-core", "gate-inbound", "gate-outbound"}),
+    "ot-mcp-gate-core": frozenset(),
+    "ot-mcp-gate-inbound": frozenset({"ot-mcp-gate-core"}),
+    "ot-mcp-gate-outbound": frozenset({"ot-mcp-gate-core"}),
+    "ot-mcp-gate": frozenset(
+        {"ot-mcp-gate-core", "ot-mcp-gate-inbound", "ot-mcp-gate-outbound"}
+    ),
 }
 
 GATE_CORE_ALLOWED_EXTERNAL_DEPS: frozenset[str] = frozenset()
@@ -637,13 +640,13 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                                 f"Member crate `{crate_name}` must inherit `{key}.workspace = true`.",
                             )
                         )
-                if crate_name == "gate-core" and "build" in pkg:
+                if crate_name == CORE_CRATE_NAME and "build" in pkg:
                     violations.append(
                         Violation(
                             rel,
                             1,
                             1,
-                            "Member crate `gate-core` must not configure `[package].build`.",
+                            f"Member crate `{CORE_CRATE_NAME}` must not configure `[package].build`.",
                         )
                     )
             lib_tbl = data.get("lib")
@@ -689,7 +692,7 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                             f"`{crate_name}` may only depend on {sorted(allowed_internal)}, not `{dep_pkg}`.",
                         )
                     )
-            elif crate_name == "gate-core":
+            elif crate_name == CORE_CRATE_NAME:
                 allowed_ext = (
                     GATE_CORE_ALLOWED_EXTERNAL_DEPS | GATE_CORE_ALLOWED_DEV_DEPS
                     if is_dev
@@ -701,8 +704,8 @@ def check_workspace_and_manifests(repo_root: Path) -> list[Violation]:
                             rel,
                             1,
                             1,
-                            f"Forbidden external dependency `{dep_pkg}` in `gate-core` [{table_name}]. "
-                            f"`gate-core` uses a fail-closed allowlist (allowed: {sorted(allowed_ext)}).",
+                            f"Forbidden external dependency `{dep_pkg}` in `{CORE_CRATE_NAME}` [{table_name}]. "
+                            f"`{CORE_CRATE_NAME}` uses a fail-closed allowlist (allowed: {sorted(allowed_ext)}).",
                         )
                     )
 
@@ -1042,9 +1045,9 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-gate-core = { path = "crates/gate-core" }
-gate-inbound = { path = "crates/gate-inbound" }
-gate-outbound = { path = "crates/gate-outbound" }
+ot-mcp-gate-core = { path = "crates/gate-core" }
+ot-mcp-gate-inbound = { path = "crates/gate-inbound" }
+ot-mcp-gate-outbound = { path = "crates/gate-outbound" }
 
 [lints]
 workspace = true
@@ -1055,7 +1058,7 @@ workspace = true
     _write_file(
         root / "crates" / "gate-core" / "Cargo.toml",
         """[package]
-name = "gate-core"
+name = "ot-mcp-gate-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -1104,14 +1107,14 @@ mod tests {
         _write_file(
             root / "crates" / member / "Cargo.toml",
             f"""[package]
-name = "{member}"
+name = "ot-mcp-{member}"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gate-core = {{ path = "../gate-core" }}
+ot-mcp-gate-core = {{ path = "../gate-core" }}
 
 [lints]
 workspace = true
@@ -1124,11 +1127,11 @@ workspace = true
     )
     _write_file(
         root / "crates" / "gate-inbound" / "src" / "mcp.rs",
-        "use gate_core::application;\npub fn run() { application::a(); }\n",
+        "use ot_mcp_gate_core::application;\npub fn run() { application::a(); }\n",
     )
     _write_file(
         root / "crates" / "gate-inbound" / "src" / "web_ui.rs",
-        "use gate_core::application;\npub fn serve() { application::a(); }\n",
+        "use ot_mcp_gate_core::application;\npub fn serve() { application::a(); }\n",
     )
 
     _write_file(
@@ -1137,11 +1140,11 @@ workspace = true
     )
     _write_file(
         root / "crates" / "gate-outbound" / "src" / "opcua.rs",
-        "use gate_core::ports;\npub fn connect() { ports::p(); }\n",
+        "use ot_mcp_gate_core::ports;\npub fn connect() { ports::p(); }\n",
     )
     _write_file(
         root / "crates" / "gate-outbound" / "src" / "modbus.rs",
-        "use gate_core::ports;\npub fn connect() { ports::p(); }\n",
+        "use ot_mcp_gate_core::ports;\npub fn connect() { ports::p(); }\n",
     )
 
 
@@ -1172,7 +1175,7 @@ def run_self_test() -> int:
         p = root / "crates" / "gate-inbound" / "Cargo.toml"
         p.write_text(
             p.read_text(encoding="utf-8")
-            + '\n[dev-dependencies]\noutbound_alias = { package = "gate-outbound", path = "../gate-outbound" }\n',
+            + '\n[dev-dependencies]\noutbound_alias = { package = "ot-mcp-gate-outbound", path = "../gate-outbound" }\n',
             encoding="utf-8",
         )
 
@@ -1180,7 +1183,7 @@ def run_self_test() -> int:
         _assert_case(
             "inbound_to_outbound_dev_alias",
             inbound_to_outbound_dev,
-            "Forbidden Hexagonal dependency in `gate-inbound`",
+            "Forbidden Hexagonal dependency in `ot-mcp-gate-inbound`",
         )
     )
 
@@ -1195,7 +1198,7 @@ def run_self_test() -> int:
         _assert_case(
             "core_external_dep",
             core_external_dep,
-            "Forbidden external dependency `tokio` in `gate-core`",
+            "Forbidden external dependency `tokio` in `ot-mcp-gate-core`",
         )
     )
 

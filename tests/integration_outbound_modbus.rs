@@ -6,11 +6,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::EndpointUri;
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::ot_connector::OtConnector;
-use gate_outbound::modbus::{ModbusConfig, ModbusConnector};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::EndpointUri;
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_outbound::modbus::{ModbusConfig, ModbusConnector};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_modbus::server::Service;

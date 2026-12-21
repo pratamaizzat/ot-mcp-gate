@@ -4,15 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, Policy, ProtocolScheme};
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::ot_connector::OtConnector;
-use gate_outbound::modbus::ModbusConnector;
-use gate_outbound::mqtt::{MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos};
-use gate_outbound::opcua::OpcuaConnector;
-use gate_outbound::sim::SimConnector;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, Policy, ProtocolScheme};
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_outbound::modbus::ModbusConnector;
+use ot_mcp_gate_outbound::mqtt::{
+    MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos,
+};
+use ot_mcp_gate_outbound::opcua::OpcuaConnector;
+use ot_mcp_gate_outbound::sim::SimConnector;
 use tokio::sync::Mutex;
 
 const DEFAULT_MQTT_KEEP_ALIVE: Duration = Duration::from_secs(30);
@@ -162,13 +164,13 @@ pub(crate) fn extract_mqtt_topics(policy: &Policy) -> BTreeMap<EndpointUri, BTre
 mod tests {
     use std::sync::Arc;
 
-    use gate_core::domain::isa95::Isa95Path;
-    use gate_core::domain::policy::{
+    use ot_mcp_gate_core::domain::isa95::Isa95Path;
+    use ot_mcp_gate_core::domain::policy::{
         ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
     };
-    use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-    use gate_core::ports::ot_connector::OtConnector;
-    use gate_outbound::sim::SimConnector;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_outbound::sim::SimConnector;
 
     use super::{CompositeOtConnector, extract_mqtt_topics};
     use crate::config::demo_policy;

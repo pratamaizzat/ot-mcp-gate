@@ -6,30 +6,30 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gate_core::domain::circuit_breaker::{
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use ot_mcp_gate_core::domain::circuit_breaker::{
         BreakerState, BreakerStatusSnapshot, MonotonicMillis,
     };
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
         ApprovalMode, AssetHealth, AssetPolicy, AssetSummary, EndpointUri, Policy, PolicyMode,
         ProtocolScheme, TagAccess, TagPolicy, TagSummary,
     };
-    use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
-    use gate_inbound::web_ui::{
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_inbound::web_ui::{
         AuditChainStatus, AuditLogQuery, AuditRecordView, AuditTailSnapshot, PolicyYamlCodec,
         WebUiConfig, WebUiEventHub, WebUiServices, build_web_ui_router,
     };
-    use http::{Request, StatusCode, header};
-    use http_body_util::{BodyExt, Full};
     use serde_json::Value;
     use tower::ServiceExt;
 

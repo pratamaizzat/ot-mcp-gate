@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::EndpointUri;
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::EndpointUri;
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -668,10 +668,10 @@ mod tests {
     use std::time::Duration;
 
     use bytes::BytesMut;
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::{DataType, TagValue};
-    use gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
     use rumqttc::mqttbytes::{QoS as V4QoS, v4};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};

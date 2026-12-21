@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 /// Heap-allocated, pinned, `Send` future returned by async port traits.
 ///
-/// Keeps `gate-core` free of `async-trait` while guaranteeing object safety
+/// Keeps `ot-mcp-gate-core` free of `async-trait` while guaranteeing object safety
 /// for `Arc<dyn Port>` dispatch and `Send` across async worker tasks.
 ///
 /// # Examples
@@ -14,8 +14,8 @@ use std::task::{Context, Poll};
 /// A `Send` future compiles cleanly against `BoxFuture`:
 ///
 /// ```
-/// use gate_core::domain::error::GateError;
-/// use gate_core::ports::future::BoxFuture;
+/// use ot_mcp_gate_core::domain::error::GateError;
+/// use ot_mcp_gate_core::ports::future::BoxFuture;
 ///
 /// fn ok_future() -> BoxFuture<'static, Result<u32, GateError>> {
 ///     Box::pin(async { Ok(42) })
@@ -31,8 +31,8 @@ use std::task::{Context, Poll};
 ///
 /// ```compile_fail
 /// use std::rc::Rc;
-/// use gate_core::domain::error::GateError;
-/// use gate_core::ports::future::BoxFuture;
+/// use ot_mcp_gate_core::domain::error::GateError;
+/// use ot_mcp_gate_core::ports::future::BoxFuture;
 ///
 /// fn bad_future() -> BoxFuture<'static, Result<(), GateError>> {
 ///     Box::pin(async {

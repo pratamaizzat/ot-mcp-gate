@@ -11,17 +11,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
-use gate_core::domain::policy::Policy;
-use gate_core::ports::audit_sink::AuditSink;
-use gate_core::ports::inbound::GateInbound;
-use gate_core::ports::policy_store::PolicyStore;
-use gate_inbound::mcp::{McpHttpConfig, build_mcp_router, serve_stdio};
-use gate_inbound::web_ui::{WebUiConfig, WebUiEventHub, WebUiServices, build_web_ui_router};
-use gate_outbound::audit_log::JsonlAuditLog;
-use gate_outbound::clock::SystemClock;
-use gate_outbound::policy_store::YamlPolicyStore;
-use gate_outbound::sim::SimConnector;
+use ot_mcp_gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
+use ot_mcp_gate_core::domain::policy::Policy;
+use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+use ot_mcp_gate_core::ports::inbound::GateInbound;
+use ot_mcp_gate_core::ports::policy_store::PolicyStore;
+use ot_mcp_gate_inbound::mcp::{McpHttpConfig, build_mcp_router, serve_stdio};
+use ot_mcp_gate_inbound::web_ui::{WebUiConfig, WebUiEventHub, WebUiServices, build_web_ui_router};
+use ot_mcp_gate_outbound::audit_log::JsonlAuditLog;
+use ot_mcp_gate_outbound::clock::SystemClock;
+use ot_mcp_gate_outbound::policy_store::YamlPolicyStore;
+use ot_mcp_gate_outbound::sim::SimConnector;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -91,7 +91,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         Arc::clone(&event_hub),
     ));
     let gate_config = GateConfig::new(config.hitl_timeout).map_err(|err| err.to_string())?;
-    let ot_connector: Arc<dyn gate_core::ports::ot_connector::OtConnector> =
+    let ot_connector: Arc<dyn ot_mcp_gate_core::ports::ot_connector::OtConnector> =
         Arc::<CompositeOtConnector>::clone(&connector);
     let gate: Arc<dyn GateInbound> = Arc::new(
         GateService::new(

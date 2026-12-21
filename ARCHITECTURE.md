@@ -32,12 +32,12 @@ flowchart TB
 
 | Crate | Role | Allowed Internal Dependencies |
 | --- | --- | --- |
-| `crates/gate-core` | Pure Hexagonal core: domain models/rules, boundary port traits, and the security gate pipeline. | *None* (`{}`) |
-| `crates/gate-inbound` | Driving adapters: MCP server and embedded Web UI (`rust-embed` on `127.0.0.1:8787`). Framework-agnostic. | `gate-core` |
-| `crates/gate-outbound` | Driven adapters: OT protocol connectors (OPC-UA, Modbus, MQTT/UNS), YAML policy store, and append-only JSONL audit sink. | `gate-core` |
-| `ot-mcp-gate` (root) | Single-binary composition root: CLI parsing, OS service lifecycle (`systemd`, Windows Service), config loading, and manual dependency wiring. | `gate-core`, `gate-inbound`, `gate-outbound` |
+| `crates/gate-core` (`ot-mcp-gate-core`) | Pure Hexagonal core: domain models/rules, boundary port traits, and the security gate pipeline. | *None* (`{}`) |
+| `crates/gate-inbound` (`ot-mcp-gate-inbound`) | Driving adapters: MCP server and embedded Web UI (`rust-embed` on `127.0.0.1:8787`). Framework-agnostic. | `ot-mcp-gate-core` |
+| `crates/gate-outbound` (`ot-mcp-gate-outbound`) | Driven adapters: OT protocol connectors (OPC-UA, Modbus, MQTT/UNS), YAML policy store, and append-only JSONL audit sink. | `ot-mcp-gate-core` |
+| `ot-mcp-gate` (root) | Single-binary composition root: CLI parsing, OS service lifecycle (`systemd`, Windows Service), config loading, and manual dependency wiring. | `ot-mcp-gate-core`, `ot-mcp-gate-inbound`, `ot-mcp-gate-outbound` |
 
-**OT Non-Bypass Invariant:** Because `gate-inbound` cannot depend on `gate-outbound` (in `dependencies`, `dev-dependencies`, `build-dependencies`, or `target.*` tables), it is a **compile error** for an MCP handler or Web UI endpoint to talk directly to an OT controller or bypass Policy, the PLC Circuit Breaker, the HITL Write Gate, or the JSONL Audit Log.
+**OT Non-Bypass Invariant:** Because `ot-mcp-gate-inbound` cannot depend on `ot-mcp-gate-outbound` (in `dependencies`, `dev-dependencies`, `build-dependencies`, or `target.*` tables), it is a **compile error** for an MCP handler or Web UI endpoint to talk directly to an OT controller or bypass Policy, the PLC Circuit Breaker, the HITL Write Gate, or the JSONL Audit Log.
 
 ---
 
@@ -69,7 +69,7 @@ Adapters inside `crates/gate-inbound` (e.g., `mcp`, `web_ui`) and `crates/gate-o
 
 `ot-mcp-gate` uses explicit, compile-time wiring without DI container frameworks or global mutable singletons:
 
-- **Traits only at real boundaries:** Define port traits in `gate_core::ports` only for real I/O or swappable boundaries (OT protocol clients, audit sink, policy store, HITL approval channel, clock). Keep pure domain logic as concrete structs and enums.
+- **Traits only at real boundaries:** Define port traits in `ot_mcp_gate_core::ports` only for real I/O or swappable boundaries (OT protocol clients, audit sink, policy store, HITL approval channel, clock). Keep pure domain logic as concrete structs and enums.
 - **Application wiring:** Prefer `Arc<dyn Port>` at application service boundaries to avoid viral generic type parameters across driving adapters; use static-dispatch generics or enum dispatch only when a specific hot path or closed variant set justifies it.
 - **Single composition root:** Concrete adapters are instantiated and wired together only in the root `ot-mcp-gate` binary crate.
 
@@ -94,7 +94,7 @@ Adapters inside `crates/gate-inbound` (e.g., `mcp`, `web_ui`) and `crates/gate-o
 
 | Guardrail | Enforced By |
 | --- | --- |
-| Crate-to-crate dependency isolation (`gate-inbound` cannot import `gate-outbound`) | Rust compiler (`Cargo.toml` DAG) + `.github/scripts/check_architecture.py` |
+| Crate-to-crate dependency isolation (`ot-mcp-gate-inbound` cannot import `ot-mcp-gate-outbound`) | Rust compiler (`Cargo.toml` DAG) + `.github/scripts/check_architecture.py` |
 | Workspace topology, `[lints] workspace = true`, root/workspace metadata parity, & non-negotiable `[workspace.lints]` baseline | `.github/scripts/check_architecture.py` |
 | Fail-closed `gate-core` external dependency allowlist, `std` aliasing/`std::fs/net/env/process/os` ban, & `build.rs` ban | `.github/scripts/check_architecture.py` |
 | `gate-core` internal DAG (`domain` <- `ports` <- `application`) & depth-aware `super::` / sibling adapter isolation | `.github/scripts/check_architecture.py` |

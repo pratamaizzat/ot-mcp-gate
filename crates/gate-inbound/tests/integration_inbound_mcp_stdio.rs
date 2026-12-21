@@ -5,19 +5,21 @@ mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
+        AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary,
+    };
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
-    use gate_inbound::mcp::protocol::{ERR_PARSE_ERROR, MCP_PROTOCOL_VERSION};
-    use gate_inbound::mcp::{McpError, serve_stdio_io};
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_inbound::mcp::protocol::{ERR_PARSE_ERROR, MCP_PROTOCOL_VERSION};
+    use ot_mcp_gate_inbound::mcp::{McpError, serve_stdio_io};
     use serde_json::Value;
 
     struct RecordingGate {

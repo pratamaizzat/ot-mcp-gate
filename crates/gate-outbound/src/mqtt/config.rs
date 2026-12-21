@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, ProtocolScheme};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
 use rumqttc::mqttbytes::QoS as V4QoS;
 use rumqttc::v5::mqttbytes::QoS as V5QoS;
 
@@ -292,8 +292,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
 
     use super::{
         DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttConnectorConfig, MqttProtocolVersion, MqttQos,

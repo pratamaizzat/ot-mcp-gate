@@ -14,7 +14,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures_core::Stream;
-use gate_core::ports::inbound::GateInbound;
+use ot_mcp_gate_core::ports::inbound::GateInbound;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 

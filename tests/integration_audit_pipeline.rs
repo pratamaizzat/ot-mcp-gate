@@ -6,25 +6,25 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
-use gate_core::domain::audit::{AuditEvent, AuditReceipt};
-use gate_core::domain::circuit_breaker::MonotonicMillis;
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, ClientMetadata, OperatorId};
-use gate_core::domain::isa95::Isa95Path;
-use gate_core::domain::policy::{
+use ot_mcp_gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
+use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
+use ot_mcp_gate_core::domain::circuit_breaker::MonotonicMillis;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::hitl::{ApprovalId, ClientMetadata, OperatorId};
+use ot_mcp_gate_core::domain::isa95::Isa95Path;
+use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
 };
-use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-use gate_core::ports::audit_sink::AuditSink;
-use gate_core::ports::clock::Clock;
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
-use gate_core::ports::inbound::{
+use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+use ot_mcp_gate_core::ports::clock::Clock;
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
+use ot_mcp_gate_core::ports::inbound::{
     GateInbound, ReadTagRequest, SetPolicyModeRequest, WriteTagRequest,
 };
-use gate_core::ports::ot_connector::OtConnector;
-use gate_core::ports::policy_store::PolicyStore;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::ports::policy_store::PolicyStore;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut pinned = std::pin::pin!(fut);

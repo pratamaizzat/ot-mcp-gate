@@ -1,8 +1,8 @@
 //! Deterministic canonical YAML policy serializer.
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{ApprovalMode, AssetPolicy, Policy, TagAccess, TagPolicy};
-use gate_core::domain::tag::{TagValue, ValueBounds};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{ApprovalMode, AssetPolicy, Policy, TagAccess, TagPolicy};
+use ot_mcp_gate_core::domain::tag::{TagValue, ValueBounds};
 use yaml_rust2::yaml::Hash as YamlHash;
 use yaml_rust2::{Yaml, YamlEmitter};
 

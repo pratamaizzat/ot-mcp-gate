@@ -1,18 +1,18 @@
-//! Small manual-DI adapter bridges wiring `gate-core`, `gate-outbound`, and `gate-inbound`.
+//! Small manual-DI adapter bridges wiring `ot-mcp-gate-core`, `ot-mcp-gate-outbound`, and `ot-mcp-gate-inbound`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use gate_core::domain::audit::{AuditEvent, AuditReceipt};
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, Policy};
-use gate_core::domain::tag::TagValue;
-use gate_core::ports::audit_sink::AuditSink;
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
-use gate_core::ports::policy_store::PolicyStore;
-use gate_inbound::web_ui::{PolicyYamlCodec, WebUiEventHub, WebUiSseEvent};
-use gate_outbound::policy_store::{parse_policy_yaml, serialize_policy_yaml};
+use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, Policy};
+use ot_mcp_gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
+use ot_mcp_gate_core::ports::policy_store::PolicyStore;
+use ot_mcp_gate_inbound::web_ui::{PolicyYamlCodec, WebUiEventHub, WebUiSseEvent};
+use ot_mcp_gate_outbound::policy_store::{parse_policy_yaml, serialize_policy_yaml};
 use serde_json::json;
 
 use super::connector::extract_mqtt_topics;
@@ -115,7 +115,7 @@ impl AuditSink for NotifyingAuditSink {
     }
 }
 
-/// Adapter delegating Web UI YAML validation/serialization to `gate-outbound`.
+/// Adapter delegating Web UI YAML validation/serialization to `ot-mcp-gate-outbound`.
 #[derive(Debug, Default)]
 pub(crate) struct YamlCodecAdapter;
 
@@ -219,20 +219,20 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, RwLock};
 
-    use gate_core::domain::audit::{AuditEvent, AuditReceipt};
-    use gate_core::domain::circuit_breaker::{BreakerState, MonotonicMillis};
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{
+    use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
+    use ot_mcp_gate_core::domain::circuit_breaker::{BreakerState, MonotonicMillis};
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{
         ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest,
     };
-    use gate_core::domain::isa95::Isa95Path;
-    use gate_core::domain::policy::{EndpointUri, PolicyMode};
-    use gate_core::domain::tag::{TagName, TagValue, ValueBounds};
-    use gate_core::ports::audit_sink::AuditSink;
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
-    use gate_core::ports::policy_store::PolicyStore;
-    use gate_inbound::web_ui::{PolicyYamlCodec, WebUiEventHub, WebUiSseEvent};
+    use ot_mcp_gate_core::domain::isa95::Isa95Path;
+    use ot_mcp_gate_core::domain::policy::{EndpointUri, PolicyMode};
+    use ot_mcp_gate_core::domain::tag::{TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
+    use ot_mcp_gate_core::ports::policy_store::PolicyStore;
+    use ot_mcp_gate_inbound::web_ui::{PolicyYamlCodec, WebUiEventHub, WebUiSseEvent};
 
     use super::{
         HubApprovalNotifier, MemoryPolicyStore, NotifyingAuditSink, SyncingPolicyStore,
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn tag_value_to_json_converts_all_variants() {
-        use gate_core::domain::tag::TagValue;
+        use ot_mcp_gate_core::domain::tag::TagValue;
         use serde_json::json;
 
         use super::tag_value_to_json;

@@ -7,15 +7,17 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::isa95::Isa95Path;
-    use gate_core::domain::policy::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::isa95::Isa95Path;
+    use ot_mcp_gate_core::domain::policy::{
         ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD,
         DEFAULT_MAX_READ_BATCH_SIZE, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
     };
-    use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-    use gate_core::ports::policy_store::PolicyStore;
-    use gate_outbound::policy_store::{YamlPolicyStore, parse_policy_yaml, serialize_policy_yaml};
+    use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::ports::policy_store::PolicyStore;
+    use ot_mcp_gate_outbound::policy_store::{
+        YamlPolicyStore, parse_policy_yaml, serialize_policy_yaml,
+    };
     use tempfile::TempDir;
 
     fn dir_entries_sorted(dir: &Path) -> Vec<String> {

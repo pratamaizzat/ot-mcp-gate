@@ -7,10 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gate_core::domain::audit::{AuditEvent, AuditReceipt};
-use gate_core::domain::error::GateError;
-use gate_core::ports::audit_sink::AuditSink;
-use gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+use ot_mcp_gate_core::ports::future::BoxFuture;
 use tokio::sync::Mutex;
 
 use self::dto::{
@@ -343,8 +343,8 @@ fn line_number_from_newline_count(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::audit::AuditEvent;
-    use gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::domain::audit::AuditEvent;
+    use ot_mcp_gate_core::domain::tag::TagValue;
     use serde_json::{Value, json};
 
     use super::dto::{

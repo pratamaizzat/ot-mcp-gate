@@ -1,7 +1,7 @@
 //! MCP JSON-RPC 2.0 driving adapter supporting Streamable HTTP and `stdio`.
 //!
 //! Exposes the six security-gated MCP tools strictly through
-//! [`gate_core::ports::inbound::GateInbound`] without importing any sibling
+//! [`ot_mcp_gate_core::ports::inbound::GateInbound`] without importing any sibling
 //! adapter or outbound connector crate.
 
 pub mod http;

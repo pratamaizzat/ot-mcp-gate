@@ -1,11 +1,12 @@
 [package]
-name = "gate-core"
+name = "ot-mcp-gate-core"
 description = "Pure Hexagonal core domain, port traits, and security gate pipeline for ot-mcp-gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/ot-mcp-gate-core"
 exclude = ["AGENTS.md"]
 
 [dependencies]

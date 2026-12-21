@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use gate_core::domain::policy::EndpointUri;
-use gate_outbound::mqtt::{MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos};
+use ot_mcp_gate_core::domain::policy::EndpointUri;
+use ot_mcp_gate_outbound::mqtt::{
+    MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos,
+};
 use rumqttc::mqttbytes::{Error as V4Error, QoS as V4QoS, v4};
 use rumqttc::v5::mqttbytes::{Error as V5Error, QoS as V5QoS, v5};
 use rustls::ServerConfig;
@@ -503,11 +505,11 @@ async fn wait_for_cached(connector: &MqttConnector, topic: &str) {
 mod tests {
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::{DataType, TagValue};
-    use gate_core::ports::ot_connector::OtConnector;
-    use gate_outbound::mqtt::{MqttConnector, MqttProtocolVersion, MqttQos};
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_outbound::mqtt::{MqttConnector, MqttProtocolVersion, MqttQos};
 
     use super::{
         InitialMessage, MockBroker, RecordedPublish, TEST_CA_PEM, UNTRUSTED_CA_PEM, base_config,
