@@ -8,6 +8,9 @@ use std::io::Write;
 
 use crate::cli::ServiceSubcommand;
 
+#[cfg(any(not(any(target_os = "linux", windows)), test))]
+const UNSUPPORTED_OS_MESSAGE: &str = "OS service management is not supported on this platform; supported service managers are systemd (Linux) and Windows SCM (Windows)";
+
 /// Dispatches `ot-mcp-gate service <install|uninstall|status>` for the host OS.
 pub(crate) fn run_service_command(
     action: ServiceSubcommand,
@@ -26,23 +29,26 @@ pub(crate) fn run_service_command(
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (action, stdout, stderr);
-        Err(unsupported_os_message().to_owned())
+        Err(UNSUPPORTED_OS_MESSAGE.to_owned())
     }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-const fn unsupported_os_message() -> &'static str {
-    "OS service management is not supported on this platform; supported service managers are systemd (Linux) and Windows SCM (Windows)"
 }
 
 #[cfg(test)]
 mod tests {
-    use super::run_service_command;
-    use crate::cli::ServiceSubcommand;
+    use super::UNSUPPORTED_OS_MESSAGE;
+
+    #[test]
+    fn unsupported_os_message_names_systemd_and_windows_scm() {
+        assert!(UNSUPPORTED_OS_MESSAGE.contains("systemd"));
+        assert!(UNSUPPORTED_OS_MESSAGE.contains("Windows SCM"));
+    }
 
     #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
-    fn unsupported_os_names_systemd_and_windows_scm() {
+    fn unsupported_os_command_returns_explicit_error() {
+        use super::run_service_command;
+        use crate::cli::ServiceSubcommand;
+
         for action in [
             ServiceSubcommand::Install,
             ServiceSubcommand::Uninstall,

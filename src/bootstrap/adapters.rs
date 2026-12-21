@@ -286,7 +286,10 @@ mod tests {
             .await
             .unwrap();
         let ev1 = rx.recv().await.unwrap();
-        assert!(matches!(ev1, WebUiSseEvent::HitlRequested(ref s) if s.contains("req-1")));
+        assert!(matches!(
+            ev1,
+            WebUiSseEvent::HitlRequested(ref s) if s.contains("req-1") && s.contains("42.5")
+        ));
 
         notifier
             .notify(GateNotification::HitlStateChanged {
@@ -364,8 +367,13 @@ mod tests {
     async fn yaml_codec_and_memory_syncing_policy_stores_roundtrip() {
         let codec = YamlCodecAdapter;
         let parsed = codec.parse_yaml(starter_policy_yaml()).unwrap();
+        assert_eq!(parsed.assets.len(), 1);
+        let _bad = codec
+            .parse_yaml("default_mode: bogus\nassets: []\n")
+            .unwrap_err();
         let serialized = codec.serialize_yaml(&parsed).unwrap();
-        let _roundtripped = codec.parse_yaml(&serialized).unwrap();
+        let roundtripped = codec.parse_yaml(&serialized).unwrap();
+        assert_eq!(roundtripped.assets.len(), 1);
 
         let topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> =
             Arc::new(RwLock::new(BTreeMap::new()));
@@ -378,6 +386,25 @@ mod tests {
         assert_eq!(
             store.load().await.unwrap().default_mode,
             PolicyMode::HitlWrites
+        );
+    }
+
+    #[test]
+    fn tag_value_to_json_converts_all_variants() {
+        use gate_core::domain::tag::TagValue;
+        use serde_json::json;
+
+        use super::tag_value_to_json;
+
+        assert_eq!(tag_value_to_json(&TagValue::Bool(true)), json!(true));
+        assert_eq!(tag_value_to_json(&TagValue::Int64(-7)), json!(-7));
+        assert_eq!(
+            tag_value_to_json(&TagValue::float64(42.5).unwrap()),
+            json!(42.5)
+        );
+        assert_eq!(
+            tag_value_to_json(&TagValue::String("auto".to_owned())),
+            json!("auto")
         );
     }
 }

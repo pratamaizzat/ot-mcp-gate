@@ -335,6 +335,7 @@ mod tests {
         let Err(err) = prepare_servers(missing_cfg).await else {
             panic!("expected missing policy error");
         };
+        assert!(err.contains("not found"));
         assert!(err.contains("ot-mcp-gate init"));
         assert!(err.contains("ot-mcp-gate demo"));
 

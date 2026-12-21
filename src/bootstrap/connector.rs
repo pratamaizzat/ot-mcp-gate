@@ -151,7 +151,7 @@ pub(crate) fn extract_mqtt_topics(policy: &Policy) -> BTreeMap<EndpointUri, BTre
         ) {
             let entry = map.entry(asset.endpoint.clone()).or_default();
             for tag in asset.tags.values() {
-                if !entry.insert(tag.node.clone()) {}
+                let _inserted: bool = entry.insert(tag.node.clone());
             }
         }
     }
@@ -279,7 +279,9 @@ mod tests {
         let policy = Policy::from_assets(PolicyMode::HitlWrites, None, vec![mqtt_asset]).unwrap();
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
         let composite = CompositeOtConnector::new(sim, &policy);
-        let _topics_handle = composite.policy_topics();
+        let topics_handle = composite.policy_topics();
+        let mqtt_ep = EndpointUri::parse("mqtt://127.0.0.1:1").unwrap();
+        assert!(topics_handle.read().unwrap().contains_key(&mqtt_ep));
 
         let modbus_ep = EndpointUri::parse("modbus://127.0.0.1:1/1").unwrap();
         let _m_read = composite
@@ -301,11 +303,71 @@ mod tests {
             .await
             .unwrap_err();
 
-        let mqtt_ep = EndpointUri::parse("mqtt://127.0.0.1:1").unwrap();
         let _q_read = composite
             .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
             .await
             .unwrap_err();
+        topics_handle.write().unwrap().clear();
+        let cleared_err = composite
+            .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(cleared_err.to_string().contains("allowlisted MQTT topics"));
         composite.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_clears_lazily_connected_mqtt_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _connect_n = stream.read(&mut buf).await.unwrap();
+            stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            let _sub_n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(&[0x90, 0x03, 0x00, 0x01, 0x01])
+                .await
+                .unwrap();
+            let _disc_n = stream.read(&mut buf).await;
+        });
+
+        let endpoint_str = format!("mqtt://{addr}");
+        let mqtt_ep = EndpointUri::parse(&endpoint_str).unwrap();
+        let asset = AssetPolicy::from_tags(
+            Isa95Path::parse("acme/site-1").unwrap(),
+            mqtt_ep.clone(),
+            1,
+            None,
+            0,
+            vec![TagPolicy {
+                name: TagName::parse("speed").unwrap(),
+                node: "acme/site-1/speed".to_owned(),
+                data_type: DataType::Float64,
+                access: TagAccess::Read,
+                approval: ApprovalMode::None,
+                units: None,
+                bounds: ValueBounds::default(),
+            }],
+        )
+        .unwrap();
+        let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
+        let sim = Arc::new(SimConnector::new());
+        let composite = CompositeOtConnector::new(sim, &policy);
+
+        let err = composite
+            .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no cached MQTT payload"));
+        assert!(!composite.mqtt_clients.lock().await.is_empty());
+
+        composite.shutdown().await;
+        assert!(composite.mqtt_clients.lock().await.is_empty());
+        server.await.unwrap();
     }
 }

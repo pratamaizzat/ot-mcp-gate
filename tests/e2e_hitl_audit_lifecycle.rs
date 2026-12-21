@@ -44,18 +44,26 @@ mod tests {
             .spawn()
             .unwrap();
 
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
         let guard = ChildGuard(child);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap() > 0 {
-            if line.contains("ot-mcp-gate listening") {
-                let ui = extract_kv(&line, "ui_bind=").unwrap();
-                let mcp = extract_kv(&line, "mcp_bind=").unwrap();
-                return (guard, ui, mcp);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains("ot-mcp-gate listening") {
+                    if let Err(_send_err) = tx.send(line) {}
+                    break;
+                }
+                line.clear();
             }
-            line.clear();
-        }
-        panic!("demo exited before logging listening addresses");
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("demo exited or timed out before logging listening addresses");
+        let ui = extract_kv(&line, "ui_bind=").unwrap();
+        let mcp = extract_kv(&line, "mcp_bind=").unwrap();
+        (guard, ui, mcp)
     }
 
     fn extract_kv(line: &str, key: &str) -> Option<String> {

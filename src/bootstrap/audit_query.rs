@@ -256,26 +256,38 @@ mod tests {
             })
             .await
             .unwrap();
+        let _ = log
+            .append(AuditEvent::AssetsListed {
+                timestamp_utc_ms: 3_000,
+                prefix: None,
+                count: 5,
+            })
+            .await
+            .unwrap();
         drop(log);
 
         let adapter = JsonlAuditQueryAdapter::new(&path);
         let status = adapter.verify_chain().await.unwrap();
         assert!(status.verified);
-        assert_eq!(status.verified_entries, 2);
+        assert_eq!(status.verified_entries, 3);
 
         let tail = adapter.tail(1).await.unwrap();
         assert_eq!(tail.entries.len(), 1);
         let first = tail.entries.first().unwrap();
-        assert_eq!(first.seq, 2);
-        assert_eq!(first.category, "DENY");
+        assert_eq!(first.seq, 3);
+        assert_eq!(first.category, "ALLOW");
         assert!(first.chain_ok);
 
         let raw = fs::read_to_string(&path).unwrap();
-        fs::write(&path, raw.replace("\"count\":2", "\"count\":9")).unwrap();
-        let bad = adapter.verify_chain().await.unwrap();
-        assert!(!bad.verified);
-        assert_eq!(bad.failing_line, Some(1));
-        assert_eq!(bad.failing_seq, Some(1));
+        fs::write(&path, raw.replace("unknown tag", "tamperedtag")).unwrap();
+        let bad_tail = adapter.tail(10).await.unwrap();
+        assert!(!bad_tail.chain.verified);
+        assert_eq!(bad_tail.chain.failing_line, Some(2));
+        assert_eq!(bad_tail.chain.failing_seq, Some(2));
+        assert_eq!(bad_tail.entries.len(), 3);
+        assert!(!bad_tail.entries[0].chain_ok);
+        assert!(!bad_tail.entries[1].chain_ok);
+        assert!(bad_tail.entries[2].chain_ok);
     }
 
     #[test]

@@ -19,7 +19,20 @@ mod tests {
                 assert!(stderr.contains("Windows SCM"));
             }
 
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(target_os = "linux")]
+            {
+                let unit_exists =
+                    std::path::Path::new("/etc/systemd/system/ot-mcp-gate.service").exists();
+                if !unit_exists && matches!(sub, "status" | "uninstall") {
+                    assert!(!out.status.success());
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(stderr.contains("is not installed"));
+                } else if !unit_exists && sub == "install" {
+                    assert!(!out.status.success());
+                }
+            }
+
+            #[cfg(windows)]
             {
                 let _ = out.status;
             }

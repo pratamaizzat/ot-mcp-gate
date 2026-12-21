@@ -56,11 +56,15 @@ WantedBy=multi-user.target\n"
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn install_unit_to(path: &Path, content: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
+fn resolve_unit_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn install_unit_to(path: &Path, content: &str) -> Result<(), String> {
+    let parent = resolve_unit_parent(path);
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -226,5 +230,23 @@ mod tests {
         assert!(install_unit_to(&missing_dir_target, &content).is_err());
         assert!(install_unit_to(Path::new("/"), &content).is_err());
         assert!(uninstall_unit_from(Path::new("/")).is_err());
+        assert_eq!(
+            super::resolve_unit_parent(Path::new("ot-mcp-gate.service")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::resolve_unit_parent(Path::new("/etc/systemd/system/ot-mcp-gate.service")),
+            Path::new("/etc/systemd/system")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn query_systemd_status_rejects_missing_unit() {
+        let dir = tempdir().unwrap();
+        let mut out = Vec::new();
+        let err =
+            super::query_systemd_status(&dir.path().join("missing.service"), &mut out).unwrap_err();
+        assert!(err.contains("is not installed"));
     }
 }

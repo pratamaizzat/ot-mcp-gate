@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn demo_init_validate_audit_and_service_parse_correctly() {
+    fn demo_parses_and_redacts_debug_token() {
         let demo = parse_action(&[
             "ot-mcp-gate",
             "demo",
@@ -487,8 +487,14 @@ mod tests {
         };
         assert_eq!(d.audit_log, PathBuf::from(DEFAULT_DEMO_AUDIT_LOG_PATH));
         assert!(d.stdio);
-        assert!(!format!("{d:?}").contains("secret-demo"));
+        let demo_dbg = format!("{d:?}");
+        assert!(demo_dbg.contains("DemoArgs"));
+        assert!(demo_dbg.contains("<redacted>"));
+        assert!(!demo_dbg.contains("secret-demo"));
+    }
 
+    #[test]
+    fn init_validate_audit_and_service_parse_correctly() {
         let init = parse_action(&["ot-mcp-gate", "init", "--output", "out.yaml", "--force"]);
         assert!(
             matches!(init, CliAction::Init(a) if a.force && a.output == std::path::Path::new("out.yaml"))
