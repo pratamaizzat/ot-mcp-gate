@@ -40,17 +40,26 @@ exclude = [
 ]
 
 [dependencies]
+axum = { version = "0.8.4", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4.5", features = ["env"] }
+gate-core = { version = "0.1.0", path = "crates/gate-core" }
+gate-inbound = { version = "0.1.0", path = "crates/gate-inbound" }
+gate-outbound = { version = "0.1.0", path = "crates/gate-outbound" }
+serde_json = "1.0.140"
+tokio = { version = "1.44.2", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
 
 [dev-dependencies]
 bytes = "1.10.1"
-gate-core = { version = "0.1.0", path = "crates/gate-core" }
-gate-outbound = { version = "0.1.0", path = "crates/gate-outbound" }
 proptest = { version = "1.6.0", default-features = false, features = ["std"] }
 rumqttc = { version = "0.25.1", default-features = false }
 rustls = { version = "0.23.25", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.11.0"
 tempfile = "3.19.1"
-tokio = { version = "1.44.2", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 tokio-modbus = { version = "0.17.0", default-features = false, features = ["tcp-server"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
 
@@ -85,6 +94,11 @@ assets = [
     "644",
   ],
   [
+    "packaging/systemd/ot-mcp-gate.service",
+    "lib/systemd/system/ot-mcp-gate.service",
+    "644",
+  ],
+  [
     "LICENSE-APACHE",
     "usr/share/doc/ot-mcp-gate/LICENSE-APACHE",
     "644",
@@ -94,6 +108,7 @@ assets = [
 [package.metadata.generate-rpm]
 assets = [
   { source = "target/release/ot-mcp-gate", dest = "/usr/bin/ot-mcp-gate", mode = "0755" },
+  { source = "packaging/systemd/ot-mcp-gate.service", dest = "/usr/lib/systemd/system/ot-mcp-gate.service", mode = "0644" },
   { source = "README.md", dest = "/usr/share/doc/ot-mcp-gate/README.md", mode = "0644", doc = true },
   { source = "LICENSE-MIT", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-MIT", mode = "0644" },
   { source = "LICENSE-APACHE", dest = "/usr/share/licenses/ot-mcp-gate/LICENSE-APACHE", mode = "0644" },

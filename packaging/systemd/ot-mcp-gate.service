@@ -1,0 +1,23 @@
+[Unit]
+Description=ot-mcp-gate OT/IT DMZ security gate for MCP agents
+Documentation=https://github.com/pratamaizzat/ot-mcp-gate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ot-mcp-gate run --policy /etc/ot-mcp-gate/policy.yaml --audit-log /var/lib/ot-mcp-gate/audit.jsonl
+Restart=on-failure
+RestartSec=5s
+DynamicUser=yes
+StateDirectory=ot-mcp-gate
+ConfigurationDirectory=ot-mcp-gate
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/ot-mcp-gate
+
+[Install]
+WantedBy=multi-user.target

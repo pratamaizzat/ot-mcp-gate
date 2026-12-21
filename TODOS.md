@@ -26,19 +26,19 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
 
 ## 2. Testing & Quality Gates (Activate on First Feature PR / `v0.1.0` Milestone 1)
 
-- [ ] **Coverage Floor & Ratchet (`cargo-llvm-cov`):** Add a CI job enforcing a minimum line/branch coverage floor (e.g. `--fail-under-lines 85`) and a non-decreasing PR coverage ratchet once real modules exist.
-- [ ] **Zero-Test Guard (`cargo-nextest`):** Switch or supplement `cargo test` with `cargo nextest run --no-tests=fail` once the first unit/integration test exists so a misconfigured test harness running 0 tests cannot pass silently.
-- [ ] **Three-Tier Test Layout (`unit → integration → e2e`):**
+- [x] **Coverage Floor & Ratchet (`cargo-llvm-cov`):** Add a CI job enforcing a minimum line/branch coverage floor (e.g. `--fail-under-lines 85`) and a non-decreasing PR coverage ratchet once real modules exist.
+- [x] **Zero-Test Guard (`cargo-nextest`):** Switch or supplement `cargo test` with `cargo nextest run --no-tests=fail` once the first unit/integration test exists so a misconfigured test harness running 0 tests cannot pass silently.
+- [x] **Three-Tier Test Layout (`unit → integration → e2e`):**
   - Unit tests (`#[cfg(test)] mod tests`) inside `src/**`
   - Integration tests (`tests/integration_*.rs`) covering ISA-95 policy engine, PLC circuit breaker, HITL write gate, and JSONL audit log
   - End-to-end tests (`tests/e2e_*.rs`) exercising the compiled `ot-mcp-gate` binary against mock OPC-UA / Modbus / MQTT targets, MCP tool calls, and the embedded Web UI
-- [ ] **Doctests in CI:** Add `cargo test --doc --locked --all-features` once a library target (`src/lib.rs`) is introduced.
+- [x] **Doctests in CI:** Add `cargo test --doc --locked --all-features` once a library target (`src/lib.rs`) is introduced.
 - [ ] **Property-Based & Fuzz Testing:** Add `proptest` suites and `cargo-fuzz` targets for ISA-95 path parsing, YAML policy evaluation, and industrial protocol decoders.
 - [ ] **Re-evaluate Blanket `clippy::nursery = "warn"`:** Currently using explicitly cherry-picked high-signal nursery lints in `Cargo.toml` to avoid experimental false positives and the `redundant_pub_crate` vs `unreachable_pub` conflict. Revisit enabling blanket `nursery = "warn"` if/when Clippy stabilizes the nursery group.
 
 ## 3. Packaging & Distribution (Before `v0.1.0` Release)
 
-- [ ] **Container Image (`Dockerfile`):** Add a multi-stage `Dockerfile` (non-root user, `scratch` or distroless base + static musl binary) and container release workflow once CLI flags and config paths are finalized.
-- [ ] **`systemd` Service Unit:** Add a hardened `ot-mcp-gate.service` unit file and bundle it into `.deb` (`[package.metadata.deb]`) and `.rpm` (`[package.metadata.generate-rpm]`) packages.
+- [x] **Container Image (`Dockerfile`):** Add a multi-stage `Dockerfile` (non-root user, `gcr.io/distroless/static-debian12:nonroot` base + static musl binary) once CLI flags and config paths are finalized (container release workflow deferred post-`v0.1.0`).
+- [x] **`systemd` Service Unit:** Add a hardened `ot-mcp-gate.service` unit file and bundle it into `.deb` (`[package.metadata.deb]`) and `.rpm` (`[package.metadata.generate-rpm]`) packages.
 - [ ] **Crates.io Publishing:** Configure `cargo publish` automation (trusted publishing / release checklist) once `v0.1.0` is ready.
-- [ ] **Pure-Rust TLS Policy (`deny.toml`):** Once OPC-UA / MQTT crate selections are finalized, consider adding `openssl` and `openssl-sys` to `[bans].deny` in `deny.toml` to enforce pure-Rust `rustls`.
+- [x] **Pure-Rust TLS Policy (`deny.toml`):** Once OPC-UA / MQTT crate selections are finalized, consider adding `openssl` and `openssl-sys` to `[bans].deny` in `deny.toml` to enforce pure-Rust `rustls`.
