@@ -6,23 +6,25 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt, Empty};
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
+        AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary,
+    };
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
-    use gate_inbound::web_ui::{
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_inbound::web_ui::{
         AuditChainStatus, AuditLogQuery, AuditTailSnapshot, PolicyYamlCodec, WebUiConfig,
         WebUiError, WebUiEventHub, WebUiServices, bind_and_serve, build_web_ui_router,
     };
-    use http::{Request, StatusCode, header};
-    use http_body_util::{BodyExt, Empty};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tower::ServiceExt;

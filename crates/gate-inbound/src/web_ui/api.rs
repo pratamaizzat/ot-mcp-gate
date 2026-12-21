@@ -7,15 +7,15 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use gate_core::domain::circuit_breaker::BreakerState;
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, HitlRequest, HitlState, OperatorId};
-use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-use gate_core::domain::policy::{
+use ot_mcp_gate_core::domain::circuit_breaker::BreakerState;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest, HitlState, OperatorId};
+use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetHealth, AssetPolicy, AssetSummary, PolicyMode, TagAccess, TagSummary,
 };
-use gate_core::domain::tag::{TagName, TagValue, ValueBounds};
-use gate_core::ports::inbound::{
+use ot_mcp_gate_core::domain::tag::{TagName, TagValue, ValueBounds};
+use ot_mcp_gate_core::ports::inbound::{
     ApproveWriteRequest, ReadTagRequest, RejectWriteRequest, SetPolicyModeRequest,
     UpdatePolicyRequest,
 };
@@ -1075,8 +1075,8 @@ fn api_error(status: StatusCode, code: &'static str, error: String) -> Response 
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::tag::TagValue;
 
     use super::{map_gate_error_status, matches_audit_search, tag_value_to_json};
     use crate::web_ui::AuditRecordView;
@@ -1319,13 +1319,15 @@ mod tests {
     fn dtos_cover_half_open_breaker_and_all_hitl_states_and_bounds() {
         use std::time::Duration;
 
-        use gate_core::domain::circuit_breaker::{
+        use ot_mcp_gate_core::domain::circuit_breaker::{
             BreakerState, BreakerStatusSnapshot, MonotonicMillis,
         };
-        use gate_core::domain::hitl::{ClientMetadata, HitlRequest, NewHitlRequest, OperatorId};
-        use gate_core::domain::isa95::Isa95Path;
-        use gate_core::domain::policy::{AssetHealth, EndpointUri, ProtocolScheme};
-        use gate_core::domain::tag::{TagName, ValueBounds};
+        use ot_mcp_gate_core::domain::hitl::{
+            ClientMetadata, HitlRequest, NewHitlRequest, OperatorId,
+        };
+        use ot_mcp_gate_core::domain::isa95::Isa95Path;
+        use ot_mcp_gate_core::domain::policy::{AssetHealth, EndpointUri, ProtocolScheme};
+        use ot_mcp_gate_core::domain::tag::{TagName, ValueBounds};
 
         let half_open = AssetHealth {
             path: Isa95Path::parse("acme/plant1").unwrap(),
@@ -1352,7 +1354,7 @@ mod tests {
 
         let make_req = || {
             HitlRequest::new(NewHitlRequest {
-                id: gate_core::domain::hitl::ApprovalId::new("r1"),
+                id: ot_mcp_gate_core::domain::hitl::ApprovalId::new("r1"),
                 client: ClientMetadata {
                     client_id: "c1".to_owned(),
                 },

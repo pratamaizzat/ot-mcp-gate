@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use gate_core::domain::audit::AuditEvent;
-use gate_core::domain::error::GateError;
-use gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::domain::audit::AuditEvent;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::tag::TagValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};

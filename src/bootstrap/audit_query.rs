@@ -3,10 +3,12 @@
 use std::fs;
 use std::path::PathBuf;
 
-use gate_core::domain::error::GateError;
-use gate_core::ports::future::BoxFuture;
-use gate_inbound::web_ui::{AuditChainStatus, AuditLogQuery, AuditRecordView, AuditTailSnapshot};
-use gate_outbound::audit_log::{GENESIS_PREV_HASH, verify_audit_log};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_inbound::web_ui::{
+    AuditChainStatus, AuditLogQuery, AuditRecordView, AuditTailSnapshot,
+};
+use ot_mcp_gate_outbound::audit_log::{GENESIS_PREV_HASH, verify_audit_log};
 use serde_json::Value;
 
 /// Read-only [`AuditLogQuery`] implementation backed by a JSONL audit log file.
@@ -224,12 +226,12 @@ fn extract_u64_after(haystack: &str, marker: &str) -> Option<u64> {
 mod tests {
     use std::fs;
 
-    use gate_core::domain::audit::AuditEvent;
-    use gate_core::domain::isa95::Isa95Path;
-    use gate_core::domain::tag::TagName;
-    use gate_core::ports::audit_sink::AuditSink;
-    use gate_inbound::web_ui::AuditLogQuery;
-    use gate_outbound::audit_log::JsonlAuditLog;
+    use ot_mcp_gate_core::domain::audit::AuditEvent;
+    use ot_mcp_gate_core::domain::isa95::Isa95Path;
+    use ot_mcp_gate_core::domain::tag::TagName;
+    use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+    use ot_mcp_gate_inbound::web_ui::AuditLogQuery;
+    use ot_mcp_gate_outbound::audit_log::JsonlAuditLog;
     use tempfile::tempdir;
 
     use super::{JsonlAuditQueryAdapter, parse_failure_location};

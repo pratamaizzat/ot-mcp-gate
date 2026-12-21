@@ -1,11 +1,13 @@
 //! Property-based integration tests for `Isa95Path`, `ValueBounds`, and `Policy`.
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::isa95::{Isa95Path, MAX_SEGMENT_LEN, MAX_SEGMENTS, MIN_PATH_SEGMENTS};
-use gate_core::domain::policy::{
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::isa95::{
+    Isa95Path, MAX_SEGMENT_LEN, MAX_SEGMENTS, MIN_PATH_SEGMENTS,
+};
+use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
 };
-use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
 use proptest::prelude::*;
 
 fn reference_is_valid_isa95_path(raw: &str) -> bool {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::error::GateError;
 use rumqttc::mqttbytes::{Error as V4Error, v4};
 use rumqttc::v5::mqttbytes::{Error as V5Error, v5};
 use rustls::crypto::ring;
@@ -573,7 +573,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::error::GateError;
     use rumqttc::mqttbytes::{QoS as V4QoS, v4};
     use rumqttc::v5::mqttbytes::{QoS as V5QoS, v5};
     use tokio::io::AsyncWriteExt;

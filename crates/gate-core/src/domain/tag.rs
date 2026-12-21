@@ -142,7 +142,7 @@ impl fmt::Display for FiniteF64 {
 /// # Examples
 ///
 /// ```
-/// use gate_core::domain::tag::{DataType, TagValue};
+/// use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
 ///
 /// let val = TagValue::float64(25.5).unwrap();
 /// assert_eq!(val.data_type(), DataType::Float64);
@@ -201,7 +201,7 @@ impl fmt::Display for TagValue {
 /// # Examples
 ///
 /// ```
-/// use gate_core::domain::tag::{DataType, TagValue, ValueBounds};
+/// use ot_mcp_gate_core::domain::tag::{DataType, TagValue, ValueBounds};
 ///
 /// let bounds = ValueBounds {
 ///     min: Some(10.0),

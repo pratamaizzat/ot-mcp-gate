@@ -1,10 +1,10 @@
-# Crate Contract: `gate-core`
+# Crate Contract: `ot-mcp-gate-core` (`crates/gate-core`)
 
 This crate is the pure, zero-I/O **Hexagonal core** of `ot-mcp-gate`. Follow all global OT safety, Rust lint, and supply-chain rules in [../../AGENTS.md](../../AGENTS.md) and [../../ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Hard Architectural Boundaries (CI-Enforced)
 
-- **Zero Internal Workspace Dependencies:** `gate-core` must never depend on `gate-inbound`, `gate-outbound`, or `ot-mcp-gate`.
+- **Zero Internal Workspace Dependencies:** `ot-mcp-gate-core` must never depend on `ot-mcp-gate-inbound`, `ot-mcp-gate-outbound`, or `ot-mcp-gate`.
 - **Fail-Closed External Dependency Allowlist:** `Cargo.toml` dependencies are governed by `GATE_CORE_ALLOWED_EXTERNAL_DEPS` in `../../.github/scripts/check_architecture.py` (currently empty). Never add I/O, async-runtime, HTTP, UI, CLI, or protocol crates.
 - **Zero-I/O Production Code:** Outside `#[cfg(test)]`, forbid `std::fs`, `std::net`, `std::env`, `std::process`, `std::os`, `use std as ...`, and `extern crate std`. Non-deterministic wall-clock reads must go through a `Clock` port trait (`std::time::Duration` is allowed).
 - **Strict Internal Layer DAG:** Top-level modules under `src/` may only be `domain`, `ports`, and `application`:
@@ -25,7 +25,7 @@ This crate is the pure, zero-I/O **Hexagonal core** of `ot-mcp-gate`. Follow all
 Run fast crate checks during iteration, then the full workspace gate in [../../AGENTS.md](../../AGENTS.md) before hand-off:
 
 ```sh
-cargo clippy -p gate-core --locked --all-targets --all-features -- -D warnings
-cargo test -p gate-core --locked --all-targets --all-features
+cargo clippy -p ot-mcp-gate-core --locked --all-targets --all-features -- -D warnings
+cargo test -p ot-mcp-gate-core --locked --all-targets --all-features
 python3 ../../.github/scripts/check_architecture.py
 ```

@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use gate_core::domain::audit::AuditEvent;
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, OperatorId};
-use gate_core::domain::isa95::Isa95Path;
-use gate_core::domain::policy::PolicyMode;
-use gate_core::domain::tag::{TagName, TagValue};
-use gate_core::ports::audit_sink::AuditSink;
-use gate_outbound::audit_log::{GENESIS_PREV_HASH, JsonlAuditLog, verify_audit_log};
+use ot_mcp_gate_core::domain::audit::AuditEvent;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::hitl::{ApprovalId, OperatorId};
+use ot_mcp_gate_core::domain::isa95::Isa95Path;
+use ot_mcp_gate_core::domain::policy::PolicyMode;
+use ot_mcp_gate_core::domain::tag::{TagName, TagValue};
+use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+use ot_mcp_gate_outbound::audit_log::{GENESIS_PREV_HASH, JsonlAuditLog, verify_audit_log};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, PartialEq)]

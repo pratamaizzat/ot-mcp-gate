@@ -14,10 +14,10 @@ This repository implements `ot-mcp-gate`, a single-binary OT/IT DMZ security gat
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full specification. Every change must preserve these structural rules:
 
-- **Strict Hexagonal Crate DAG:** The workspace consists of `crates/gate-core`, `crates/gate-inbound`, `crates/gate-outbound`, and the root `ot-mcp-gate` composition root. `gate-inbound` and `gate-outbound` may depend only on `gate-core`—never on each other.
-- **Pure `gate-core`:** `crates/gate-core` must remain zero-I/O and framework-agnostic. Its external dependencies are governed by a fail-closed allowlist in `.github/scripts/check_architecture.py`, and production code in `gate-core` must not use `std::fs`, `std::net`, `std::env`, `std::process`, or `std::os`.
-- **Internal Layering & Sibling Isolation:** Inside `gate-core`, dependencies flow strictly `application -> ports -> domain` (and `ports -> domain`). Adapters inside `gate-inbound` and `gate-outbound` must never import sibling adapters.
-- **Pragmatic Manual DI:** Define port traits in `gate_core::ports` only at real I/O or swappable boundaries; use concrete structs/enums in `domain`; wire concrete adapters manually in the root `ot-mcp-gate` composition root (no DI frameworks or global mutable singletons).
+- **Strict Hexagonal Crate DAG:** The workspace consists of `crates/gate-core` (`ot-mcp-gate-core`), `crates/gate-inbound` (`ot-mcp-gate-inbound`), `crates/gate-outbound` (`ot-mcp-gate-outbound`), and the root `ot-mcp-gate` composition root. `ot-mcp-gate-inbound` and `ot-mcp-gate-outbound` may depend only on `ot-mcp-gate-core`—never on each other.
+- **Pure `ot-mcp-gate-core`:** `crates/gate-core` must remain zero-I/O and framework-agnostic. Its external dependencies are governed by a fail-closed allowlist in `.github/scripts/check_architecture.py`, and production code in `crates/gate-core` must not use `std::fs`, `std::net`, `std::env`, `std::process`, or `std::os`.
+- **Internal Layering & Sibling Isolation:** Inside `ot-mcp-gate-core`, dependencies flow strictly `application -> ports -> domain` (and `ports -> domain`). Adapters inside `ot-mcp-gate-inbound` and `ot-mcp-gate-outbound` must never import sibling adapters.
+- **Pragmatic Manual DI:** Define port traits in `ot_mcp_gate_core::ports` only at real I/O or swappable boundaries; use concrete structs/enums in `domain`; wire concrete adapters manually in the root `ot-mcp-gate` composition root (no DI frameworks or global mutable singletons).
 - **Modern Module Layout:** Use `foo.rs` + `foo/bar.rs`; `mod.rs` is forbidden.
 - **No Shadow Configs or Path Smuggling:** Per-crate `clippy.toml`/`rustfmt.toml`/`deny.toml` overrides, `#[path = ...]`, `include!()`, and `crates/gate-core/build.rs` are forbidden by `.github/scripts/check_architecture.py`.
 - **Never Weaken Architecture Checks:** Never bypass or relax `.github/scripts/check_architecture.py` or `[lints] workspace = true` inheritance.

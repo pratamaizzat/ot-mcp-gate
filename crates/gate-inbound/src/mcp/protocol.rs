@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gate_core::ports::inbound::GateInbound;
+use ot_mcp_gate_core::ports::inbound::GateInbound;
 use serde_json::{Map, Value, json};
 
 use crate::mcp::tools;
@@ -320,17 +320,19 @@ fn parse_tool_call_params(params: Option<Value>) -> Result<(String, Map<String, 
 mod tests {
     use std::sync::Arc;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
+        AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary,
+    };
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
     use serde_json::json;
 
     use super::{

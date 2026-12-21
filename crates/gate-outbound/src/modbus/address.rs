@@ -2,9 +2,9 @@
 
 use std::net::Ipv6Addr;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, ProtocolScheme};
-use gate_core::domain::tag::DataType;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
+use ot_mcp_gate_core::domain::tag::DataType;
 
 /// Modbus data table category for a register or bit address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,7 +68,7 @@ impl WireType {
         }
     }
 
-    /// Returns the canonical `gate-core` [`DataType`] for this wire type.
+    /// Returns the canonical `ot-mcp-gate-core` [`DataType`] for this wire type.
     #[must_use]
     pub const fn expected_data_type(self) -> DataType {
         match self {
@@ -126,7 +126,7 @@ impl ModbusNode {
         self.wire_type.register_count()
     }
 
-    /// Returns the `gate-core` [`DataType`] expected for this node.
+    /// Returns the `ot-mcp-gate-core` [`DataType`] expected for this node.
     #[must_use]
     pub const fn expected_data_type(&self) -> DataType {
         self.wire_type.expected_data_type()
@@ -360,9 +360,9 @@ fn parse_register_node<'a>(
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::DataType;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::DataType;
 
     use super::{
         ModbusNode, RegisterKind, WireType, WordOrder, parse_modbus_endpoint, parse_modbus_node,

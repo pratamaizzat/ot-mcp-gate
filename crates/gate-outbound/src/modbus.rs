@@ -6,11 +6,11 @@ pub mod codec;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::EndpointUri;
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::EndpointUri;
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 use tokio_modbus::client::{Reader, Writer, tcp};
 use tokio_modbus::{ExceptionCode, Slave};
 
@@ -279,10 +279,10 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
-    use gate_core::domain::tag::{DataType, TagValue};
-    use gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
     use tokio::net::TcpListener;
     use tokio_modbus::ExceptionCode;
 

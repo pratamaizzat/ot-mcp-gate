@@ -5,14 +5,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::isa95::Isa95Path;
-use gate_core::domain::policy::{
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::isa95::Isa95Path;
+use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
 };
-use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-use gate_inbound::mcp::McpHttpConfig;
-use gate_inbound::web_ui::WebUiConfig;
+use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+use ot_mcp_gate_inbound::mcp::McpHttpConfig;
+use ot_mcp_gate_inbound::web_ui::WebUiConfig;
 
 use crate::cli::{DemoArgs, RunArgs};
 
@@ -279,8 +279,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use gate_core::domain::policy::{ApprovalMode, PolicyMode, TagAccess};
-    use gate_outbound::policy_store::parse_policy_yaml;
+    use ot_mcp_gate_core::domain::policy::{ApprovalMode, PolicyMode, TagAccess};
+    use ot_mcp_gate_outbound::policy_store::parse_policy_yaml;
     use tempfile::tempdir;
 
     use super::{RuntimeConfig, demo_policy, starter_policy_yaml, write_starter_policy};

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::hitl::{ApprovalId, ClientMetadata, HitlRequest, HitlState};
-use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-use gate_core::domain::policy::{ApprovalMode, AssetSummary, TagAccess, TagSummary};
-use gate_core::domain::tag::{TagName, TagValue, ValueBounds};
-use gate_core::ports::inbound::{
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::hitl::{ApprovalId, ClientMetadata, HitlRequest, HitlState};
+use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+use ot_mcp_gate_core::domain::policy::{ApprovalMode, AssetSummary, TagAccess, TagSummary};
+use ot_mcp_gate_core::domain::tag::{TagName, TagValue, ValueBounds};
+use ot_mcp_gate_core::ports::inbound::{
     GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest, WriteTagRequest,
 };
 use serde_json::{Map, Number, Value, json};
@@ -572,7 +572,7 @@ impl<'a> HitlStateFields<'a> {
             } => {
                 fields.operator_id = operator_id
                     .as_ref()
-                    .map(gate_core::domain::hitl::OperatorId::as_str);
+                    .map(ot_mcp_gate_core::domain::hitl::OperatorId::as_str);
                 fields.error = Some(error.as_str());
                 fields.failed_at = Some(*failed_at_utc_ms);
             }
@@ -609,8 +609,8 @@ fn hitl_request_json(req: &HitlRequest) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::tag::TagValue;
     use serde_json::{Number, json};
 
     use super::{gate_error_code, parse_strict_tag_value, tool_descriptors};
@@ -775,8 +775,8 @@ mod tests {
 
     #[test]
     fn value_bounds_and_tag_summary_json_emit_all_fields() {
-        use gate_core::domain::policy::{ApprovalMode, TagAccess, TagSummary};
-        use gate_core::domain::tag::{DataType, TagName, ValueBounds};
+        use ot_mcp_gate_core::domain::policy::{ApprovalMode, TagAccess, TagSummary};
+        use ot_mcp_gate_core::domain::tag::{DataType, TagName, ValueBounds};
 
         let bounds = ValueBounds {
             min: Some(1.0),

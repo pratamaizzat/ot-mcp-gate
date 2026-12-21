@@ -1,16 +1,17 @@
 [package]
-name = "gate-outbound"
+name = "ot-mcp-gate-outbound"
 description = "Outbound driven adapters (OT protocol connectors, YAML policy store, and JSONL audit sink) for ot-mcp-gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/ot-mcp-gate-outbound"
 exclude = ["AGENTS.md"]
 
 [dependencies]
 bytes = "1.10.1"
-gate-core = { version = "0.1.0", path = "../gate-core" }
+ot-mcp-gate-core = { version = "0.1.0", path = "../gate-core" }
 rumqttc = { version = "0.25.1", default-features = false }
 rustls = { version = "0.23.25", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.11.0"

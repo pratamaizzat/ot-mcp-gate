@@ -1,6 +1,6 @@
 //! UA-TCP framing and UA Binary service message codecs (`SecurityPolicy::None`).
 
-use gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::error::GateError;
 
 use super::codec::{
     ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_ARRAY_LEN, MAX_STRING_BYTES,
@@ -1267,7 +1267,7 @@ mod tests {
         encode_symmetric_frame, read_extension_object, skip_diagnostic_info,
     };
     use crate::opcua::codec::{ByteCursor, ByteWriter, StatusCode, UaNodeId};
-    use gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::error::GateError;
 
     #[test]
     fn frame_header_validates_bounds_and_types() {

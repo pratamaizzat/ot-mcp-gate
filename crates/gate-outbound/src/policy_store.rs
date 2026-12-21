@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::Policy;
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::policy_store::PolicyStore;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::Policy;
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::policy_store::PolicyStore;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TMP_CREATE_ATTEMPTS: u32 = 16;
@@ -174,13 +174,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::isa95::Isa95Path;
-    use gate_core::domain::policy::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::isa95::Isa95Path;
+    use ot_mcp_gate_core::domain::policy::{
         ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD,
         DEFAULT_MAX_READ_BATCH_SIZE, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
     };
-    use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
 
     use super::{YamlPolicyStore, parse_policy_yaml, serialize_policy_yaml};
 
@@ -347,7 +347,7 @@ assets:
 
     #[tokio::test]
     async fn atomic_save_load_trailing_newline_and_temp_collisions() {
-        use gate_core::ports::policy_store::PolicyStore;
+        use ot_mcp_gate_core::ports::policy_store::PolicyStore;
 
         let dir = std::env::temp_dir().join(format!(
             "ot-mcp-gate-policy-unit-{}-{}",

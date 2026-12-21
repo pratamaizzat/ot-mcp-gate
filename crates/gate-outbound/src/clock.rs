@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use gate_core::domain::circuit_breaker::MonotonicMillis;
-use gate_core::ports::clock::Clock;
-use gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::domain::circuit_breaker::MonotonicMillis;
+use ot_mcp_gate_core::ports::clock::Clock;
+use ot_mcp_gate_core::ports::future::BoxFuture;
 
 /// OS wall-clock, monotonic timestamp, and Tokio async deadline adapter.
 #[derive(Debug)]
@@ -62,8 +62,8 @@ impl Clock for SystemClock {
 mod tests {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
-    use gate_core::domain::circuit_breaker::MonotonicMillis;
-    use gate_core::ports::clock::Clock;
+    use ot_mcp_gate_core::domain::circuit_breaker::MonotonicMillis;
+    use ot_mcp_gate_core::ports::clock::Clock;
 
     use super::{SystemClock, duration_to_utc_ms};
 

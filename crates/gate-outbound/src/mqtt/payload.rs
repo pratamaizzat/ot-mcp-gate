@@ -1,7 +1,7 @@
 //! Strict UTF-8 / JSON payload encoding and decoding for MQTT tags.
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
 use serde_json::Value;
 
 /// Decodes an MQTT payload according to `expected_type`.
@@ -142,8 +142,8 @@ pub fn encode_payload(value: &TagValue) -> Result<Vec<u8>, GateError> {
 
 #[cfg(test)]
 mod tests {
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::tag::{DataType, TagValue};
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
 
     use super::{decode_payload, encode_payload};
 

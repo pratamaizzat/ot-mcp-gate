@@ -399,48 +399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gate-core"
-version = "0.1.0"
-
-[[package]]
-name = "gate-inbound"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "futures-core",
- "gate-core",
- "getrandom 0.3.4",
- "http",
- "http-body-util",
- "rust-embed",
- "serde",
- "serde_json",
- "subtle",
- "tokio",
- "tokio-stream",
- "tower",
-]
-
-[[package]]
-name = "gate-outbound"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "gate-core",
- "rumqttc",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-modbus",
- "tokio-rustls",
- "yaml-rust2",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -700,9 +658,9 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
- "gate-core",
- "gate-inbound",
- "gate-outbound",
+ "ot-mcp-gate-core",
+ "ot-mcp-gate-inbound",
+ "ot-mcp-gate-outbound",
  "proptest",
  "rumqttc",
  "rustls",
@@ -715,6 +673,48 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-service",
+]
+
+[[package]]
+name = "ot-mcp-gate-core"
+version = "0.1.0"
+
+[[package]]
+name = "ot-mcp-gate-inbound"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-core",
+ "getrandom 0.3.4",
+ "http",
+ "http-body-util",
+ "ot-mcp-gate-core",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tokio-stream",
+ "tower",
+]
+
+[[package]]
+name = "ot-mcp-gate-outbound"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ot-mcp-gate-core",
+ "rumqttc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-modbus",
+ "tokio-rustls",
+ "yaml-rust2",
 ]
 
 [[package]]

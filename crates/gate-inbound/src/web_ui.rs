@@ -1,7 +1,7 @@
 //! Embedded offline-first operator Web UI driving adapter.
 //!
 //! Serves a self-contained browser interface and strict JSON/SSE API backed
-//! exclusively by [`gate_core::ports::inbound::GateInbound`] and narrow
+//! exclusively by [`ot_mcp_gate_core::ports::inbound::GateInbound`] and narrow
 //! companion ports for policy YAML encoding, audit querying, and live event
 //! broadcasting.
 
@@ -9,10 +9,10 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::Policy;
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::inbound::GateInbound;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::Policy;
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::inbound::GateInbound;
 use serde::{Deserialize, Serialize};
 
 mod api;
@@ -252,17 +252,19 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
+        AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary,
+    };
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
 
     use super::{
         AuditChainStatus, AuditLogQuery, AuditTailSnapshot, DEFAULT_WEB_UI_PORT, PolicyYamlCodec,

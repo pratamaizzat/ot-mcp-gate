@@ -3,11 +3,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use gate_core::domain::error::GateError;
-use gate_core::domain::policy::{EndpointUri, ProtocolScheme};
-use gate_core::domain::tag::{DataType, TagValue};
-use gate_core::ports::future::BoxFuture;
-use gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::domain::error::GateError;
+use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+use ot_mcp_gate_core::ports::future::BoxFuture;
+use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -635,8 +635,8 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<(FrameHeader, Vec<u8>)
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_OPCUA_PORT, OpcuaAuth, parse_opcua_endpoint};
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::policy::EndpointUri;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::policy::EndpointUri;
 
     #[test]
     fn parse_opcua_endpoint_variants_and_rejections() {
@@ -1138,8 +1138,8 @@ mod tests {
     #[tokio::test]
     async fn connector_read_write_session_lifecycle_and_status_checks() {
         use super::super::codec::{DataValue, Variant};
-        use gate_core::domain::tag::{DataType, TagValue};
-        use gate_core::ports::ot_connector::OtConnector;
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

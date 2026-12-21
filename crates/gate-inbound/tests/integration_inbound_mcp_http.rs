@@ -6,21 +6,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
-    use gate_core::domain::tag::TagValue;
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
+        AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary,
+    };
+    use ot_mcp_gate_core::domain::tag::TagValue;
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::ReadOutcome;
-    use gate_inbound::mcp::http::MCP_SESSION_HEADER;
-    use gate_inbound::mcp::protocol::{DEFAULT_CLIENT_ID, ERR_PARSE_ERROR, MCP_PROTOCOL_VERSION};
-    use gate_inbound::mcp::{McpError, McpHttpConfig, bind_and_serve_http};
+    use ot_mcp_gate_core::ports::ot_connector::ReadOutcome;
+    use ot_mcp_gate_inbound::mcp::http::MCP_SESSION_HEADER;
+    use ot_mcp_gate_inbound::mcp::protocol::{
+        DEFAULT_CLIENT_ID, ERR_PARSE_ERROR, MCP_PROTOCOL_VERSION,
+    };
+    use ot_mcp_gate_inbound::mcp::{McpError, McpHttpConfig, bind_and_serve_http};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};

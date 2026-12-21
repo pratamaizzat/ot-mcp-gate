@@ -7,32 +7,32 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
-    use gate_core::domain::audit::{AuditEvent, AuditReceipt};
-    use gate_core::domain::circuit_breaker::MonotonicMillis;
-    use gate_core::domain::error::GateError;
-    use gate_core::domain::hitl::{
+    use ot_mcp_gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
+    use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
+    use ot_mcp_gate_core::domain::circuit_breaker::MonotonicMillis;
+    use ot_mcp_gate_core::domain::error::GateError;
+    use ot_mcp_gate_core::domain::hitl::{
         ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest, OperatorId,
     };
-    use gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
-    use gate_core::domain::policy::{
+    use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
+    use ot_mcp_gate_core::domain::policy::{
         ApprovalMode, AssetHealth, AssetPolicy, AssetSummary, EndpointUri, Policy, PolicyMode,
         TagAccess, TagPolicy, TagSummary,
     };
-    use gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-    use gate_core::ports::audit_sink::AuditSink;
-    use gate_core::ports::clock::Clock;
-    use gate_core::ports::future::BoxFuture;
-    use gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
-    use gate_core::ports::inbound::{
+    use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
+    use ot_mcp_gate_core::ports::audit_sink::AuditSink;
+    use ot_mcp_gate_core::ports::clock::Clock;
+    use ot_mcp_gate_core::ports::future::BoxFuture;
+    use ot_mcp_gate_core::ports::hitl::{ApprovalNotifier, GateNotification};
+    use ot_mcp_gate_core::ports::inbound::{
         ApproveWriteRequest, GateInbound, ReadTagItem, ReadTagRequest, ReadTagsRequest,
         RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
         WriteTagRequest,
     };
-    use gate_core::ports::ot_connector::{OtConnector, ReadOutcome};
-    use gate_core::ports::policy_store::PolicyStore;
-    use gate_inbound::mcp::protocol::{ERR_INVALID_PARAMS, dispatch_message};
-    use gate_inbound::mcp::tools::call_tool;
+    use ot_mcp_gate_core::ports::ot_connector::{OtConnector, ReadOutcome};
+    use ot_mcp_gate_core::ports::policy_store::PolicyStore;
+    use ot_mcp_gate_inbound::mcp::protocol::{ERR_INVALID_PARAMS, dispatch_message};
+    use ot_mcp_gate_inbound::mcp::tools::call_tool;
     use serde_json::{Map, Value, json};
 
     struct TestClock {
