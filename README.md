@@ -5,7 +5,7 @@
 
 A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an embedded Web UI (`rust-embed`) that sits between MCP-compatible AI agents and industrial OT data sources (OPC-UA, Modbus, MQTT/UNS).
 
-> **Status:** `v0.1.0` is in early active development. The architecture and policy examples below describe the target `v0.1.0` design.
+> **Status:** `v0.1.0` implementation is complete across all four milestones (`gate-core`, `gate-outbound`, `gate-inbound`, and root `ot-mcp-gate` composition root) and ready for release validation.
 
 > [!CAUTION]
 > **Safety & Operational Disclaimer (Non-SIS / Non-SIL):** `ot-mcp-gate` is a software defense-in-depth proxy for OT/IT DMZ deployments—it is **not** a Safety Instrumented System (SIS) or SIL-rated control. Never use `ot-mcp-gate` to replace or bypass physical PLC/DCS hardware interlocks, emergency stops, or certified safety barriers. Prior to `v1.0.0`, treat this software as experimental and evaluate it only in isolated or non-critical testbeds.
@@ -56,28 +56,89 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Hexagonal Cargo Workspace boundar
 - **Immutable JSONL Audit Logs:** Append-only JSONL records capturing every prompt tool call, resolved tag, response, and operator sign-off.
 - **Single-Binary + Embedded Web UI:** Self-contained Rust binary powered by `rust-embed`, designed for low-footprint deployment in the OT/IT DMZ.
 
-## Illustrative Policy Example
-
-*Illustrative target policy schema for `v0.1.0`:*
+## Policy Example (`v0.1.0` Strict Schema)
 
 ```yaml
 default_mode: read_only
 
 circuit_breaker:
   max_polls_per_second: 2
+  burst: 4
+  failure_threshold: 3
+  cooldown_ms: 30000
   coalesce_window_ms: 500
 
 assets:
   - path: acme/jakarta/packaging/line-1/filler-01
-    source: opcua://plc-filler-01.ot.local:4840
+    endpoint: opcua://plc-filler-01.ot.local:4840
     tags:
       - name: line_speed_rpm
         node: "ns=2;s=Filler01.SpeedRPM"
+        data_type: float64
         access: read
+        units: rpm
       - name: target_setpoint_rpm
         node: "ns=2;s=Filler01.TargetRPM"
+        data_type: float64
         access: write
         approval: hitl_required
+        units: rpm
+        bounds:
+          min: 0.0
+          max: 1200.0
+```
+
+## CLI Quick Start
+
+```sh
+# Generate a fail-closed starter policy (default_mode: read_only)
+ot-mcp-gate init --output ./policy.yaml
+
+# Strictly validate a policy file without starting network listeners
+ot-mcp-gate validate --policy ./policy.yaml
+
+# Run immediately with the built-in sim:// plant simulator (read-only by default)
+ot-mcp-gate demo
+
+# Run in production (bare `ot-mcp-gate` is identical to `ot-mcp-gate run`)
+ot-mcp-gate run \
+  --policy ./policy.yaml \
+  --audit-log ./audit.jsonl \
+  --ui-bind 127.0.0.1:8787 \
+  --mcp-bind 127.0.0.1:8788 \
+  --hitl-timeout-secs 120
+
+# Run MCP over stdio framing (tracing routed to stderr)
+ot-mcp-gate run --policy ./policy.yaml --audit-log ./audit.jsonl --stdio
+
+# Verify SHA-256 hash-chain integrity of a JSONL audit log
+ot-mcp-gate audit verify --audit-log ./audit.jsonl
+
+# Manage OS service lifecycle (systemd on Linux, Windows SCM on Windows)
+ot-mcp-gate service install
+ot-mcp-gate service status
+ot-mcp-gate service uninstall
+```
+
+### Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `OT_MCP_GATE_POLICY` | Default path for `--policy` |
+| `OT_MCP_GATE_AUDIT_LOG` | Default path for `--audit-log` |
+| `OT_MCP_GATE_UI_TOKEN` | Required bearer/session token when `--ui-bind` is non-loopback |
+| `OT_MCP_GATE_MCP_TOKEN` | Required bearer token when `--mcp-bind` is non-loopback |
+
+### Docker (Non-Root Static Musl Image)
+
+```sh
+docker build -t ot-mcp-gate:0.1.0 .
+docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
+  -v "$(pwd)/policy.yaml:/etc/ot-mcp-gate/policy.yaml:ro" \
+  -v "$(pwd)/audit:/var/lib/ot-mcp-gate" \
+  ot-mcp-gate:0.1.0 run \
+  --policy /etc/ot-mcp-gate/policy.yaml \
+  --audit-log /var/lib/ot-mcp-gate/audit.jsonl
 ```
 
 ## Roadmap

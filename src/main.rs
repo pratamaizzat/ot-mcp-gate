@@ -1,9 +1,258 @@
 //! Single-binary composition root for `ot-mcp-gate`.
 
-#[expect(
-    clippy::print_stdout,
-    reason = "Temporary CLI stub prior to MCP stdio and tracing bootstrap"
-)]
-fn main() {
-    println!("Hello, world!");
+mod bootstrap;
+mod cli;
+mod config;
+mod service;
+
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use gate_outbound::audit_log::verify_audit_log;
+use gate_outbound::policy_store::parse_policy_yaml;
+use tracing_subscriber::EnvFilter;
+
+use crate::cli::{AuditVerifyArgs, CliAction, InitArgs, ValidateArgs, parse_cli};
+use crate::config::{RuntimeConfig, write_starter_policy};
+
+fn main() -> ExitCode {
+    init_tracing();
+    let action = parse_cli();
+    let result = dispatch_action(action, &mut io::stdout(), &mut io::stderr());
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            drop(writeln!(io::stderr(), "error: {message}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    drop(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(io::stderr)
+            .with_target(false)
+            .try_init(),
+    );
+}
+
+fn dispatch_action(
+    action: CliAction,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), String> {
+    match action {
+        CliAction::Run(args) => {
+            let cfg = RuntimeConfig::from_run_args(args)?;
+            run_daemon_blocking(cfg)
+        }
+        CliAction::Demo(args) => {
+            let cfg = RuntimeConfig::from_demo_args(args)?;
+            run_daemon_blocking(cfg)
+        }
+        CliAction::Init(args) => run_init(&args, stdout),
+        CliAction::Validate(args) => run_validate(&args, stdout),
+        CliAction::AuditVerify(args) => run_audit_verify(&args, stdout),
+        CliAction::Service(action) => service::run_service_command(action, stdout, stderr),
+    }
+}
+
+fn run_daemon_blocking(cfg: RuntimeConfig) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to start async runtime: {err}"))?;
+    runtime.block_on(bootstrap::run_daemon(cfg, shutdown_signal()))
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut term) = sigterm {
+                    let _ = term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(tokio::signal::ctrl_c().await);
+    }
+}
+
+fn run_init(args: &InitArgs, stdout: &mut impl Write) -> Result<(), String> {
+    write_starter_policy(&args.output, args.force)?;
+    writeln!(
+        stdout,
+        "initialized fail-closed starter policy (default_mode: read_only) at {}",
+        args.output.display()
+    )
+    .map_err(|err| format!("failed to write stdout: {err}"))
+}
+
+fn run_validate(args: &ValidateArgs, stdout: &mut impl Write) -> Result<(), String> {
+    let content = fs::read_to_string(&args.policy).map_err(|err| {
+        format!(
+            "failed to read policy file `{}`: {err}",
+            args.policy.display()
+        )
+    })?;
+    let policy = parse_policy_yaml(&content)
+        .map_err(|err| format!("policy `{}` is invalid: {err}", args.policy.display()))?;
+    writeln!(
+        stdout,
+        "policy OK: {} (mode={}, assets={})",
+        args.policy.display(),
+        policy.default_mode,
+        policy.assets.len()
+    )
+    .map_err(|err| format!("failed to write stdout: {err}"))
+}
+
+fn run_audit_verify(args: &AuditVerifyArgs, stdout: &mut impl Write) -> Result<(), String> {
+    let report = verify_audit_log(&args.audit_log).map_err(|err| {
+        format!(
+            "audit log `{}` verification failed: {err}",
+            args.audit_log.display()
+        )
+    })?;
+    writeln!(
+        stdout,
+        "audit OK: {} (verified_entries={}, last_seq={}, last_entry_hash={})",
+        args.audit_log.display(),
+        report.verified_entries,
+        report.last_seq,
+        report.last_entry_hash
+    )
+    .map_err(|err| format!("failed to write stdout: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use gate_core::domain::audit::AuditEvent;
+    use gate_core::ports::audit_sink::AuditSink;
+    use gate_outbound::audit_log::JsonlAuditLog;
+    use tempfile::tempdir;
+
+    use super::{run_audit_verify, run_init, run_validate};
+    use crate::cli::{AuditVerifyArgs, InitArgs, ValidateArgs};
+
+    #[test]
+    fn init_and_validate_subcommand_helpers_succeed_and_fail_closed() {
+        let dir = tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        let mut out = Vec::new();
+
+        run_init(
+            &InitArgs {
+                output: policy_path.clone(),
+                force: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(out.clone())
+                .unwrap()
+                .contains("read_only")
+        );
+
+        out.clear();
+        run_validate(
+            &ValidateArgs {
+                policy: policy_path.clone(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(out.clone())
+                .unwrap()
+                .contains("policy OK")
+        );
+
+        fs::write(&policy_path, "default_mode: allow_all\nassets: []\n").unwrap();
+        assert!(
+            run_validate(
+                &ValidateArgs {
+                    policy: policy_path
+                },
+                &mut out,
+            )
+            .is_err()
+        );
+        assert!(
+            run_validate(
+                &ValidateArgs {
+                    policy: dir.path().join("missing.yaml")
+                },
+                &mut out,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_verify_helper_handles_valid_and_tampered_logs() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.jsonl");
+        let log = JsonlAuditLog::open(&log_path).unwrap();
+        let _ = log
+            .append(AuditEvent::AssetsListed {
+                timestamp_utc_ms: 1_000,
+                prefix: None,
+                count: 1,
+            })
+            .await
+            .unwrap();
+        drop(log);
+
+        let mut out = Vec::new();
+        run_audit_verify(
+            &AuditVerifyArgs {
+                audit_log: log_path.clone(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(out.clone())
+                .unwrap()
+                .contains("verified_entries=1")
+        );
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        fs::write(&log_path, content.replace("\"count\":1", "\"count\":9")).unwrap();
+        assert!(
+            run_audit_verify(
+                &AuditVerifyArgs {
+                    audit_log: log_path
+                },
+                &mut out,
+            )
+            .is_err()
+        );
+        assert!(
+            run_audit_verify(
+                &AuditVerifyArgs {
+                    audit_log: dir.path().join("missing.jsonl")
+                },
+                &mut out,
+            )
+            .is_err()
+        );
+    }
 }
