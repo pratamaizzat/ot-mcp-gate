@@ -5,7 +5,7 @@
 
 A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an embedded Web UI (`rust-embed`) that sits between MCP-compatible AI agents and industrial OT data sources (OPC-UA, Modbus, MQTT/UNS).
 
-> **Status:** `v0.1.0` implementation is complete across all four milestones (`gate-core`, `gate-outbound`, `gate-inbound`, and root `ot-mcp-gate` composition root) and ready for release validation.
+> **Status:** `v0.1.0` is released across all four milestones (`gate-core`, `gate-outbound`, `gate-inbound`, and root `ot-mcp-gate` composition root).
 
 > [!CAUTION]
 > **Safety & Operational Disclaimer (Non-SIS / Non-SIL):** `ot-mcp-gate` is a software defense-in-depth proxy for OT/IT DMZ deployments—it is **not** a Safety Instrumented System (SIS) or SIL-rated control. Never use `ot-mcp-gate` to replace or bypass physical PLC/DCS hardware interlocks, emergency stops, or certified safety barriers. Prior to `v1.0.0`, treat this software as experimental and evaluate it only in isolated or non-critical testbeds.
@@ -149,9 +149,9 @@ docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
 ## Deployment & Installation
 
 > [!NOTE]
-> Prebuilt release artifacts (GitHub Releases) and `cargo install ot-mcp-gate` will become available starting with the `v0.1.0` release. Until `v0.1.0` is tagged, build from source using the instructions below.
+> Prebuilt `v0.1.0` release artifacts are available on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases). `cargo install ot-mcp-gate` from crates.io will follow once crates.io publishing is configured; until then, build from source below or use the release binaries.
 
-Once `v0.1.0` is released, download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
+Download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
 
 ### Windows (Windows 10/11 IoT & Windows Server)
 
