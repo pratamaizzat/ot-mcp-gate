@@ -2,11 +2,9 @@
 
 ## Supported Versions
 
-`ot-mcp-gate` is currently in pre-`v0.1.0` active development.
-
 | Version | Supported |
 | ------- | --------- |
-| `main` (pre-0.1.0) | Best-effort |
+| `0.1.x` | Best-effort |
 | `< 0.1.0` | No |
 
 ## OT / ICS Safety Scope

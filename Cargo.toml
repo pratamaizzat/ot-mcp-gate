@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -15,7 +15,7 @@ repository = "https://github.com/pratamaizzat/ot-mcp-gate"
 
 [package]
 name = "ot-mcp-gate"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Single-binary OT/IT DMZ security gate for MCP agents with an ISA-95 allowlist policy engine, PLC circuit breakers, HITL write approvals, and JSONL audit logs"
@@ -42,9 +42,9 @@ exclude = [
 [dependencies]
 axum = { version = "0.8.4", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.5", features = ["env"] }
-ot-mcp-gate-core = { version = "0.1.0", path = "crates/gate-core" }
-ot-mcp-gate-inbound = { version = "0.1.0", path = "crates/gate-inbound" }
-ot-mcp-gate-outbound = { version = "0.1.0", path = "crates/gate-outbound" }
+ot-mcp-gate-core = { version = "0.1.1", path = "crates/gate-core" }
+ot-mcp-gate-inbound = { version = "0.1.1", path = "crates/gate-inbound" }
+ot-mcp-gate-outbound = { version = "0.1.1", path = "crates/gate-outbound" }
 serde_json = "1.0.140"
 tokio = { version = "1.44.2", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
 tracing = "0.1"

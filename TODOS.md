@@ -40,5 +40,5 @@ Items tracked here are intentionally deferred until after the pre-code foundatio
 
 - [x] **Container Image (`Dockerfile`):** Add a multi-stage `Dockerfile` (non-root user, `gcr.io/distroless/static-debian12:nonroot` base + static musl binary) once CLI flags and config paths are finalized (container release workflow deferred post-`v0.1.0`).
 - [x] **`systemd` Service Unit:** Add a hardened `ot-mcp-gate.service` unit file and bundle it into `.deb` (`[package.metadata.deb]`) and `.rpm` (`[package.metadata.generate-rpm]`) packages.
-- [ ] **Crates.io Publishing:** Configure `cargo publish` automation (trusted publishing / release checklist) once `v0.1.0` is ready.
+- [x] **Crates.io Publishing:** Configure `cargo publish` automation (trusted publishing / release checklist) once `v0.1.0` is ready.
 - [x] **Pure-Rust TLS Policy (`deny.toml`):** Once OPC-UA / MQTT crate selections are finalized, consider adding `openssl` and `openssl-sys` to `[bans].deny` in `deny.toml` to enforce pure-Rust `rustls`.
