@@ -12,7 +12,7 @@ exclude = ["AGENTS.md"]
 [dependencies]
 axum = { version = "0.8.4", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
 futures-core = "0.3.31"
-ot-mcp-gate-core = { version = "0.1.0", path = "../gate-core" }
+ot-mcp-gate-core = { version = "0.1.1", path = "../gate-core" }
 getrandom = "0.3"
 http = "1"
 rust-embed = "8"
