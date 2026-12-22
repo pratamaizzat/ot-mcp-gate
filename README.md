@@ -1,11 +1,12 @@
 # ot-mcp-gate
 
 [![CI](https://github.com/pratamaizzat/ot-mcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/pratamaizzat/ot-mcp-gate/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/ot-mcp-gate.svg)](https://crates.io/crates/ot-mcp-gate)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an embedded Web UI (`rust-embed`) that sits between MCP-compatible AI agents and industrial OT data sources (OPC-UA, Modbus, MQTT/UNS).
 
-> **Status:** `v0.1.0` is released across all four milestones (`ot-mcp-gate-core`, `ot-mcp-gate-outbound`, `ot-mcp-gate-inbound`, and root `ot-mcp-gate` composition root).
+> **Status:** `v0.1.1` is released on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases) and [crates.io](https://crates.io/crates/ot-mcp-gate) across all four workspace crates (`ot-mcp-gate-core`, `ot-mcp-gate-outbound`, `ot-mcp-gate-inbound`, and root `ot-mcp-gate`).
 
 > [!CAUTION]
 > **Safety & Operational Disclaimer (Non-SIS / Non-SIL):** `ot-mcp-gate` is a software defense-in-depth proxy for OT/IT DMZ deployments—it is **not** a Safety Instrumented System (SIS) or SIL-rated control. Never use `ot-mcp-gate` to replace or bypass physical PLC/DCS hardware interlocks, emergency stops, or certified safety barriers. Prior to `v1.0.0`, treat this software as experimental and evaluate it only in isolated or non-critical testbeds.
@@ -132,11 +133,11 @@ ot-mcp-gate service uninstall
 ### Docker (Non-Root Static Musl Image)
 
 ```sh
-docker build -t ot-mcp-gate:0.1.0 .
+docker build -t ot-mcp-gate:0.1.1 .
 docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
   -v "$(pwd)/policy.yaml:/etc/ot-mcp-gate/policy.yaml:ro" \
   -v "$(pwd)/audit:/var/lib/ot-mcp-gate" \
-  ot-mcp-gate:0.1.0 run \
+  ot-mcp-gate:0.1.1 run \
   --policy /etc/ot-mcp-gate/policy.yaml \
   --audit-log /var/lib/ot-mcp-gate/audit.jsonl
 ```
@@ -149,7 +150,7 @@ docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
 ## Deployment & Installation
 
 > [!NOTE]
-> Prebuilt `v0.1.0` release artifacts are available on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases). `cargo install ot-mcp-gate` from crates.io will follow once crates.io publishing is configured; until then, build from source below or use the release binaries.
+> Prebuilt `v0.1.1` release artifacts are available on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases), and the crate is published on [crates.io](https://crates.io/crates/ot-mcp-gate) (`cargo install ot-mcp-gate --locked`).
 
 Download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
 
@@ -203,7 +204,7 @@ gh attestation verify ot-mcp-gate-* --owner pratamaizzat
 ### Build from Source / Cargo
 
 ```sh
-cargo install ot-mcp-gate
+cargo install ot-mcp-gate --locked
 ```
 
 ### From source
