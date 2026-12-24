@@ -15,7 +15,7 @@ use ot_mcp_gate_outbound::opcua::protocol::{
     NODE_CREATE_SESSION_REQUEST, NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
     NODE_OPEN_SECURE_CHANNEL_RESPONSE, NODE_READ_REQUEST, NODE_READ_RESPONSE,
     NODE_USERNAME_IDENTITY_TOKEN, NODE_WRITE_REQUEST, NODE_WRITE_RESPONSE,
-    OpenSecureChannelResponse, PROTOCOL_VERSION, ResponseHeader, SymmetricHeader,
+    OpenSecureChannelResponse, PROTOCOL_VERSION, RequestHeader, ResponseHeader, SymmetricHeader,
     decode_activate_session_identity, decode_create_session_endpoint_url, decode_opn_prefix,
     decode_read_request, decode_symmetric_prefix, decode_write_request,
     encode_activate_session_response, encode_close_session_response, encode_err_frame,
@@ -33,6 +33,8 @@ const BAD_TCP_ENDPOINT_URL_INVALID: StatusCode = StatusCode(0x8083_0000);
 struct MockServerConfig {
     nodes: Arc<Mutex<BTreeMap<UaNodeId, Variant>>>,
     expected_auth: Option<(String, String)>,
+    session_id: UaNodeId,
+    auth_token: UaNodeId,
 }
 
 impl MockServerConfig {
@@ -40,7 +42,15 @@ impl MockServerConfig {
         Self {
             nodes: Arc::new(Mutex::new(nodes)),
             expected_auth,
+            session_id: UaNodeId::numeric(1, 500),
+            auth_token: UaNodeId::numeric(1, 600),
         }
+    }
+
+    fn with_session_tokens(mut self, session_id: UaNodeId, auth_token: UaNodeId) -> Self {
+        self.session_id = session_id;
+        self.auth_token = auth_token;
+        self
     }
 }
 
@@ -177,8 +187,8 @@ fn handle_service(
             }
             let resp = CreateSessionResponse {
                 response_header: ResponseHeader::ok(header.request_handle),
-                session_id: UaNodeId::numeric(1, 500),
-                authentication_token: UaNodeId::numeric(1, 600),
+                session_id: config.session_id.clone(),
+                authentication_token: config.auth_token.clone(),
                 revised_session_timeout: 60_000.0,
             };
             Ok((
@@ -189,7 +199,11 @@ fn handle_service(
         NODE_ACTIVATE_SESSION_REQUEST => {
             let (header, token) =
                 decode_activate_session_identity(&mut cursor).map_err(|e| e.to_string())?;
-            let status = verify_identity_token(&token, config.expected_auth.as_ref());
+            let status = if header.authentication_token == config.auth_token {
+                verify_identity_token(&token, config.expected_auth.as_ref())
+            } else {
+                StatusCode(0x8025_0000)
+            };
             let resp_header = ResponseHeader {
                 timestamp: 0,
                 request_handle: header.request_handle,
@@ -200,50 +214,20 @@ fn handle_service(
                 encode_activate_session_response(&resp_header).map_err(|e| e.to_string())?,
             ))
         }
-        NODE_READ_REQUEST => {
-            let (header, items) = decode_read_request(&mut cursor).map_err(|e| e.to_string())?;
-            let store = config.nodes.lock().map_err(|e| e.to_string())?;
-            let results: Vec<DataValue> = items
-                .iter()
-                .map(|item| match store.get(&item.node_id) {
-                    Some(variant) => {
-                        DataValue::with_status(Some(variant.clone()), StatusCode::GOOD)
-                    }
-                    None => DataValue::with_status(None, StatusCode::BAD_NODE_ID_UNKNOWN),
-                })
-                .collect();
-            drop(store);
-            let resp_header = ResponseHeader::ok(header.request_handle);
-            Ok((
-                NODE_READ_RESPONSE,
-                encode_read_response(&resp_header, &results).map_err(|e| e.to_string())?,
-            ))
-        }
-        NODE_WRITE_REQUEST => {
-            let (header, items) = decode_write_request(&mut cursor).map_err(|e| e.to_string())?;
-            let mut store = config.nodes.lock().map_err(|e| e.to_string())?;
-            let results: Vec<StatusCode> = items
-                .iter()
-                .map(|item| {
-                    if !store.contains_key(&item.node_id) {
-                        return StatusCode::BAD_NODE_ID_UNKNOWN;
-                    }
-                    let Some(variant) = &item.value.value else {
-                        return StatusCode(0x8002_0000);
-                    };
-                    drop(store.insert(item.node_id.clone(), variant.clone()));
-                    StatusCode::GOOD
-                })
-                .collect();
-            drop(store);
-            let resp_header = ResponseHeader::ok(header.request_handle);
-            Ok((
-                NODE_WRITE_RESPONSE,
-                encode_write_response(&resp_header, &results).map_err(|e| e.to_string())?,
-            ))
-        }
+        NODE_READ_REQUEST => handle_read_service(&mut cursor, config),
+        NODE_WRITE_REQUEST => handle_write_service(&mut cursor, config),
         NODE_CLOSE_SESSION_REQUEST => {
-            let resp_header = ResponseHeader::ok(5);
+            let header = RequestHeader::decode(&mut cursor).map_err(|e| e.to_string())?;
+            let status = if header.authentication_token == config.auth_token {
+                StatusCode::GOOD
+            } else {
+                StatusCode(0x8025_0000)
+            };
+            let resp_header = ResponseHeader {
+                timestamp: 0,
+                request_handle: header.request_handle,
+                service_result: status,
+            };
             Ok((
                 NODE_CLOSE_SESSION_RESPONSE,
                 encode_close_session_response(&resp_header).map_err(|e| e.to_string())?,
@@ -251,6 +235,76 @@ fn handle_service(
         }
         other => Err(format!("unexpected service id {other}")),
     }
+}
+
+fn handle_read_service(
+    cursor: &mut ByteCursor<'_>,
+    config: &MockServerConfig,
+) -> Result<(u32, Vec<u8>), String> {
+    let (header, items) = decode_read_request(cursor).map_err(|e| e.to_string())?;
+    if header.authentication_token != config.auth_token {
+        let resp_header = ResponseHeader {
+            timestamp: 0,
+            request_handle: header.request_handle,
+            service_result: StatusCode(0x8025_0000),
+        };
+        return Ok((
+            NODE_READ_RESPONSE,
+            encode_read_response(&resp_header, &[]).map_err(|e| e.to_string())?,
+        ));
+    }
+    let store = config.nodes.lock().map_err(|e| e.to_string())?;
+    let results: Vec<DataValue> = items
+        .iter()
+        .map(|item| match store.get(&item.node_id) {
+            Some(variant) => DataValue::with_status(Some(variant.clone()), StatusCode::GOOD),
+            None => DataValue::with_status(None, StatusCode::BAD_NODE_ID_UNKNOWN),
+        })
+        .collect();
+    drop(store);
+    let resp_header = ResponseHeader::ok(header.request_handle);
+    Ok((
+        NODE_READ_RESPONSE,
+        encode_read_response(&resp_header, &results).map_err(|e| e.to_string())?,
+    ))
+}
+
+fn handle_write_service(
+    cursor: &mut ByteCursor<'_>,
+    config: &MockServerConfig,
+) -> Result<(u32, Vec<u8>), String> {
+    let (header, items) = decode_write_request(cursor).map_err(|e| e.to_string())?;
+    if header.authentication_token != config.auth_token {
+        let resp_header = ResponseHeader {
+            timestamp: 0,
+            request_handle: header.request_handle,
+            service_result: StatusCode(0x8025_0000),
+        };
+        return Ok((
+            NODE_WRITE_RESPONSE,
+            encode_write_response(&resp_header, &[]).map_err(|e| e.to_string())?,
+        ));
+    }
+    let mut store = config.nodes.lock().map_err(|e| e.to_string())?;
+    let results: Vec<StatusCode> = items
+        .iter()
+        .map(|item| {
+            if !store.contains_key(&item.node_id) {
+                return StatusCode::BAD_NODE_ID_UNKNOWN;
+            }
+            let Some(variant) = &item.value.value else {
+                return StatusCode(0x8002_0000);
+            };
+            drop(store.insert(item.node_id.clone(), variant.clone()));
+            StatusCode::GOOD
+        })
+        .collect();
+    drop(store);
+    let resp_header = ResponseHeader::ok(header.request_handle);
+    Ok((
+        NODE_WRITE_RESPONSE,
+        encode_write_response(&resp_header, &results).map_err(|e| e.to_string())?,
+    ))
 }
 
 fn verify_identity_token(
@@ -562,6 +616,114 @@ mod tests {
                 .unwrap();
             assert_eq!(val, TagValue::float64(72.5).unwrap());
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn roundtrips_bytestring_auth_token_and_opaque_nodes() {
+        use ot_mcp_gate_outbound::opcua::codec::UaNodeId;
+
+        let mut nodes = sample_nodes();
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;b=AQIDBA==").unwrap(),
+            ot_mcp_gate_outbound::opcua::codec::Variant::Double(19.5),
+        ));
+        let token = UaNodeId::byte_string(0, (1_u8..=32).collect());
+        let session_id = UaNodeId::byte_string(1, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        let (uri, server) = spawn_mock_server(
+            MockServerConfig::new(nodes, None).with_session_tokens(session_id, token),
+        )
+        .await;
+        let connector = OpcuaConnector::default();
+
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=TankLevel", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(72.5).unwrap()
+        );
+        connector
+            .write(&uri, "ns=2;s=ValveSetpoint", &TagValue::Int64(99))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=ValveSetpoint", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(99)
+        );
+        connector
+            .write(&uri, "ns=2;s=PumpRunning", &TagValue::Bool(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=PumpRunning", DataType::Bool)
+                .await
+                .unwrap(),
+            TagValue::Bool(true)
+        );
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;b=AQIDBA==", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(19.5).unwrap()
+        );
+        connector
+            .write(&uri, "ns=2;b=AQIDBA==", &TagValue::float64(25.25).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;b=AQIDBA==", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(25.25).unwrap()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn roundtrips_guid_auth_token_and_guid_nodes() {
+        use ot_mcp_gate_outbound::opcua::codec::UaNodeId;
+
+        let mut nodes = sample_nodes();
+        let guid_node_str = "ns=2;g=72962b91-fa75-4ae6-8d28-b404dc7daf63";
+        drop(nodes.insert(
+            UaNodeId::parse(guid_node_str).unwrap(),
+            ot_mcp_gate_outbound::opcua::codec::Variant::Int64(404),
+        ));
+        let guid_session = UaNodeId::guid(1, [0x11_u8; 16]);
+        let guid_token = UaNodeId::guid(1, [0x22_u8; 16]);
+        let (uri, server) = spawn_mock_server(
+            MockServerConfig::new(nodes, None).with_session_tokens(guid_session, guid_token),
+        )
+        .await;
+        let connector = OpcuaConnector::default();
+
+        assert_eq!(
+            connector
+                .read(&uri, guid_node_str, DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(404)
+        );
+        connector
+            .write(&uri, guid_node_str, &TagValue::Int64(505))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, guid_node_str, DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(505)
+        );
 
         server.abort();
     }

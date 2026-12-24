@@ -15,6 +15,15 @@ const NODE_ID_TWO_BYTE: u8 = 0x00;
 const NODE_ID_FOUR_BYTE: u8 = 0x01;
 const NODE_ID_NUMERIC: u8 = 0x02;
 const NODE_ID_STRING: u8 = 0x03;
+const NODE_ID_GUID: u8 = 0x04;
+const NODE_ID_BYTE_STRING: u8 = 0x05;
+
+const EXPANDED_NODE_ID_TYPE_MASK: u8 = 0x3F;
+const EXPANDED_NODE_ID_FLAG_SERVER_INDEX: u8 = 0x40;
+const EXPANDED_NODE_ID_FLAG_NAMESPACE_URI: u8 = 0x80;
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 const LOCALIZED_MASK_LOCALE: u8 = 0x01;
 const LOCALIZED_MASK_TEXT: u8 = 0x02;
@@ -278,14 +287,40 @@ impl<'a> ByteCursor<'a> {
         Ok(len)
     }
 
-    /// Reads an OPC-UA [`UaNodeId`] in two-byte, four-byte, numeric, or string encoding.
+    /// Reads an OPC-UA [`UaNodeId`] in two-byte, four-byte, numeric, string,
+    /// GUID, or byte-string encoding.
     ///
     /// # Errors
     ///
     /// Returns [`GateError::ConnectorError`] for unsupported encoding masks,
-    /// empty string identifiers, or truncated payloads.
+    /// empty or null string/byte-string identifiers, or truncated payloads.
     pub fn read_node_id(&mut self) -> Result<UaNodeId, GateError> {
         let encoding = self.read_u8()?;
+        self.read_node_id_with_encoding(encoding)
+    }
+
+    /// Reads an OPC-UA `ExpandedNodeId`, consuming optional `NamespaceUri` and
+    /// `ServerIndex` fields when flags `0x80` or `0x40` are set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for unsupported inner `NodeId`
+    /// encodings or truncated payloads.
+    pub fn read_expanded_node_id(&mut self) -> Result<UaNodeId, GateError> {
+        let encoding = self.read_u8()?;
+        let has_namespace_uri = (encoding & EXPANDED_NODE_ID_FLAG_NAMESPACE_URI) != 0;
+        let has_server_index = (encoding & EXPANDED_NODE_ID_FLAG_SERVER_INDEX) != 0;
+        let node_id = self.read_node_id_with_encoding(encoding & EXPANDED_NODE_ID_TYPE_MASK)?;
+        if has_namespace_uri {
+            let _namespace_uri = self.read_ua_string(MAX_STRING_BYTES)?;
+        }
+        if has_server_index {
+            let _server_index = self.read_u32()?;
+        }
+        Ok(node_id)
+    }
+
+    fn read_node_id_with_encoding(&mut self, encoding: u8) -> Result<UaNodeId, GateError> {
         match encoding {
             NODE_ID_TWO_BYTE => Ok(UaNodeId::Numeric {
                 namespace: 0,
@@ -312,10 +347,42 @@ impl<'a> ByteCursor<'a> {
                     identifier,
                 })
             }
+            NODE_ID_GUID => {
+                let namespace = self.read_u16()?;
+                let identifier = self.read_guid()?;
+                Ok(UaNodeId::Guid {
+                    namespace,
+                    identifier,
+                })
+            }
+            NODE_ID_BYTE_STRING => {
+                let namespace = self.read_u16()?;
+                let Some(identifier) = self.read_ua_byte_string(MAX_STRING_BYTES)? else {
+                    return Err(codec_err("OPC-UA byte-string NodeId must not be null"));
+                };
+                if identifier.is_empty() {
+                    return Err(codec_err("OPC-UA byte-string NodeId must not be empty"));
+                }
+                Ok(UaNodeId::ByteString {
+                    namespace,
+                    identifier,
+                })
+            }
             other => Err(codec_err(format!(
                 "unsupported OPC-UA NodeId encoding byte 0x{other:02X}"
             ))),
         }
+    }
+
+    fn read_guid(&mut self) -> Result<[u8; 16], GateError> {
+        let d1 = self.read_u32()?.to_be_bytes();
+        let d2 = self.read_u16()?.to_be_bytes();
+        let d3 = self.read_u16()?.to_be_bytes();
+        let d4 = self.take_array::<8>()?;
+        Ok([
+            d1[0], d1[1], d1[2], d1[3], d2[0], d2[1], d3[0], d3[1], d4[0], d4[1], d4[2], d4[3],
+            d4[4], d4[5], d4[6], d4[7],
+        ])
     }
 
     /// Reads an OPC-UA [`QualifiedName`].
@@ -624,7 +691,36 @@ impl ByteWriter {
                 self.write_u16(*namespace);
                 self.write_ua_string(Some(identifier.as_str()))
             }
+            UaNodeId::Guid {
+                namespace,
+                identifier,
+            } => {
+                self.write_u8(NODE_ID_GUID);
+                self.write_u16(*namespace);
+                self.write_guid(identifier);
+                Ok(())
+            }
+            UaNodeId::ByteString {
+                namespace,
+                identifier,
+            } => {
+                if identifier.is_empty() {
+                    return Err(codec_err("OPC-UA byte-string NodeId must not be empty"));
+                }
+                self.write_u8(NODE_ID_BYTE_STRING);
+                self.write_u16(*namespace);
+                self.write_ua_byte_string(Some(identifier.as_slice()))
+            }
         }
+    }
+
+    fn write_guid(&mut self, bytes: &[u8; 16]) {
+        self.write_u32(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        self.write_u16(u16::from_be_bytes([bytes[4], bytes[5]]));
+        self.write_u16(u16::from_be_bytes([bytes[6], bytes[7]]));
+        self.write_bytes(&[
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
     }
 
     /// Appends an OPC-UA [`QualifiedName`].
@@ -751,6 +847,20 @@ pub enum UaNodeId {
         /// Non-empty string identifier.
         identifier: String,
     },
+    /// GUID node identifier (`ns=<u16>;g=<uuid>`) in canonical RFC-4122 big-endian bytes.
+    Guid {
+        /// Namespace index.
+        namespace: u16,
+        /// 16-byte UUID in canonical big-endian order.
+        identifier: [u8; 16],
+    },
+    /// Opaque byte-string node identifier (`ns=<u16>;b=<base64>`).
+    ByteString {
+        /// Namespace index.
+        namespace: u16,
+        /// Non-empty opaque byte identifier.
+        identifier: Vec<u8>,
+    },
 }
 
 impl UaNodeId {
@@ -763,12 +873,31 @@ impl UaNodeId {
         }
     }
 
-    /// Parses `"ns=<u16>;i=<u32>"` or `"ns=<u16>;s=<str>"` strictly.
+    /// Constructs a GUID [`UaNodeId`] from canonical RFC-4122 big-endian bytes.
+    #[must_use]
+    pub const fn guid(namespace: u16, identifier: [u8; 16]) -> Self {
+        Self::Guid {
+            namespace,
+            identifier,
+        }
+    }
+
+    /// Constructs a byte-string [`UaNodeId`].
+    #[must_use]
+    pub const fn byte_string(namespace: u16, identifier: Vec<u8>) -> Self {
+        Self::ByteString {
+            namespace,
+            identifier,
+        }
+    }
+
+    /// Parses `"ns=<u16>;i=<u32>"`, `"ns=<u16>;s=<str>"`, `"ns=<u16>;g=<uuid>"`,
+    /// or `"ns=<u16>;b=<base64>"` strictly.
     ///
     /// # Errors
     ///
     /// Returns [`GateError::ConnectorError`] for malformed syntax, invalid
-    /// namespace indices, empty string identifiers, or unknown identifier types.
+    /// namespace indices, empty identifiers, or unknown identifier types.
     pub fn parse(raw: &str) -> Result<Self, GateError> {
         if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
             return Err(codec_err(format!("malformed OPC-UA NodeId `{raw}`")));
@@ -820,6 +949,18 @@ impl UaNodeId {
                 identifier: id_text.to_owned(),
             });
         }
+        if let Some(guid_text) = id_part.strip_prefix("g=") {
+            return Ok(Self::Guid {
+                namespace,
+                identifier: parse_guid(raw, guid_text)?,
+            });
+        }
+        if let Some(b64_text) = id_part.strip_prefix("b=") {
+            return Ok(Self::ByteString {
+                namespace,
+                identifier: decode_base64(raw, b64_text)?,
+            });
+        }
         Err(codec_err(format!(
             "OPC-UA NodeId `{raw}` has unsupported identifier type"
         )))
@@ -837,8 +978,231 @@ impl fmt::Display for UaNodeId {
                 namespace,
                 identifier,
             } => write!(f, "ns={namespace};s={identifier}"),
+            Self::Guid {
+                namespace,
+                identifier: b,
+            } => write!(
+                f,
+                "ns={namespace};g={:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15],
+            ),
+            Self::ByteString {
+                namespace,
+                identifier,
+            } => write!(f, "ns={namespace};b={}", encode_base64(identifier)),
         }
     }
+}
+
+fn parse_guid(raw: &str, text: &str) -> Result<[u8; 16], GateError> {
+    let Ok(
+        [
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            d0,
+            b0,
+            b1,
+            b2,
+            b3,
+            d1,
+            c0,
+            c1,
+            c2,
+            c3,
+            d2,
+            e0,
+            e1,
+            e2,
+            e3,
+            d3,
+            f0,
+            f1,
+            f2,
+            f3,
+            f4,
+            f5,
+            f6,
+            f7,
+            f8,
+            f9,
+            f10,
+            f11,
+        ],
+    ) = <[u8; 36]>::try_from(text.as_bytes())
+    else {
+        return Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has invalid GUID length"
+        )));
+    };
+    if d0 != b'-' || d1 != b'-' || d2 != b'-' || d3 != b'-' {
+        return Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has malformed GUID hyphen placement"
+        )));
+    }
+    Ok([
+        hex_byte(raw, a0, a1)?,
+        hex_byte(raw, a2, a3)?,
+        hex_byte(raw, a4, a5)?,
+        hex_byte(raw, a6, a7)?,
+        hex_byte(raw, b0, b1)?,
+        hex_byte(raw, b2, b3)?,
+        hex_byte(raw, c0, c1)?,
+        hex_byte(raw, c2, c3)?,
+        hex_byte(raw, e0, e1)?,
+        hex_byte(raw, e2, e3)?,
+        hex_byte(raw, f0, f1)?,
+        hex_byte(raw, f2, f3)?,
+        hex_byte(raw, f4, f5)?,
+        hex_byte(raw, f6, f7)?,
+        hex_byte(raw, f8, f9)?,
+        hex_byte(raw, f10, f11)?,
+    ])
+}
+
+fn hex_byte(raw: &str, hi: u8, lo: u8) -> Result<u8, GateError> {
+    let hi_val = hex_nibble(raw, hi)?;
+    let lo_val = hex_nibble(raw, lo)?;
+    Ok((hi_val << 4).saturating_add(lo_val))
+}
+
+fn hex_nibble(raw: &str, ch: u8) -> Result<u8, GateError> {
+    match ch {
+        b'0'..=b'9' => Ok(ch.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok(ch.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Ok(ch.saturating_sub(b'A').saturating_add(10)),
+        other => Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has non-hex GUID byte 0x{other:02X}"
+        ))),
+    }
+}
+
+fn b64_char(idx: u8) -> char {
+    char::from(
+        BASE64_ALPHABET
+            .get(usize::from(idx))
+            .copied()
+            .unwrap_or(b'='),
+    )
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let [b0, b1, b2] = *chunk else {
+            continue;
+        };
+        out.push(b64_char(b0 >> 2));
+        out.push(b64_char(((b0 & 0x03) << 4).saturating_add(b1 >> 4)));
+        out.push(b64_char(((b1 & 0x0F) << 2).saturating_add(b2 >> 6)));
+        out.push(b64_char(b2 & 0x3F));
+    }
+    match *chunks.remainder() {
+        [b0] => {
+            out.push(b64_char(b0 >> 2));
+            out.push(b64_char((b0 & 0x03) << 4));
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            out.push(b64_char(b0 >> 2));
+            out.push(b64_char(((b0 & 0x03) << 4).saturating_add(b1 >> 4)));
+            out.push(b64_char((b1 & 0x0F) << 2));
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn b64_val(raw: &str, ch: u8) -> Result<u8, GateError> {
+    match ch {
+        b'A'..=b'Z' => Ok(ch.saturating_sub(b'A')),
+        b'a'..=b'z' => Ok(ch.saturating_sub(b'a').saturating_add(26)),
+        b'0'..=b'9' => Ok(ch.saturating_sub(b'0').saturating_add(52)),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        other => Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has invalid base64 byte 0x{other:02X}"
+        ))),
+    }
+}
+
+fn decode_base64(raw: &str, text: &str) -> Result<Vec<u8>, GateError> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len().checked_rem(4) != Some(0) {
+        return Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has invalid base64 byte-string length"
+        )));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3));
+    let mut saw_padding = false;
+    for chunk in bytes.chunks_exact(4) {
+        let [c0, c1, c2, c3] = *chunk else {
+            continue;
+        };
+        if saw_padding {
+            return Err(codec_err(format!(
+                "OPC-UA NodeId `{raw}` has non-trailing base64 padding"
+            )));
+        }
+        let v0 = b64_val(raw, c0)?;
+        let v1 = b64_val(raw, c1)?;
+        out.push((v0 << 2).saturating_add(v1 >> 4));
+        match (c2, c3) {
+            (b'=', b'=') => {
+                if (v1 & 0x0F) != 0 {
+                    return Err(codec_err(format!(
+                        "OPC-UA NodeId `{raw}` has non-zero base64 padding bits"
+                    )));
+                }
+                saw_padding = true;
+            }
+            (b'=', _) => {
+                return Err(codec_err(format!(
+                    "OPC-UA NodeId `{raw}` has malformed base64 padding"
+                )));
+            }
+            (_, b'=') => {
+                let v2 = b64_val(raw, c2)?;
+                if (v2 & 0x03) != 0 {
+                    return Err(codec_err(format!(
+                        "OPC-UA NodeId `{raw}` has non-zero base64 padding bits"
+                    )));
+                }
+                out.push((v1 << 4).saturating_add(v2 >> 2));
+                saw_padding = true;
+            }
+            (_, _) => {
+                let v2 = b64_val(raw, c2)?;
+                let v3 = b64_val(raw, c3)?;
+                out.push((v1 << 4).saturating_add(v2 >> 2));
+                out.push((v2 << 6).saturating_add(v3));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// OPC-UA qualified name pairing a namespace index with an optional string name.
@@ -1077,15 +1441,142 @@ mod tests {
         }
 
         for bad_wire in [
-            vec![0x05],
+            vec![0x06],
+            vec![0x80, 0x01],
             vec![0x03, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
             vec![0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            vec![0x04, 0x00, 0x00, 0x01],
+            vec![0x05, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         ] {
             assert!(matches!(
                 ByteCursor::new(&bad_wire).read_node_id(),
                 Err(GateError::ConnectorError { .. })
             ));
         }
+    }
+
+    #[test]
+    fn node_id_guid_and_bytestring_roundtrip_and_wire_layout() {
+        let guid_node = UaNodeId::parse("ns=2;g=72962b91-fa75-4ae6-8d28-b404dc7daf63").unwrap();
+        let guid_upper = UaNodeId::parse("ns=2;g=72962B91-FA75-4AE6-8D28-B404DC7DAF63").unwrap();
+        assert_eq!(guid_node, guid_upper);
+        assert_eq!(
+            guid_node,
+            UaNodeId::guid(
+                2,
+                [
+                    0x72, 0x96, 0x2b, 0x91, 0xfa, 0x75, 0x4a, 0xe6, 0x8d, 0x28, 0xb4, 0x04, 0xdc,
+                    0x7d, 0xaf, 0x63,
+                ]
+            )
+        );
+        assert_eq!(
+            guid_node.to_string(),
+            "ns=2;g=72962b91-fa75-4ae6-8d28-b404dc7daf63"
+        );
+
+        let mut guid_writer = ByteWriter::new();
+        guid_writer.write_node_id(&guid_node).unwrap();
+        assert_eq!(
+            guid_writer.as_slice(),
+            &[
+                0x04, 0x02, 0x00, 0x91, 0x2b, 0x96, 0x72, 0x75, 0xfa, 0xe6, 0x4a, 0x8d, 0x28, 0xb4,
+                0x04, 0xdc, 0x7d, 0xaf, 0x63,
+            ]
+        );
+        let mut guid_cursor = ByteCursor::new(guid_writer.as_slice());
+        assert_eq!(guid_cursor.read_node_id().unwrap(), guid_node);
+        assert_eq!(guid_cursor.remaining(), 0);
+
+        let token_bytes: Vec<u8> = (0_u8..32).collect();
+        let token_node = UaNodeId::byte_string(0, token_bytes.clone());
+        let mut bs_writer = ByteWriter::new();
+        bs_writer.write_node_id(&token_node).unwrap();
+        assert_eq!(bs_writer.len(), 39);
+        let mut bs_cursor = ByteCursor::new(bs_writer.as_slice());
+        assert_eq!(bs_cursor.read_node_id().unwrap(), token_node);
+        assert_eq!(bs_cursor.remaining(), 0);
+
+        assert_eq!(
+            UaNodeId::parse(&token_node.to_string()).unwrap(),
+            token_node
+        );
+        for sample in [vec![0xAB], vec![0xFF, 0x7F], vec![0x04, 0xC1, 0xBE]] {
+            let n = UaNodeId::byte_string(3, sample);
+            assert_eq!(UaNodeId::parse(&n.to_string()).unwrap(), n);
+        }
+
+        let empty_bs = UaNodeId::byte_string(0, Vec::new());
+        assert!(matches!(
+            ByteWriter::new().write_node_id(&empty_bs),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn node_id_rejects_malformed_guid_base64_and_handles_expanded_node_id() {
+        for bad in [
+            "ns=2;g=1234",
+            "ns=2;g=72962b91_fa75-4ae6-8d28-b404dc7daf63",
+            "ns=2;g=72962b91-fa75_4ae6-8d28-b404dc7daf63",
+            "ns=2;g=72962b91-fa75-4ae6_8d28-b404dc7daf63",
+            "ns=2;g=72962b91-fa75-4ae6-8d28_b404dc7daf63",
+            "ns=2;g=72962b91-fa75-4ae6-8d28-b404dc7daf6z",
+            "ns=2;b=",
+            "ns=2;b=abc",
+            "ns=2;b=====",
+            "ns=2;b=AA=A",
+            "ns=2;b=AQIDBA==AQID",
+            "ns=2;b=AB==",
+            "ns=2;b=AAB=",
+            "ns=2;b=AA$A",
+        ] {
+            assert!(
+                matches!(UaNodeId::parse(bad), Err(GateError::ConnectorError { .. })),
+                "expected error for `{bad}`"
+            );
+        }
+
+        let base = UaNodeId::numeric(2, 1001);
+        let mut plain = ByteWriter::new();
+        plain.write_node_id(&base).unwrap();
+        let mut c0 = ByteCursor::new(plain.as_slice());
+        assert_eq!(c0.read_expanded_node_id().unwrap(), base);
+        assert_eq!(c0.remaining(), 0);
+
+        let mut ns_only = ByteWriter::new();
+        ns_only.write_u8(0x81);
+        ns_only.write_u8(2);
+        ns_only.write_u16(1001);
+        ns_only.write_ua_string(Some("urn:ns")).unwrap();
+        let mut c1 = ByteCursor::new(ns_only.as_slice());
+        assert_eq!(c1.read_expanded_node_id().unwrap(), base);
+        assert_eq!(c1.remaining(), 0);
+
+        let mut srv_only = ByteWriter::new();
+        srv_only.write_u8(0x41);
+        srv_only.write_u8(2);
+        srv_only.write_u16(1001);
+        srv_only.write_u32(7);
+        let mut c2 = ByteCursor::new(srv_only.as_slice());
+        assert_eq!(c2.read_expanded_node_id().unwrap(), base);
+        assert_eq!(c2.remaining(), 0);
+
+        let mut both = ByteWriter::new();
+        both.write_u8(0xC1);
+        both.write_u8(2);
+        both.write_u16(1001);
+        both.write_ua_string(Some("urn:ns")).unwrap();
+        both.write_u32(7);
+        let mut c3 = ByteCursor::new(both.as_slice());
+        assert_eq!(c3.read_expanded_node_id().unwrap(), base);
+        assert_eq!(c3.remaining(), 0);
+
+        assert!(matches!(
+            ByteCursor::new(&[0xC6]).read_expanded_node_id(),
+            Err(GateError::ConnectorError { .. })
+        ));
     }
 
     #[test]
