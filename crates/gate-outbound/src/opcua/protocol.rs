@@ -846,6 +846,30 @@ pub fn encode_create_session_request(
     Ok(writer.into_bytes())
 }
 
+/// Decodes the `RequestHeader` and `endpointUrl` from a `CreateSessionRequest` payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_create_session_endpoint_url(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, Option<String>), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let _application_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _product_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _application_name = cursor.read_localized_text()?;
+    let _application_type = cursor.read_u32()?;
+    let _gateway_server_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _discovery_profile_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let discovery_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..discovery_count {
+        let _url = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    let _server_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let endpoint_url = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    Ok((header, endpoint_url))
+}
+
 /// Decoded minimal `CreateSessionResponse` fields required by the client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateSessionResponse {
@@ -1366,7 +1390,7 @@ mod tests {
             send_buffer_size: 65_536,
             max_message_size: 65_536,
             max_chunk_count: 1,
-            endpoint_url: "opcua://127.0.0.1:4840".to_owned(),
+            endpoint_url: "opc.tcp://127.0.0.1:4840".to_owned(),
         };
         let hel_frame = hel.encode_frame().unwrap();
         assert_eq!(
@@ -1664,26 +1688,53 @@ mod tests {
     #[test]
     fn session_and_identity_encoders_roundtrip_all_fields() {
         use super::{
-            CreateSessionResponse, encode_activate_session_request,
-            encode_activate_session_response, encode_anonymous_identity_token,
-            encode_create_session_request, encode_username_identity_token,
+            CreateSessionResponse, decode_create_session_endpoint_url,
+            encode_activate_session_request, encode_activate_session_response,
+            encode_anonymous_identity_token, encode_create_session_request,
+            encode_username_identity_token,
         };
 
         let req_hdr = RequestHeader::new(UaNodeId::numeric(0, 77), 12, 5000);
         let create_req =
-            encode_create_session_request(&req_hdr, "opcua://127.0.0.1:4840", "s1", 60_000.0)
+            encode_create_session_request(&req_hdr, "opc.tcp://127.0.0.1:4840", "s1", 60_000.0)
                 .unwrap();
         let mut create_cur = ByteCursor::new(&create_req);
+        let (decoded_hdr, decoded_endpoint) =
+            decode_create_session_endpoint_url(&mut create_cur).unwrap();
+        assert_eq!(decoded_hdr.request_handle, 12);
         assert_eq!(
-            RequestHeader::decode(&mut create_cur)
-                .unwrap()
-                .request_handle,
-            12
+            decoded_endpoint.as_deref(),
+            Some("opc.tcp://127.0.0.1:4840")
         );
-        assert_eq!(
-            create_cur.read_ua_string(64).unwrap().as_deref(),
-            Some("urn:ot-mcp-gate:client")
-        );
+
+        let mut create_with_discovery = ByteWriter::new();
+        req_hdr.encode(&mut create_with_discovery).unwrap();
+        create_with_discovery
+            .write_ua_string(Some("urn:c"))
+            .unwrap();
+        create_with_discovery
+            .write_ua_string(Some("urn:p"))
+            .unwrap();
+        create_with_discovery
+            .write_localized_text(&crate::opcua::codec::LocalizedText::null())
+            .unwrap();
+        create_with_discovery.write_u32(1);
+        create_with_discovery.write_ua_string(None).unwrap();
+        create_with_discovery.write_ua_string(None).unwrap();
+        create_with_discovery.write_i32(1);
+        create_with_discovery
+            .write_ua_string(Some("opc.tcp://127.0.0.1:4840/discovery"))
+            .unwrap();
+        create_with_discovery.write_ua_string(None).unwrap();
+        create_with_discovery
+            .write_ua_string(Some("opc.tcp://127.0.0.1:4840/session"))
+            .unwrap();
+        let (disc_hdr, disc_ep) = decode_create_session_endpoint_url(&mut ByteCursor::new(
+            create_with_discovery.as_slice(),
+        ))
+        .unwrap();
+        assert_eq!(disc_hdr.request_handle, 12);
+        assert_eq!(disc_ep.as_deref(), Some("opc.tcp://127.0.0.1:4840/session"));
 
         let create_resp = CreateSessionResponse {
             response_header: ResponseHeader::ok(13),

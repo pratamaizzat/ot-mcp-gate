@@ -16,10 +16,10 @@ use ot_mcp_gate_outbound::opcua::protocol::{
     NODE_OPEN_SECURE_CHANNEL_RESPONSE, NODE_READ_REQUEST, NODE_READ_RESPONSE,
     NODE_USERNAME_IDENTITY_TOKEN, NODE_WRITE_REQUEST, NODE_WRITE_RESPONSE,
     OpenSecureChannelResponse, PROTOCOL_VERSION, ResponseHeader, SymmetricHeader,
-    decode_activate_session_identity, decode_opn_prefix, decode_read_request,
-    decode_symmetric_prefix, decode_write_request, encode_activate_session_response,
-    encode_close_session_response, encode_opn_frame, encode_read_response, encode_symmetric_frame,
-    encode_write_response,
+    decode_activate_session_identity, decode_create_session_endpoint_url, decode_opn_prefix,
+    decode_read_request, decode_symmetric_prefix, decode_write_request,
+    encode_activate_session_response, encode_close_session_response, encode_err_frame,
+    encode_opn_frame, encode_read_response, encode_symmetric_frame, encode_write_response,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 
 const MOCK_CHANNEL_ID: u32 = 10;
 const MOCK_TOKEN_ID: u32 = 20;
+const BAD_TCP_ENDPOINT_URL_INVALID: StatusCode = StatusCode(0x8083_0000);
 
 #[derive(Clone)]
 struct MockServerConfig {
@@ -66,7 +67,16 @@ async fn serve_connection(mut stream: TcpStream, config: MockServerConfig) -> Re
     if hel_hdr.msg_type != MessageType::Hel {
         return Err("expected HEL".to_owned());
     }
-    let _hel = HelloMessage::decode_body(&hel_body).map_err(|e| e.to_string())?;
+    let hel = HelloMessage::decode_body(&hel_body).map_err(|e| e.to_string())?;
+    if !hel.endpoint_url.starts_with("opc.tcp://") {
+        let err_frame = encode_err_frame(
+            BAD_TCP_ENDPOINT_URL_INVALID,
+            Some("HELLO endpoint url is invalid"),
+        )
+        .map_err(|e| e.to_string())?;
+        let _sent = stream.write_all(&err_frame).await;
+        return Err(format!("invalid HEL endpoint_url: {}", hel.endpoint_url));
+    }
     let ack = AckMessage {
         protocol_version: PROTOCOL_VERSION,
         receive_buffer_size: DEFAULT_BUFFER_SIZE,
@@ -124,7 +134,8 @@ async fn serve_connection(mut stream: TcpStream, config: MockServerConfig) -> Re
         let (_msg_ch, _tok, seq, req_id, msg_service_id, offset) =
             decode_symmetric_prefix(&body).map_err(|e| e.to_string())?;
         let payload = &body[offset..];
-        let (resp_node_id, resp_body) = handle_service(msg_service_id, payload, &config)?;
+        let (resp_node_id, resp_body) =
+            handle_service(msg_service_id, payload, &config, &hel.endpoint_url)?;
         let resp_frame = encode_symmetric_frame(
             MessageType::Msg,
             SymmetricHeader {
@@ -152,12 +163,20 @@ fn handle_service(
     service_id: u32,
     payload: &[u8],
     config: &MockServerConfig,
+    expected_endpoint_url: &str,
 ) -> Result<(u32, Vec<u8>), String> {
     let mut cursor = ByteCursor::new(payload);
     match service_id {
         NODE_CREATE_SESSION_REQUEST => {
+            let (header, endpoint_url) =
+                decode_create_session_endpoint_url(&mut cursor).map_err(|e| e.to_string())?;
+            if endpoint_url.as_deref() != Some(expected_endpoint_url) {
+                return Err(format!(
+                    "CreateSessionRequest endpointUrl mismatch: got {endpoint_url:?}, expected {expected_endpoint_url}"
+                ));
+            }
             let resp = CreateSessionResponse {
-                response_header: ResponseHeader::ok(2),
+                response_header: ResponseHeader::ok(header.request_handle),
                 session_id: UaNodeId::numeric(1, 500),
                 authentication_token: UaNodeId::numeric(1, 600),
                 revised_session_timeout: 60_000.0,
@@ -521,5 +540,29 @@ mod tests {
             .unwrap_err();
         assert!(timeout_err.to_string().contains("timed out"));
         stall_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rewrites_opcua_scheme_and_accepts_opc_tcp_on_wire() {
+        let (opcua_uri, server) =
+            spawn_mock_server(MockServerConfig::new(sample_nodes(), None)).await;
+        let authority = opcua_uri.as_str().strip_prefix("opcua://").unwrap();
+        let connector = OpcuaConnector::default();
+
+        for endpoint_str in [
+            format!("opcua://{authority}"),
+            format!("opcua://{authority}/"),
+            format!("opc.tcp://{authority}"),
+            format!("opc.tcp://{authority}/opcua"),
+        ] {
+            let ep = EndpointUri::parse(&endpoint_str).unwrap();
+            let val = connector
+                .read(&ep, "ns=2;s=TankLevel", DataType::Float64)
+                .await
+                .unwrap();
+            assert_eq!(val, TagValue::float64(72.5).unwrap());
+        }
+
+        server.abort();
     }
 }

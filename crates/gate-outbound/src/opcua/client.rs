@@ -86,7 +86,7 @@ impl Default for OpcuaConfig {
     }
 }
 
-/// Parses an `opcua://` [`EndpointUri`] into `(host, port)`.
+/// Parses an `opc.tcp://` or `opcua://` [`EndpointUri`] into `(host, port)`.
 ///
 /// Supports IPv4, hostnames, bracketed IPv6 literals (such as `[::1]:4840`),
 /// and optional trailing paths (such as `/opcua`). Defaults the port to `4840`
@@ -94,18 +94,38 @@ impl Default for OpcuaConfig {
 ///
 /// # Errors
 ///
-/// Returns [`GateError::UnsupportedProtocol`] for non-`opcua` schemes, or
+/// Returns [`GateError::UnsupportedProtocol`] for non-OPC-UA schemes, or
 /// [`GateError::InvalidEndpointUri`] for malformed authorities or invalid ports.
 pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), GateError> {
+    parse_opcua_endpoint_parts(endpoint).map(|(host, port, _wire_url)| (host, port))
+}
+
+/// Normalizes an OPC-UA [`EndpointUri`] to the standard `opc.tcp://` wire URI.
+///
+/// Preserves the host, optional port, and optional path or trailing slash while
+/// rewriting `opcua://` to `opc.tcp://` for UA-TCP `HEL` and `CreateSession`.
+///
+/// # Errors
+///
+/// Returns [`GateError::UnsupportedProtocol`] for non-OPC-UA schemes, or
+/// [`GateError::InvalidEndpointUri`] for malformed authorities or invalid ports.
+pub fn opcua_wire_endpoint_url(endpoint: &EndpointUri) -> Result<String, GateError> {
+    parse_opcua_endpoint_parts(endpoint).map(|(_host, _port, wire_url)| wire_url)
+}
+
+fn parse_opcua_endpoint_parts(endpoint: &EndpointUri) -> Result<(String, u16, String), GateError> {
     if endpoint.scheme() != ProtocolScheme::Opcua {
         return Err(GateError::UnsupportedProtocol {
             scheme: endpoint.scheme().as_str().to_owned(),
         });
     }
     let raw = endpoint.as_str();
-    let Some(rest) = raw.strip_prefix("opcua://") else {
+    let Some(rest) = raw
+        .strip_prefix("opc.tcp://")
+        .or_else(|| raw.strip_prefix("opcua://"))
+    else {
         return Err(GateError::InvalidEndpointUri {
-            reason: format!("endpoint `{raw}` is missing `opcua://` prefix"),
+            reason: format!("endpoint `{raw}` is missing `opc.tcp://` or `opcua://` prefix"),
         });
     };
     let authority = match rest.split_once('/') {
@@ -113,6 +133,7 @@ pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), Gat
         None => rest,
     };
     validate_opcua_authority(raw, authority)?;
+    let wire_url = format!("opc.tcp://{rest}");
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
             return Err(GateError::InvalidEndpointUri {
@@ -134,7 +155,7 @@ pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), Gat
             };
             parse_port(raw, port_str)?
         };
-        return Ok((ipv6_host.to_owned(), port));
+        return Ok((ipv6_host.to_owned(), port, wire_url));
     }
     if let Some((host, port_str)) = authority.rsplit_once(':') {
         if host.is_empty() || host.contains(':') {
@@ -142,9 +163,9 @@ pub fn parse_opcua_endpoint(endpoint: &EndpointUri) -> Result<(String, u16), Gat
                 reason: format!("OPC-UA endpoint `{raw}` has a malformed host:port"),
             });
         }
-        return Ok((host.to_owned(), parse_port(raw, port_str)?));
+        return Ok((host.to_owned(), parse_port(raw, port_str)?, wire_url));
     }
-    Ok((authority.to_owned(), DEFAULT_OPCUA_PORT))
+    Ok((authority.to_owned(), DEFAULT_OPCUA_PORT, wire_url))
 }
 
 fn validate_opcua_authority(raw: &str, authority: &str) -> Result<(), GateError> {
@@ -260,12 +281,12 @@ impl OtConnector for OpcuaConnector {
         expected_type: DataType,
     ) -> BoxFuture<'a, Result<TagValue, GateError>> {
         Box::pin(async move {
-            let (host, port) = parse_opcua_endpoint(endpoint)?;
+            let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
             let node_id = UaNodeId::parse(node)?;
             let timeout = self.config.request_timeout;
             tokio::time::timeout(
                 timeout,
-                self.execute_read(&host, port, endpoint.as_str(), &node_id, expected_type),
+                self.execute_read(&host, port, &wire_url, &node_id, expected_type),
             )
             .await
             .map_err(|elapsed| {
@@ -284,12 +305,12 @@ impl OtConnector for OpcuaConnector {
         value: &'a TagValue,
     ) -> BoxFuture<'a, Result<(), GateError>> {
         Box::pin(async move {
-            let (host, port) = parse_opcua_endpoint(endpoint)?;
+            let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
             let node_id = UaNodeId::parse(node)?;
             let timeout = self.config.request_timeout;
             tokio::time::timeout(
                 timeout,
-                self.execute_write(&host, port, endpoint.as_str(), &node_id, value),
+                self.execute_write(&host, port, &wire_url, &node_id, value),
             )
             .await
             .map_err(|elapsed| {
@@ -634,50 +655,95 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<(FrameHeader, Vec<u8>)
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_OPCUA_PORT, OpcuaAuth, parse_opcua_endpoint};
+    use super::{DEFAULT_OPCUA_PORT, OpcuaAuth, opcua_wire_endpoint_url, parse_opcua_endpoint};
     use ot_mcp_gate_core::domain::error::GateError;
     use ot_mcp_gate_core::domain::policy::EndpointUri;
 
     #[test]
     fn parse_opcua_endpoint_variants_and_rejections() {
-        let with_port = EndpointUri::parse("opcua://127.0.0.1:4840").unwrap();
-        assert_eq!(
-            parse_opcua_endpoint(&with_port).unwrap(),
-            ("127.0.0.1".to_owned(), 4840)
-        );
-
-        let with_path = EndpointUri::parse("opcua://plc.local:4841/opcua").unwrap();
-        assert_eq!(
-            parse_opcua_endpoint(&with_path).unwrap(),
-            ("plc.local".to_owned(), 4841)
-        );
-
-        let default_port = EndpointUri::parse("opcua://plc.local").unwrap();
-        assert_eq!(
-            parse_opcua_endpoint(&default_port).unwrap(),
-            ("plc.local".to_owned(), DEFAULT_OPCUA_PORT)
-        );
-
-        let ipv6 = EndpointUri::parse("opcua://[::1]:4842/server").unwrap();
-        assert_eq!(
-            parse_opcua_endpoint(&ipv6).unwrap(),
-            ("::1".to_owned(), 4842)
-        );
-
-        let ipv6_default = EndpointUri::parse("opcua://[::1]").unwrap();
-        assert_eq!(
-            parse_opcua_endpoint(&ipv6_default).unwrap(),
-            ("::1".to_owned(), DEFAULT_OPCUA_PORT)
-        );
+        for (raw, expected_host, expected_port, expected_wire) in [
+            (
+                "opcua://127.0.0.1:4840",
+                "127.0.0.1",
+                4840,
+                "opc.tcp://127.0.0.1:4840",
+            ),
+            (
+                "opc.tcp://127.0.0.1:4840",
+                "127.0.0.1",
+                4840,
+                "opc.tcp://127.0.0.1:4840",
+            ),
+            (
+                "opcua://localhost:4840/",
+                "localhost",
+                4840,
+                "opc.tcp://localhost:4840/",
+            ),
+            (
+                "opcua://plc.local:4841/opcua",
+                "plc.local",
+                4841,
+                "opc.tcp://plc.local:4841/opcua",
+            ),
+            (
+                "opc.tcp://plc.local:4841/opcua",
+                "plc.local",
+                4841,
+                "opc.tcp://plc.local:4841/opcua",
+            ),
+            (
+                "opcua://plc.local",
+                "plc.local",
+                DEFAULT_OPCUA_PORT,
+                "opc.tcp://plc.local",
+            ),
+            (
+                "opc.tcp://plc.local",
+                "plc.local",
+                DEFAULT_OPCUA_PORT,
+                "opc.tcp://plc.local",
+            ),
+            (
+                "opcua://[::1]:4842/server",
+                "::1",
+                4842,
+                "opc.tcp://[::1]:4842/server",
+            ),
+            (
+                "opc.tcp://[::1]:4842/server",
+                "::1",
+                4842,
+                "opc.tcp://[::1]:4842/server",
+            ),
+            (
+                "opcua://[::1]",
+                "::1",
+                DEFAULT_OPCUA_PORT,
+                "opc.tcp://[::1]",
+            ),
+        ] {
+            let uri = EndpointUri::parse(raw).unwrap();
+            assert_eq!(
+                parse_opcua_endpoint(&uri).unwrap(),
+                (expected_host.to_owned(), expected_port)
+            );
+            assert_eq!(opcua_wire_endpoint_url(&uri).unwrap(), expected_wire);
+        }
 
         let wrong_scheme = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
         assert!(matches!(
             parse_opcua_endpoint(&wrong_scheme),
             Err(GateError::UnsupportedProtocol { .. })
         ));
+        assert!(matches!(
+            opcua_wire_endpoint_url(&wrong_scheme),
+            Err(GateError::UnsupportedProtocol { .. })
+        ));
 
         for bad in [
             "opcua://:4840",
+            "opc.tcp://:4840",
             "opcua://host:0",
             "opcua://host:abc",
             "opcua://user@host:4840",
@@ -685,10 +751,15 @@ mod tests {
             "opcua://[]",
             "opcua://::1:4840",
             "opcua:///onlypath",
+            "opc.tcp:///onlypath",
         ] {
             let uri = EndpointUri::parse(bad).unwrap();
             assert!(matches!(
                 parse_opcua_endpoint(&uri),
+                Err(GateError::InvalidEndpointUri { .. })
+            ));
+            assert!(matches!(
+                opcua_wire_endpoint_url(&uri),
                 Err(GateError::InvalidEndpointUri { .. })
             ));
         }
@@ -765,7 +836,7 @@ mod tests {
             let bad = crate::opcua::protocol::encode_frame(super::MessageType::Msg, &[]).unwrap();
             hel_s.write_all(&bad).await.unwrap();
         });
-        let hel_err = super::handshake_hel_ack(&mut hel_c, "opcua://127.0.0.1:4840")
+        let hel_err = super::handshake_hel_ack(&mut hel_c, "opc.tcp://127.0.0.1:4840")
             .await
             .unwrap_err();
         assert!(hel_err.to_string().contains("expected UA-TCP ACK frame"));
@@ -950,20 +1021,21 @@ mod tests {
         stream.write_all(&frame).await.unwrap();
     }
 
-    async fn mock_serve_handshake_and_session(stream: &mut tokio::net::TcpStream) {
-        use super::super::codec::UaNodeId;
+    async fn mock_serve_hel_and_opn(stream: &mut tokio::net::TcpStream) -> String {
         use super::super::protocol::{
-            AckMessage, CreateSessionResponse, HelloMessage, NODE_ACTIVATE_SESSION_REQUEST,
-            NODE_ACTIVATE_SESSION_RESPONSE, NODE_CREATE_SESSION_REQUEST,
-            NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
+            AckMessage, HelloMessage, NODE_OPEN_SECURE_CHANNEL_REQUEST,
             NODE_OPEN_SECURE_CHANNEL_RESPONSE, OpenSecureChannelResponse, ResponseHeader,
-            decode_activate_session_identity, encode_activate_session_response,
         };
         use tokio::io::AsyncWriteExt;
 
         let (hel_hdr, hel_body) = read_frame_timed(stream).await;
         assert_eq!(hel_hdr.msg_type, super::MessageType::Hel);
-        let _hel = HelloMessage::decode_body(&hel_body).unwrap();
+        let hel = HelloMessage::decode_body(&hel_body).unwrap();
+        assert!(
+            hel.endpoint_url.starts_with("opc.tcp://"),
+            "HEL endpoint_url must use opc.tcp://, got {}",
+            hel.endpoint_url
+        );
         let ack = AckMessage {
             protocol_version: 0,
             receive_buffer_size: 65_536,
@@ -997,14 +1069,32 @@ mod tests {
             )
             .await
             .unwrap();
+        hel.endpoint_url
+    }
+
+    async fn mock_serve_handshake_and_session(stream: &mut tokio::net::TcpStream) {
+        use super::super::codec::UaNodeId;
+        use super::super::protocol::{
+            CreateSessionResponse, NODE_ACTIVATE_SESSION_REQUEST, NODE_ACTIVATE_SESSION_RESPONSE,
+            NODE_CREATE_SESSION_REQUEST, NODE_CREATE_SESSION_RESPONSE, ResponseHeader,
+            decode_activate_session_identity, encode_activate_session_response,
+        };
+
+        let hel_endpoint_url = mock_serve_hel_and_opn(stream).await;
 
         let (_, cs_body) = read_frame_timed(stream).await;
-        let (cs_ch, cs_tok, cs_seq_num, cs_req_id, cs_svc, _) =
+        let (cs_ch, cs_tok, cs_seq_num, cs_req_id, cs_svc, cs_off) =
             super::decode_symmetric_prefix(&cs_body).unwrap();
         assert_eq!(
             (cs_ch, cs_tok, cs_svc),
             (77, 88, NODE_CREATE_SESSION_REQUEST)
         );
+        let (_cs_hdr, cs_endpoint_url) =
+            super::super::protocol::decode_create_session_endpoint_url(
+                &mut super::ByteCursor::new(&cs_body[cs_off..]),
+            )
+            .unwrap();
+        assert_eq!(cs_endpoint_url.as_deref(), Some(hel_endpoint_url.as_str()));
         let cs_resp = CreateSessionResponse {
             response_header: ResponseHeader::ok(2),
             session_id: UaNodeId::numeric(1, 10),
