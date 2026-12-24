@@ -663,12 +663,12 @@ impl ByteWriter {
                 namespace,
                 identifier,
             } => {
-                if *namespace == 0 {
-                    if let Ok(id_u8) = u8::try_from(*identifier) {
-                        self.write_u8(NODE_ID_TWO_BYTE);
-                        self.write_u8(id_u8);
-                        return Ok(());
-                    }
+                if *namespace == 0
+                    && let Ok(id_u8) = u8::try_from(*identifier)
+                {
+                    self.write_u8(NODE_ID_TWO_BYTE);
+                    self.write_u8(id_u8);
+                    return Ok(());
                 }
                 if let (Ok(ns_u8), Ok(id_u16)) =
                     (u8::try_from(*namespace), u16::try_from(*identifier))
@@ -1108,17 +1108,14 @@ fn b64_char(idx: u8) -> char {
 
 fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
-        let [b0, b1, b2] = *chunk else {
-            continue;
-        };
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
         out.push(b64_char(b0 >> 2));
         out.push(b64_char(((b0 & 0x03) << 4).saturating_add(b1 >> 4)));
         out.push(b64_char(((b1 & 0x0F) << 2).saturating_add(b2 >> 6)));
         out.push(b64_char(b2 & 0x3F));
     }
-    match *chunks.remainder() {
+    match *remainder {
         [b0] => {
             out.push(b64_char(b0 >> 2));
             out.push(b64_char((b0 & 0x03) << 4));
@@ -1158,10 +1155,7 @@ fn decode_base64(raw: &str, text: &str) -> Result<Vec<u8>, GateError> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3));
     let mut saw_padding = false;
-    for chunk in bytes.chunks_exact(4) {
-        let [c0, c1, c2, c3] = *chunk else {
-            continue;
-        };
+    for &[c0, c1, c2, c3] in bytes.as_chunks::<4>().0 {
         if saw_padding {
             return Err(codec_err(format!(
                 "OPC-UA NodeId `{raw}` has non-trailing base64 padding"

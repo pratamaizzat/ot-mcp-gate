@@ -1,7 +1,7 @@
 //! Command-line interface definitions for the `ot-mcp-gate` composition root.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
@@ -24,6 +24,9 @@ pub(crate) const DEFAULT_MCP_BIND: &str = "127.0.0.1:8788";
 /// Default HITL write approval timeout in seconds.
 pub(crate) const DEFAULT_HITL_TIMEOUT_SECS: u64 = 120;
 
+/// Default output directory for `ot-mcp-gate pki init`.
+pub(crate) const DEFAULT_PKI_OUT_DIR: &str = "./certs/client";
+
 /// Safety disclaimer displayed in CLI help text.
 pub(crate) const NON_SIS_DISCLAIMER: &str = "Safety Notice (Non-SIS / Non-SIL): ot-mcp-gate is a software OT/IT DMZ defense-in-depth proxy only. It is not a Safety Instrumented System (SIS) and must never replace PLC/DCS hardware interlocks, emergency stops, or SIL-rated safety controls.";
 
@@ -32,6 +35,10 @@ pub(crate) const NON_SIS_DISCLAIMER: &str = "Safety Notice (Non-SIS / Non-SIL): 
 pub(crate) struct RunArgs {
     /// Path to the fail-closed ISA-95 allowlist policy YAML file.
     pub(crate) policy: PathBuf,
+    /// Optional path to host-only OT connection profiles YAML file.
+    pub(crate) connections: Option<PathBuf>,
+    /// Optional root directory containing OT TLS/PKI certificates and keys.
+    pub(crate) certs_dir: Option<PathBuf>,
     /// Path to the append-only SHA-256 hash-chained JSONL audit log.
     pub(crate) audit_log: PathBuf,
     /// Listen address for the embedded operator Web UI.
@@ -52,6 +59,8 @@ impl fmt::Debug for RunArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunArgs")
             .field("policy", &self.policy)
+            .field("connections", &self.connections)
+            .field("certs_dir", &self.certs_dir)
             .field("audit_log", &self.audit_log)
             .field("ui_bind", &self.ui_bind)
             .field("mcp_bind", &self.mcp_bind)
@@ -116,6 +125,10 @@ pub(crate) struct InitArgs {
 pub(crate) struct ValidateArgs {
     /// Path to the policy YAML file to parse and validate.
     pub(crate) policy: PathBuf,
+    /// Optional path to host-only OT connection profiles YAML file.
+    pub(crate) connections: Option<PathBuf>,
+    /// Optional root directory containing OT TLS/PKI certificates and keys.
+    pub(crate) certs_dir: Option<PathBuf>,
 }
 
 /// Arguments accepted by `ot-mcp-gate audit verify`.
@@ -136,6 +149,49 @@ pub(crate) enum ServiceSubcommand {
     Status,
 }
 
+/// Arguments accepted by `ot-mcp-gate pki init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PkiInitArgs {
+    /// Directory where generated certificate, CSR, and key files are written.
+    pub(crate) out_dir: PathBuf,
+    /// Filename stem used for output artifacts (`<name>.der`, `<name>.pem`, `<name>.key`).
+    pub(crate) name: String,
+    /// X.509 Subject Common Name (`CN`).
+    pub(crate) common_name: String,
+    /// X.509 Subject Organization (`O`).
+    pub(crate) organization: String,
+    /// OPC-UA `ApplicationUri` stored in `SubjectAltName` (`URI`).
+    pub(crate) app_uri: String,
+    /// DNS names included in `SubjectAltName` (`DNS`).
+    pub(crate) dns_names: Vec<String>,
+    /// IP addresses included in `SubjectAltName` (`IP`).
+    pub(crate) ip_addrs: Vec<IpAddr>,
+    /// RSA key modulus size in bits (`2048`, `3072`, or `4096`).
+    pub(crate) key_bits: u32,
+    /// Certificate lifetime in days (`1..=3650`).
+    pub(crate) validity_days: u32,
+    /// Generate a PKCS#10 CSR and private key instead of a self-signed certificate.
+    pub(crate) csr: bool,
+    /// Overwrite existing files at target paths if present.
+    pub(crate) force: bool,
+}
+
+/// Arguments accepted by `ot-mcp-gate pki inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PkiInspectArgs {
+    /// Path to a PEM or DER X.509 certificate file to inspect.
+    pub(crate) cert: PathBuf,
+}
+
+/// Supported subcommands under `ot-mcp-gate pki`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PkiSubcommand {
+    /// Generate a self-signed OPC-UA/mTLS keypair or PKCS#10 CSR.
+    Init(PkiInitArgs),
+    /// Inspect an X.509 certificate and print thumbprints and SAN entries.
+    Inspect(PkiInspectArgs),
+}
+
 /// Normalized action resolved from bare or subcommand invocation.
 #[derive(Debug)]
 pub(crate) enum CliAction {
@@ -144,6 +200,7 @@ pub(crate) enum CliAction {
     Init(InitArgs),
     Validate(ValidateArgs),
     AuditVerify(AuditVerifyArgs),
+    Pki(PkiSubcommand),
     Service(ServiceSubcommand),
 }
 
@@ -194,6 +251,22 @@ pub(crate) fn build_cli() -> Command {
                         .value_parser(value_parser!(PathBuf))
                         .required(true)
                         .help("Path to the policy YAML file to parse and validate"),
+                )
+                .arg(
+                    Arg::new("connections")
+                        .long("connections")
+                        .value_name("PATH")
+                        .env("OT_MCP_GATE_CONNECTIONS")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Path to host-only OT connection profiles YAML file"),
+                )
+                .arg(
+                    Arg::new("certs-dir")
+                        .long("certs-dir")
+                        .value_name("PATH")
+                        .env("OT_MCP_GATE_CERTS_DIR")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Directory containing OT TLS/PKI certificates and keys"),
                 ),
         )
         .subcommand(
@@ -225,6 +298,108 @@ pub(crate) fn build_cli() -> Command {
                         .about("Query current OS service installation and runtime status"),
                 ),
         )
+        .subcommand(build_pki_command())
+}
+
+fn build_pki_command() -> Command {
+    Command::new("pki")
+        .about("Generate and inspect pure-Rust X.509 application certificates and CSRs")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("init")
+                .about("Generate an OPC-UA/mTLS RSA keypair with self-signed cert or PKCS#10 CSR")
+                .arg(
+                    Arg::new("out-dir")
+                        .long("out-dir")
+                        .value_name("DIR")
+                        .value_parser(value_parser!(PathBuf))
+                        .default_value(DEFAULT_PKI_OUT_DIR)
+                        .help("Output directory for generated PKI files"),
+                )
+                .arg(
+                    Arg::new("name")
+                        .long("name")
+                        .value_name("STEM")
+                        .default_value("gate")
+                        .help("Filename stem for generated artifacts"),
+                )
+                .arg(
+                    Arg::new("common-name")
+                        .long("common-name")
+                        .value_name("CN")
+                        .default_value("ot-mcp-gate")
+                        .help("X.509 Subject Common Name (CN)"),
+                )
+                .arg(
+                    Arg::new("org")
+                        .long("org")
+                        .value_name("O")
+                        .default_value("OT-MCP-Gate")
+                        .help("X.509 Subject Organization (O)"),
+                )
+                .arg(
+                    Arg::new("app-uri")
+                        .long("app-uri")
+                        .value_name("URI")
+                        .default_value("urn:ot-mcp-gate:client")
+                        .help("OPC-UA ApplicationUri for SubjectAltName"),
+                )
+                .arg(
+                    Arg::new("dns")
+                        .long("dns")
+                        .value_name("HOST")
+                        .action(ArgAction::Append)
+                        .help("DNS hostname for SubjectAltName (repeatable)"),
+                )
+                .arg(
+                    Arg::new("ip")
+                        .long("ip")
+                        .value_name("ADDR")
+                        .value_parser(value_parser!(IpAddr))
+                        .action(ArgAction::Append)
+                        .help("IP address for SubjectAltName (repeatable)"),
+                )
+                .arg(
+                    Arg::new("key-bits")
+                        .long("key-bits")
+                        .value_name("BITS")
+                        .value_parser(value_parser!(u32))
+                        .default_value("2048")
+                        .help("RSA key modulus size (2048, 3072, or 4096)"),
+                )
+                .arg(
+                    Arg::new("validity-days")
+                        .long("validity-days")
+                        .value_name("DAYS")
+                        .value_parser(value_parser!(u32))
+                        .default_value("365")
+                        .help("Validity period in days for self-signed certificates"),
+                )
+                .arg(
+                    Arg::new("csr")
+                        .long("csr")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit a PKCS#10 CSR (.csr.pem) and key instead of self-signing"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Overwrite existing output files if present"),
+                ),
+        )
+        .subcommand(
+            Command::new("inspect")
+                .about("Inspect a PEM or DER certificate and print SHA-1/SHA-256 thumbprints")
+                .arg(
+                    Arg::new("cert")
+                        .long("cert")
+                        .value_name("PATH")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true)
+                        .help("Path to the X.509 certificate file (DER or PEM)"),
+                ),
+        )
 }
 
 /// Parses process arguments and normalizes bare invocation to `CliAction::Run`.
@@ -235,15 +410,32 @@ pub(crate) fn parse_cli() -> CliAction {
 }
 
 fn add_run_args(cmd: Command) -> Command {
-    let with_policy = cmd.arg(
-        Arg::new("policy")
-            .long("policy")
-            .value_name("PATH")
-            .env("OT_MCP_GATE_POLICY")
-            .value_parser(value_parser!(PathBuf))
-            .default_value(DEFAULT_POLICY_PATH)
-            .help("Path to the fail-closed ISA-95 allowlist policy YAML file"),
-    );
+    let with_policy = cmd
+        .arg(
+            Arg::new("policy")
+                .long("policy")
+                .value_name("PATH")
+                .env("OT_MCP_GATE_POLICY")
+                .value_parser(value_parser!(PathBuf))
+                .default_value(DEFAULT_POLICY_PATH)
+                .help("Path to the fail-closed ISA-95 allowlist policy YAML file"),
+        )
+        .arg(
+            Arg::new("connections")
+                .long("connections")
+                .value_name("PATH")
+                .env("OT_MCP_GATE_CONNECTIONS")
+                .value_parser(value_parser!(PathBuf))
+                .help("Path to host-only OT connection profiles YAML file"),
+        )
+        .arg(
+            Arg::new("certs-dir")
+                .long("certs-dir")
+                .value_name("PATH")
+                .env("OT_MCP_GATE_CERTS_DIR")
+                .value_parser(value_parser!(PathBuf))
+                .help("Directory containing OT TLS/PKI certificates and keys"),
+        );
     add_common_server_args(with_policy, DEFAULT_AUDIT_LOG_PATH)
 }
 
@@ -319,6 +511,8 @@ fn action_from_matches(matches: &ArgMatches) -> CliAction {
                 .get_one::<PathBuf>("policy")
                 .cloned()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_POLICY_PATH)),
+            connections: sub.get_one::<PathBuf>("connections").cloned(),
+            certs_dir: sub.get_one::<PathBuf>("certs-dir").cloned(),
         }),
         Some(("audit", sub)) => match sub.subcommand() {
             Some(("verify", verify)) => CliAction::AuditVerify(AuditVerifyArgs {
@@ -336,7 +530,51 @@ fn action_from_matches(matches: &ArgMatches) -> CliAction {
             Some(("uninstall", _)) => CliAction::Service(ServiceSubcommand::Uninstall),
             _ => CliAction::Service(ServiceSubcommand::Status),
         },
+        Some(("pki", sub)) => CliAction::Pki(extract_pki_subcommand(sub)),
         None | Some((_, _)) => CliAction::Run(extract_run_args(matches)),
+    }
+}
+
+fn extract_pki_subcommand(matches: &ArgMatches) -> PkiSubcommand {
+    match matches.subcommand() {
+        Some(("inspect", sub)) => PkiSubcommand::Inspect(PkiInspectArgs {
+            cert: sub.get_one::<PathBuf>("cert").cloned().unwrap_or_default(),
+        }),
+        Some(("init", sub)) => PkiSubcommand::Init(PkiInitArgs {
+            out_dir: sub
+                .get_one::<PathBuf>("out-dir")
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_PKI_OUT_DIR)),
+            name: sub
+                .get_one::<String>("name")
+                .cloned()
+                .unwrap_or_else(|| "gate".to_owned()),
+            common_name: sub
+                .get_one::<String>("common-name")
+                .cloned()
+                .unwrap_or_else(|| "ot-mcp-gate".to_owned()),
+            organization: sub
+                .get_one::<String>("org")
+                .cloned()
+                .unwrap_or_else(|| "OT-MCP-Gate".to_owned()),
+            app_uri: sub
+                .get_one::<String>("app-uri")
+                .cloned()
+                .unwrap_or_else(|| "urn:ot-mcp-gate:client".to_owned()),
+            dns_names: sub
+                .get_many::<String>("dns")
+                .map_or_default(|vals| vals.cloned().collect()),
+            ip_addrs: sub
+                .get_many::<IpAddr>("ip")
+                .map_or_default(|vals| vals.copied().collect()),
+            key_bits: sub.get_one::<u32>("key-bits").copied().unwrap_or(2048),
+            validity_days: sub.get_one::<u32>("validity-days").copied().unwrap_or(365),
+            csr: sub.get_flag("csr"),
+            force: sub.get_flag("force"),
+        }),
+        _ => PkiSubcommand::Inspect(PkiInspectArgs {
+            cert: PathBuf::new(),
+        }),
     }
 }
 
@@ -348,6 +586,8 @@ fn extract_run_args(matches: &ArgMatches) -> RunArgs {
             .get_one::<PathBuf>("policy")
             .cloned()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_POLICY_PATH)),
+        connections: matches.get_one::<PathBuf>("connections").cloned(),
+        certs_dir: matches.get_one::<PathBuf>("certs-dir").cloned(),
         audit_log: matches
             .get_one::<PathBuf>("audit-log")
             .cloned()
@@ -502,7 +742,7 @@ mod tests {
 
         let validate = parse_action(&["ot-mcp-gate", "validate", "--policy", "p.yaml"]);
         assert!(
-            matches!(validate, CliAction::Validate(a) if a.policy == std::path::Path::new("p.yaml"))
+            matches!(validate, CliAction::Validate(a) if a.policy == std::path::Path::new("p.yaml") && a.connections.is_none())
         );
 
         let verify = parse_action(&["ot-mcp-gate", "audit", "verify", "--audit-log", "a.jsonl"]);
@@ -521,6 +761,47 @@ mod tests {
         assert!(matches!(
             parse_action(&["ot-mcp-gate", "service", "status"]),
             CliAction::Service(ServiceSubcommand::Status)
+        ));
+
+        let pki_init = parse_action(&[
+            "ot-mcp-gate",
+            "pki",
+            "init",
+            "--out-dir",
+            "/tmp/pki",
+            "--name",
+            "custom",
+            "--dns",
+            "gate.ot.local",
+            "--ip",
+            "10.20.0.5",
+            "--key-bits",
+            "3072",
+            "--validity-days",
+            "730",
+            "--csr",
+            "--force",
+        ]);
+        let CliAction::Pki(crate::cli::PkiSubcommand::Init(pki_args)) = pki_init else {
+            panic!("expected pki init");
+        };
+        assert_eq!(pki_args.out_dir, PathBuf::from("/tmp/pki"));
+        assert_eq!(pki_args.name, "custom");
+        assert_eq!(pki_args.dns_names, vec!["gate.ot.local".to_owned()]);
+        assert_eq!(
+            pki_args.ip_addrs,
+            vec!["10.20.0.5".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(pki_args.key_bits, 3072);
+        assert_eq!(pki_args.validity_days, 730);
+        assert!(pki_args.csr);
+        assert!(pki_args.force);
+
+        let pki_inspect = parse_action(&["ot-mcp-gate", "pki", "inspect", "--cert", "gate.der"]);
+        assert!(matches!(
+            pki_inspect,
+            CliAction::Pki(crate::cli::PkiSubcommand::Inspect(a))
+                if a.cert == std::path::Path::new("gate.der")
         ));
     }
 

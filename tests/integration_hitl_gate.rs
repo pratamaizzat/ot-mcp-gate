@@ -208,6 +208,7 @@ fn setup() -> Harness {
     let asset = AssetPolicy {
         path: Isa95Path::parse("acme/plant1").unwrap(),
         endpoint: EndpointUri::parse("sim://plant1").unwrap(),
+        connection: ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::default(),
         max_polls_per_second: 10,
         burst: 10,
         failure_threshold: 1,

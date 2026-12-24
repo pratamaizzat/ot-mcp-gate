@@ -229,14 +229,14 @@ fn json_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     ));
-    if let Some(id) = session_id {
-        if let Ok(header_val) = HeaderValue::from_str(id) {
-            drop(
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static(MCP_SESSION_HEADER), header_val),
-            );
-        }
+    if let Some(id) = session_id
+        && let Ok(header_val) = HeaderValue::from_str(id)
+    {
+        drop(
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(MCP_SESSION_HEADER), header_val),
+        );
     }
     response
 }

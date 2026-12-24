@@ -262,14 +262,14 @@ fn extract_client_id(params: Option<Value>) -> Result<String, String> {
 }
 
 fn handle_tools_list(id: Value, params: Option<Value>) -> DispatchOutcome {
-    if let Some(val) = params {
-        if !val.is_object() {
-            return simple_outcome(error_response(
-                id,
-                ERR_INVALID_PARAMS,
-                "tools/list params must be an object",
-            ));
-        }
+    if let Some(val) = params
+        && !val.is_object()
+    {
+        return simple_outcome(error_response(
+            id,
+            ERR_INVALID_PARAMS,
+            "tools/list params must be an object",
+        ));
     }
     simple_outcome(success_response(
         id,

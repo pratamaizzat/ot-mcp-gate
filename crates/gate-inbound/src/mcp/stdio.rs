@@ -61,10 +61,10 @@ where
             Ok(message) => {
                 let outcome =
                     dispatch_message(message, Arc::clone(&gate), server_version, &client_id).await;
-                if outcome.is_initialize {
-                    if let Some(new_client_id) = outcome.initialized_client_id {
-                        client_id = new_client_id;
-                    }
+                if outcome.is_initialize
+                    && let Some(new_client_id) = outcome.initialized_client_id
+                {
+                    client_id = new_client_id;
                 }
                 outcome.response
             }

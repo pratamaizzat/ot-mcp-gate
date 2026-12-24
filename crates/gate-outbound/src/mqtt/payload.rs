@@ -85,10 +85,10 @@ fn decode_float64(text: &str) -> Result<TagValue, GateError> {
 }
 
 fn decode_string(text: &str) -> TagValue {
-    if text.trim_start().starts_with('"') {
-        if let Ok(Value::String(parsed)) = serde_json::from_str::<Value>(text) {
-            return TagValue::String(parsed);
-        }
+    if text.trim_start().starts_with('"')
+        && let Ok(Value::String(parsed)) = serde_json::from_str::<Value>(text)
+    {
+        return TagValue::String(parsed);
     }
     TagValue::String(text.to_owned())
 }

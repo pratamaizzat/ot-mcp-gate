@@ -52,15 +52,15 @@ fn valid_segment_strategy() -> impl Strategy<Value = String> {
         1..=MAX_SEGMENT_LEN,
     )
     .prop_filter_map("edge must be lower alnum", |mut bytes| {
-        if let Some(first) = bytes.first_mut() {
-            if *first == b'-' || *first == b'_' {
-                *first = b'a';
-            }
+        if let Some(first) = bytes.first_mut()
+            && (*first == b'-' || *first == b'_')
+        {
+            *first = b'a';
         }
-        if let Some(last) = bytes.last_mut() {
-            if *last == b'-' || *last == b'_' {
-                *last = b'0';
-            }
+        if let Some(last) = bytes.last_mut()
+            && (*last == b'-' || *last == b'_')
+        {
+            *last = b'0';
         }
         String::from_utf8(bytes).ok()
     })

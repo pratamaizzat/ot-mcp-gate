@@ -212,6 +212,7 @@ assets:
           max_string_len: 8
   - path: acme/plant-a
     endpoint: modbus://127.0.0.1:502/1
+    allow_insecure_plaintext: true
     max_polls_per_second: 2
     tags:
       - name: sp_temp
@@ -326,6 +327,7 @@ assets:
             AssetPolicy {
                 path,
                 endpoint: EndpointUri::parse("sim://p1").unwrap(),
+                connection: ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::default(),
                 max_polls_per_second: 5,
                 burst: 5,
                 failure_threshold: 3,
@@ -402,5 +404,21 @@ assets:
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rejects_unconfigured_plaintext_and_inline_secrets_in_policy_yaml() {
+        for bad in [
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://plc:4840\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: mqtt://broker:1883\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: modbus://127.0.0.1:502/1\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: mqtts://broker:8883\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://plc:4840\n    connection_profile: p1\n    password: secret\n    max_polls_per_second: 1\n    tags: []\n",
+        ] {
+            assert!(
+                matches!(parse_policy_yaml(bad), Err(GateError::PolicyInvalid { .. })),
+                "expected PolicyInvalid for:\n{bad}"
+            );
+        }
     }
 }

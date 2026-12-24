@@ -67,6 +67,8 @@ pub enum ProtocolScheme {
     Sim,
     /// Modbus TCP (`modbus://`).
     Modbus,
+    /// Modbus/TCP Security over TLS (`modbuss://` or `modbus+tls://`).
+    Modbuss,
     /// Plain MQTT UNS (`mqtt://`).
     Mqtt,
     /// TLS-encrypted MQTT UNS (`mqtts://`).
@@ -85,6 +87,7 @@ impl ProtocolScheme {
         match raw {
             "sim" => Ok(Self::Sim),
             "modbus" => Ok(Self::Modbus),
+            "modbuss" | "modbus+tls" => Ok(Self::Modbuss),
             "mqtt" => Ok(Self::Mqtt),
             "mqtts" => Ok(Self::Mqtts),
             "opcua" | "opc.tcp" => Ok(Self::Opcua),
@@ -100,6 +103,7 @@ impl ProtocolScheme {
         match self {
             Self::Sim => "sim",
             Self::Modbus => "modbus",
+            Self::Modbuss => "modbuss",
             Self::Mqtt => "mqtt",
             Self::Mqtts => "mqtts",
             Self::Opcua => "opcua",
@@ -241,6 +245,88 @@ impl TagPolicy {
     }
 }
 
+/// Validated logical connection profile identifier referenced by an [`AssetPolicy`].
+///
+/// Identifiers must be `1..=64` lowercase ASCII characters (`a-z`, `0-9`, `-`, `_`)
+/// starting and ending with an ASCII alphanumeric character.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConnectionProfileName(String);
+
+impl ConnectionProfileName {
+    /// Parses and validates a connection profile identifier strictly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] when the identifier is empty,
+    /// exceeds 64 bytes, or contains invalid characters.
+    pub fn parse(raw: &str) -> Result<Self, GateError> {
+        const MAX_LEN: usize = 64;
+        if raw.is_empty() || raw.len() > MAX_LEN {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("connection_profile `{raw}` must be 1..={MAX_LEN} ASCII bytes"),
+            });
+        }
+        let bytes = raw.as_bytes();
+        let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let valid_inner = |b: u8| valid_edge(b) || b == b'-' || b == b'_';
+        if !bytes.first().copied().is_some_and(valid_edge)
+            || !bytes.last().copied().is_some_and(valid_edge)
+            || !bytes.iter().copied().all(valid_inner)
+        {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "connection_profile `{raw}` must use lowercase [a-z0-9_-] and start/end with [a-z0-9]"
+                ),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the validated profile name slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ConnectionProfileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Fail-closed outbound transport security reference declared on an [`AssetPolicy`].
+///
+/// Secrets and certificate paths are intentionally absent from this policy model so
+/// operator-editable policy YAML remains free of credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetConnectionPolicy {
+    /// Logical host-side connection profile name resolved by the composition root.
+    pub profile: Option<ConnectionProfileName>,
+    /// Explicit acknowledgment required when permitting unprofiled plaintext OT protocols.
+    pub allow_insecure_plaintext: bool,
+}
+
+impl AssetConnectionPolicy {
+    /// Constructs a connection policy referencing a host-side connection profile.
+    #[must_use]
+    pub const fn profile(name: ConnectionProfileName) -> Self {
+        Self {
+            profile: Some(name),
+            allow_insecure_plaintext: false,
+        }
+    }
+
+    /// Constructs a connection policy explicitly opting into unprofiled plaintext transport.
+    #[must_use]
+    pub const fn insecure_plaintext() -> Self {
+        Self {
+            profile: None,
+            allow_insecure_plaintext: true,
+        }
+    }
+}
+
 /// Policy configuration for a single allowlisted ISA-95 asset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssetPolicy {
@@ -248,6 +334,8 @@ pub struct AssetPolicy {
     pub path: Isa95Path,
     /// Validated OT connector endpoint URI.
     pub endpoint: EndpointUri,
+    /// Outbound connection security profile reference or explicit plaintext opt-in.
+    pub connection: AssetConnectionPolicy,
     /// Maximum steady-state PLC poll rate per second (must be `> 0`).
     pub max_polls_per_second: u32,
     /// Token-bucket burst capacity (defaults to `max_polls_per_second.max(1)`).
@@ -277,6 +365,36 @@ impl AssetPolicy {
         coalesce_window_ms: u64,
         tag_list: Vec<TagPolicy>,
     ) -> Result<Self, GateError> {
+        Self::from_tags_with_connection(
+            path,
+            endpoint,
+            AssetConnectionPolicy::default(),
+            max_polls_per_second,
+            burst,
+            coalesce_window_ms,
+            tag_list,
+        )
+    }
+
+    /// Builds a validated [`AssetPolicy`] with explicit [`AssetConnectionPolicy`] settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::PolicyInvalid`] on duplicate tag names or invalid
+    /// asset, connection, or tag parameters.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors from_tags with explicit AssetConnectionPolicy without duplicating validation"
+    )]
+    pub fn from_tags_with_connection(
+        path: Isa95Path,
+        endpoint: EndpointUri,
+        connection: AssetConnectionPolicy,
+        max_polls_per_second: u32,
+        burst: Option<u32>,
+        coalesce_window_ms: u64,
+        tag_list: Vec<TagPolicy>,
+    ) -> Result<Self, GateError> {
         let mut tags = BTreeMap::new();
         for tag in tag_list {
             tag.validate()?;
@@ -290,6 +408,7 @@ impl AssetPolicy {
         let policy = Self {
             path,
             endpoint,
+            connection,
             max_polls_per_second,
             burst: burst.unwrap_or_else(|| max_polls_per_second.max(1)),
             failure_threshold: DEFAULT_FAILURE_THRESHOLD,
@@ -333,8 +452,61 @@ impl AssetPolicy {
                 reason: format!("asset `{}` cooldown_duration must be non-zero", self.path),
             });
         }
+        self.validate_connection()?;
         for tag in self.tags.values() {
             tag.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_connection(&self) -> Result<(), GateError> {
+        match self.endpoint.scheme() {
+            ProtocolScheme::Sim => {
+                if self.connection.profile.is_some() {
+                    return Err(GateError::PolicyInvalid {
+                        reason: format!(
+                            "sim:// asset `{}` must not declare connection_profile",
+                            self.path
+                        ),
+                    });
+                }
+            }
+            ProtocolScheme::Opcua | ProtocolScheme::Mqtt | ProtocolScheme::Modbus => {
+                if self.connection.profile.is_none() && !self.connection.allow_insecure_plaintext {
+                    return Err(GateError::PolicyInvalid {
+                        reason: format!(
+                            "asset `{}` ({}) requires connection_profile or explicit allow_insecure_plaintext: true",
+                            self.path, self.endpoint
+                        ),
+                    });
+                }
+                if self.connection.profile.is_some() && self.connection.allow_insecure_plaintext {
+                    return Err(GateError::PolicyInvalid {
+                        reason: format!(
+                            "asset `{}` cannot combine connection_profile with allow_insecure_plaintext: true",
+                            self.path
+                        ),
+                    });
+                }
+            }
+            ProtocolScheme::Mqtts | ProtocolScheme::Modbuss => {
+                if self.connection.profile.is_none() {
+                    return Err(GateError::PolicyInvalid {
+                        reason: format!(
+                            "TLS asset `{}` ({}) requires connection_profile",
+                            self.path, self.endpoint
+                        ),
+                    });
+                }
+                if self.connection.allow_insecure_plaintext {
+                    return Err(GateError::PolicyInvalid {
+                        reason: format!(
+                            "TLS asset `{}` ({}) must not set allow_insecure_plaintext: true",
+                            self.path, self.endpoint
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -513,6 +685,10 @@ pub struct AssetHealth {
     pub scheme: ProtocolScheme,
     /// Endpoint URI string.
     pub endpoint: EndpointUri,
+    /// Optional host-side connection profile name configured for this asset.
+    pub connection_profile: Option<ConnectionProfileName>,
+    /// Whether this asset explicitly opted into unprofiled plaintext transport.
+    pub allow_insecure_plaintext: bool,
     /// Maximum steady-state PLC polls per second.
     pub max_polls_per_second: u32,
     /// Token-bucket burst capacity.
@@ -538,6 +714,10 @@ pub struct AssetSummary {
     pub scheme: ProtocolScheme,
     /// Endpoint URI string.
     pub endpoint: EndpointUri,
+    /// Optional host-side connection profile name configured for this asset.
+    pub connection_profile: Option<ConnectionProfileName>,
+    /// Whether this asset explicitly opted into unprofiled plaintext transport.
+    pub allow_insecure_plaintext: bool,
     /// Number of read-only allowlisted tags.
     pub read_only_tag_count: usize,
     /// Number of writable HITL-gated allowlisted tags.
@@ -572,9 +752,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD,
-        DEFAULT_MAX_READ_BATCH_SIZE, EndpointUri, Policy, PolicyMode, ProtocolScheme, TagAccess,
-        TagPolicy,
+        ApprovalMode, AssetConnectionPolicy, AssetPolicy, ConnectionProfileName,
+        DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, DEFAULT_MAX_READ_BATCH_SIZE,
+        EndpointUri, Policy, PolicyMode, ProtocolScheme, TagAccess, TagPolicy,
     };
     use crate::domain::error::GateError;
     use crate::domain::isa95::{Isa95Path, Isa95Prefix};
@@ -761,5 +941,107 @@ mod tests {
         ));
         let prefix = Isa95Prefix::parse("acme").unwrap();
         assert_eq!(hw.matching_assets(Some(&prefix)).len(), 1);
+    }
+
+    #[test]
+    fn connection_profile_and_fail_closed_transport_validation() {
+        assert_eq!(
+            ProtocolScheme::parse("modbuss"),
+            Ok(ProtocolScheme::Modbuss)
+        );
+        assert_eq!(
+            ProtocolScheme::parse("modbus+tls"),
+            Ok(ProtocolScheme::Modbuss)
+        );
+        assert_eq!(ProtocolScheme::Modbuss.as_str(), "modbuss");
+
+        let _valid_prof = ConnectionProfileName::parse("line1_opcua-01").unwrap();
+        for bad in ["", "-bad", "bad-", "Bad", "a b", &"x".repeat(65)] {
+            assert!(matches!(
+                ConnectionProfileName::parse(bad),
+                Err(GateError::PolicyInvalid { .. })
+            ));
+        }
+
+        let prof = ConnectionProfileName::parse("secure-prof").unwrap();
+        assert_eq!(prof.to_string(), "secure-prof");
+        let path = Isa95Path::parse("acme/p1").unwrap();
+
+        for uri in [
+            "opc.tcp://plc:4840",
+            "mqtt://broker:1883",
+            "modbus://plc:502/1",
+            "mqtts://broker:8883",
+            "modbuss://plc:802/1",
+        ] {
+            assert!(matches!(
+                AssetPolicy::from_tags(
+                    path.clone(),
+                    EndpointUri::parse(uri).unwrap(),
+                    2,
+                    None,
+                    0,
+                    vec![],
+                ),
+                Err(GateError::PolicyInvalid { .. })
+            ));
+        }
+
+        for tls_uri in ["mqtts://broker:8883", "modbuss://plc:802/1"] {
+            assert!(matches!(
+                AssetPolicy::from_tags_with_connection(
+                    path.clone(),
+                    EndpointUri::parse(tls_uri).unwrap(),
+                    AssetConnectionPolicy::insecure_plaintext(),
+                    2,
+                    None,
+                    0,
+                    vec![],
+                ),
+                Err(GateError::PolicyInvalid { .. })
+            ));
+        }
+
+        assert!(matches!(
+            AssetPolicy::from_tags_with_connection(
+                path.clone(),
+                EndpointUri::parse("sim://plant").unwrap(),
+                AssetConnectionPolicy::profile(prof.clone()),
+                2,
+                None,
+                0,
+                vec![],
+            ),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        assert!(matches!(
+            AssetPolicy::from_tags_with_connection(
+                path.clone(),
+                EndpointUri::parse("opc.tcp://plc:4840").unwrap(),
+                AssetConnectionPolicy {
+                    profile: Some(prof.clone()),
+                    allow_insecure_plaintext: true,
+                },
+                2,
+                None,
+                0,
+                vec![],
+            ),
+            Err(GateError::PolicyInvalid { .. })
+        ));
+
+        drop(
+            AssetPolicy::from_tags_with_connection(
+                path,
+                EndpointUri::parse("modbuss://plc:802/1").unwrap(),
+                AssetConnectionPolicy::profile(prof),
+                2,
+                None,
+                0,
+                vec![],
+            )
+            .unwrap(),
+        );
     }
 }

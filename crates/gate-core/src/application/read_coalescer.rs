@@ -191,14 +191,14 @@ impl ReadCoalescer {
                 context: "read_coalescer",
             })?;
 
-        if let Some(entry) = inner.cache.get(&key) {
-            if now_mono.elapsed_since(entry.fetched_at_mono) < window {
-                return Ok(CoalesceDecision::CacheHit(ReadOutcome {
-                    value: entry.value.clone(),
-                    coalesced: true,
-                    timestamp_utc_ms: entry.timestamp_utc_ms,
-                }));
-            }
+        if let Some(entry) = inner.cache.get(&key)
+            && now_mono.elapsed_since(entry.fetched_at_mono) < window
+        {
+            return Ok(CoalesceDecision::CacheHit(ReadOutcome {
+                value: entry.value.clone(),
+                coalesced: true,
+                timestamp_utc_ms: entry.timestamp_utc_ms,
+            }));
         }
 
         if let Some(slot) = inner.in_flight.get(&key) {

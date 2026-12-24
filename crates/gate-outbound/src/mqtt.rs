@@ -18,14 +18,16 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 pub use config::{
-    DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttConnectorConfig, MqttProtocolVersion, MqttQos,
-    parse_mqtt_endpoint,
+    DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
+    MqttProtocolVersion, MqttQos, parse_mqtt_endpoint,
 };
 pub use payload::{decode_payload, encode_payload};
-use transport::{InboundPacket, MqttFramed, open_stream};
+use transport::{InboundPacket, MqttFramed, MqttTlsParams, OpenStreamParams, open_stream};
 
 /// Channel capacity for outbound publish and shutdown commands.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Cached inbound MQTT payload with UTC receive timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,12 +60,22 @@ enum LoopEvent {
     PingTick,
 }
 
+#[derive(Debug, Clone)]
+struct MqttReconnectSpec {
+    config: MqttConnectorConfig,
+    is_tls: bool,
+    host: String,
+    port: u16,
+    keep_alive_secs: u16,
+}
+
 #[derive(Debug)]
 struct WorkerState {
     framed: MqttFramed,
     allowlisted_topics: BTreeSet<String>,
     cache: PayloadCache,
     keep_alive: Duration,
+    reconnect: Option<MqttReconnectSpec>,
     next_pkid: u16,
     pending_qos1: BTreeMap<u16, AckSender>,
     pending_qos2_rec: BTreeMap<u16, AckSender>,
@@ -82,11 +94,17 @@ impl WorkerState {
             allowlisted_topics,
             cache,
             keep_alive,
+            reconnect: None,
             next_pkid: 2,
             pending_qos1: BTreeMap::new(),
             pending_qos2_rec: BTreeMap::new(),
             pending_qos2_comp: BTreeMap::new(),
         }
+    }
+
+    fn with_reconnect(mut self, spec: MqttReconnectSpec) -> Self {
+        self.reconnect = Some(spec);
+        self
     }
 
     fn alloc_pkid(&mut self) -> u16 {
@@ -113,34 +131,64 @@ impl WorkerState {
         let _first = ping_interval.tick().await;
 
         loop {
-            let event = tokio::select! {
-                pkt = self.framed.read_packet() => LoopEvent::Packet(pkt),
-                cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
-                _ = ping_interval.tick() => LoopEvent::PingTick,
-            };
-            let keep_running = match event {
-                LoopEvent::Packet(pkt_res) => self.handle_packet_result(pkt_res).await,
-                LoopEvent::Command(Some(cmd)) => self.handle_command(cmd).await,
-                LoopEvent::Command(None) => {
-                    let _res = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        self.framed.send_disconnect(),
-                    )
-                    .await;
-                    self.fail_all_pending("MQTT worker command channel closed");
-                    false
-                }
-                LoopEvent::PingTick => {
-                    if let Err(err) = self.framed.send_pingreq().await {
-                        self.fail_all_pending(&err.to_string());
-                        false
-                    } else {
-                        true
+            let outcome = self
+                .step_connected_event(&mut cmd_rx, &mut ping_interval)
+                .await;
+            match outcome {
+                WorkerStep::Continue => {}
+                WorkerStep::ExitClean => break,
+                WorkerStep::Disconnected => {
+                    if !self.reconnect_loop(&mut cmd_rx).await {
+                        break;
                     }
+                    ping_interval.reset();
                 }
-            };
-            if !keep_running {
-                break;
+            }
+        }
+    }
+
+    async fn step_connected_event(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
+        ping_interval: &mut tokio::time::Interval,
+    ) -> WorkerStep {
+        let event = tokio::select! {
+            pkt = self.framed.read_packet() => LoopEvent::Packet(pkt),
+            cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
+            _ = ping_interval.tick() => LoopEvent::PingTick,
+        };
+        match event {
+            LoopEvent::Packet(pkt_res) => {
+                if self.handle_packet_result(pkt_res).await {
+                    WorkerStep::Continue
+                } else {
+                    WorkerStep::Disconnected
+                }
+            }
+            LoopEvent::Command(Some(cmd)) => {
+                let is_shutdown = matches!(cmd, WorkerCommand::Shutdown);
+                if self.handle_command(cmd).await {
+                    WorkerStep::Continue
+                } else if is_shutdown {
+                    WorkerStep::ExitClean
+                } else {
+                    WorkerStep::Disconnected
+                }
+            }
+            LoopEvent::Command(None) => {
+                let _res =
+                    tokio::time::timeout(Duration::from_millis(250), self.framed.send_disconnect())
+                        .await;
+                self.fail_all_pending("MQTT worker command channel closed");
+                WorkerStep::ExitClean
+            }
+            LoopEvent::PingTick => {
+                if let Err(err) = self.framed.send_pingreq().await {
+                    self.fail_all_pending(&err.to_string());
+                    WorkerStep::Disconnected
+                } else {
+                    WorkerStep::Continue
+                }
             }
         }
     }
@@ -164,6 +212,23 @@ impl WorkerState {
                 self.fail_all_pending("MQTT connector shut down");
                 false
             }
+        }
+    }
+
+    async fn reconnect_loop(&mut self, cmd_rx: &mut mpsc::Receiver<WorkerCommand>) -> bool {
+        let Some(spec) = self.reconnect.clone() else {
+            return false;
+        };
+        let mut backoff = INITIAL_RECONNECT_BACKOFF;
+        loop {
+            if !wait_backoff_or_command(cmd_rx, backoff).await {
+                return false;
+            }
+            if let Ok(new_framed) = connect_and_handshake(&spec, &self.cache).await {
+                self.framed = new_framed;
+                return true;
+            }
+            backoff = backoff.saturating_mul(2).min(MAX_RECONNECT_BACKOFF);
         }
     }
 
@@ -265,11 +330,11 @@ impl WorkerState {
         pkid: u16,
         payload: Vec<u8>,
     ) -> bool {
-        if self.allowlisted_topics.contains(&topic) {
-            if let Err(err) = cache_payload(&self.cache, topic, payload) {
-                self.fail_all_pending(&err.to_string());
-                return false;
-            }
+        if self.allowlisted_topics.contains(&topic)
+            && let Err(err) = cache_payload(&self.cache, topic, payload)
+        {
+            self.fail_all_pending(&err.to_string());
+            return false;
         }
         let ack_res = match qos {
             MqttQos::AtMostOnce => Ok(()),
@@ -305,6 +370,64 @@ impl WorkerState {
         drop(self.pending_qos2_comp.insert(pkid, ack));
         true
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerStep {
+    Continue,
+    Disconnected,
+    ExitClean,
+}
+
+async fn wait_backoff_or_command(
+    cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
+    delay: Duration,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            cmd = cmd_rx.recv() => match cmd {
+                Some(WorkerCommand::Shutdown) | None => return false,
+                Some(WorkerCommand::Publish { ack, .. }) => {
+                    send_ack(
+                        ack,
+                        Err(GateError::ConnectorError {
+                            reason: "MQTT broker disconnected; reconnect in progress".to_owned(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn connect_and_handshake(
+    spec: &MqttReconnectSpec,
+    cache: &PayloadCache,
+) -> Result<MqttFramed, GateError> {
+    let stream = open_stream(OpenStreamParams {
+        is_tls: spec.is_tls,
+        host: &spec.host,
+        port: spec.port,
+        tls: MqttTlsParams {
+            ca_pem: spec.config.tls_ca_pem.as_deref(),
+            client_cert_pem: spec.config.tls_client_cert_pem.as_deref(),
+            client_key_pem: spec
+                .config
+                .tls_client_key_pem
+                .as_ref()
+                .map(|key| key.as_slice()),
+            min_version: spec.config.tls_min_version,
+        },
+        server_name_override: spec.config.tls_server_name.as_deref(),
+        timeout: spec.config.request_timeout,
+    })
+    .await?;
+    let mut framed = MqttFramed::new(stream, spec.config.protocol_version);
+    perform_handshake(&mut framed, &spec.config, spec.keep_alive_secs, cache).await?;
+    Ok(framed)
 }
 
 fn send_ack(ack: AckSender, result: Result<(), GateError>) {
@@ -375,7 +498,7 @@ async fn perform_handshake(
 ) -> Result<(), GateError> {
     tokio::time::timeout(config.request_timeout, async {
         framed
-            .send_connect(&config.client_id, keep_alive_secs)
+            .send_connect(&config.client_id, keep_alive_secs, &config.auth)
             .await?;
         match framed.read_packet().await? {
             InboundPacket::ConnAck { ok: true, .. } => {}
@@ -489,17 +612,15 @@ impl MqttConnector {
     /// or [`GateError::ConnectorError`] on validation, network, TLS, or protocol failures.
     pub async fn connect(config: MqttConnectorConfig) -> Result<Self, GateError> {
         let (is_tls, host, port, keep_alive_secs) = config.validate()?;
-        let stream = open_stream(
+        let spec = MqttReconnectSpec {
+            config: config.clone(),
             is_tls,
-            &host,
+            host,
             port,
-            config.tls_ca_pem.as_deref(),
-            config.request_timeout,
-        )
-        .await?;
-        let mut framed = MqttFramed::new(stream, config.protocol_version);
+            keep_alive_secs,
+        };
         let cache: PayloadCache = Arc::new(RwLock::new(BTreeMap::new()));
-        perform_handshake(&mut framed, &config, keep_alive_secs, &cache).await?;
+        let framed = connect_and_handshake(&spec, &cache).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let worker = WorkerState::new(
@@ -507,7 +628,8 @@ impl MqttConnector {
             config.allowlisted_topics.clone(),
             Arc::clone(&cache),
             config.keep_alive,
-        );
+        )
+        .with_reconnect(spec);
         let handle = tokio::spawn(worker.run(cmd_rx));
         Ok(Self {
             config,
@@ -633,10 +755,10 @@ const fn is_payload_stale(age_ms: u64, max_age_ms: u64) -> bool {
 
 impl Drop for MqttConnector {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Ok(mut guard) = self.task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
         }
     }
 }
@@ -679,8 +801,8 @@ mod tests {
 
     use super::transport::{InboundPacket, MAX_PACKET_SIZE, MqttFramed, MqttStream};
     use super::{
-        MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos, WorkerCommand,
-        WorkerState, fail_map, perform_handshake, resolve_ack,
+        MqttAuth, MqttConnector, MqttConnectorConfig, MqttMinTlsVersion, MqttProtocolVersion,
+        MqttQos, WorkerCommand, WorkerState, fail_map, perform_handshake, resolve_ack,
     };
 
     async fn loopback_pair() -> (TcpStream, TcpStream) {
@@ -728,6 +850,11 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             max_payload_age: None,
             tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            tls_server_name: None,
+            tls_min_version: MqttMinTlsVersion::default(),
+            auth: MqttAuth::default(),
         }
     }
 

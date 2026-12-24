@@ -6,8 +6,9 @@ use std::time::Duration;
 use ot_mcp_gate_core::domain::error::GateError;
 use ot_mcp_gate_core::domain::isa95::Isa95Path;
 use ot_mcp_gate_core::domain::policy::{
-    ApprovalMode, AssetPolicy, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, EndpointUri,
-    Policy, PolicyMode, TagAccess, TagPolicy,
+    ApprovalMode, AssetConnectionPolicy, AssetPolicy, ConnectionProfileName,
+    DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, EndpointUri, Policy, PolicyMode,
+    TagAccess, TagPolicy,
 };
 use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
 use yaml_rust2::yaml::Hash as YamlHash;
@@ -31,6 +32,8 @@ const CIRCUIT_BREAKER_KEYS: &[&str] = &[
 const ASSET_KEYS: &[&str] = &[
     "path",
     "endpoint",
+    "connection_profile",
+    "allow_insecure_plaintext",
     "max_polls_per_second",
     "burst",
     "failure_threshold",
@@ -134,6 +137,22 @@ fn parse_asset(
     )?;
     let endpoint = EndpointUri::parse(endpoint_str)?;
 
+    let profile = match get_field(map, "connection_profile") {
+        Some(raw) => Some(ConnectionProfileName::parse(expect_str(
+            raw,
+            &format!("{context}.connection_profile"),
+        )?)?),
+        None => None,
+    };
+    let allow_insecure_plaintext = match get_field(map, "allow_insecure_plaintext") {
+        Some(raw) => expect_bool(raw, &format!("{context}.allow_insecure_plaintext"))?,
+        None => false,
+    };
+    let connection = AssetConnectionPolicy {
+        profile,
+        allow_insecure_plaintext,
+    };
+
     let max_polls_per_second = optional_positive_u32(map, "max_polls_per_second", context)?
         .or(defaults.max_polls_per_second)
         .ok_or_else(|| {
@@ -175,6 +194,7 @@ fn parse_asset(
     let asset = AssetPolicy {
         path,
         endpoint,
+        connection,
         max_polls_per_second,
         burst,
         failure_threshold,
@@ -437,6 +457,20 @@ fn expect_str<'a>(node: &'a Yaml, context: &str) -> Result<&'a str, GateError> {
         | Yaml::Alias(_)
         | Yaml::Null
         | Yaml::BadValue => Err(invalid(format!("{context} must be a string"))),
+    }
+}
+
+fn expect_bool(node: &Yaml, context: &str) -> Result<bool, GateError> {
+    match node {
+        Yaml::Boolean(val) => Ok(*val),
+        Yaml::Real(_)
+        | Yaml::Integer(_)
+        | Yaml::String(_)
+        | Yaml::Array(_)
+        | Yaml::Hash(_)
+        | Yaml::Alias(_)
+        | Yaml::Null
+        | Yaml::BadValue => Err(invalid(format!("{context} must be a boolean"))),
     }
 }
 

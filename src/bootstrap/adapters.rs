@@ -16,6 +16,7 @@ use ot_mcp_gate_outbound::policy_store::{parse_policy_yaml, serialize_policy_yam
 use serde_json::json;
 
 use super::connector::extract_mqtt_topics;
+use crate::connections::ConnectionsConfig;
 
 /// Bridges [`ApprovalNotifier`] events into the Web UI SSE [`WebUiEventHub`].
 #[derive(Debug)]
@@ -173,10 +174,11 @@ impl PolicyStore for MemoryPolicyStore {
     }
 }
 
-/// Wraps a [`PolicyStore`] and refreshes the connector MQTT topic allowlist on save.
+/// Wraps a [`PolicyStore`] and validates/refreshes connection and MQTT topic bindings on save.
 pub(crate) struct SyncingPolicyStore {
     inner: Arc<dyn PolicyStore>,
     policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
+    connections: Arc<ConnectionsConfig>,
 }
 
 impl SyncingPolicyStore {
@@ -185,10 +187,12 @@ impl SyncingPolicyStore {
     pub(crate) fn new(
         inner: Arc<dyn PolicyStore>,
         policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
+        connections: Arc<ConnectionsConfig>,
     ) -> Self {
         Self {
             inner,
             policy_topics,
+            connections,
         }
     }
 }
@@ -200,6 +204,7 @@ impl PolicyStore for SyncingPolicyStore {
 
     fn save<'a>(&'a self, policy: &'a Policy) -> BoxFuture<'a, Result<(), GateError>> {
         Box::pin(async move {
+            self.connections.validate_against_policy(policy)?;
             self.inner.save(policy).await?;
             let next_topics = extract_mqtt_topics(policy);
             let mut guard =
@@ -378,7 +383,11 @@ mod tests {
         let topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> =
             Arc::new(RwLock::new(BTreeMap::new()));
         let inner = Arc::new(MemoryPolicyStore::new(demo_policy().unwrap()));
-        let store = SyncingPolicyStore::new(inner, topics);
+        let store = SyncingPolicyStore::new(
+            inner,
+            topics,
+            Arc::new(crate::connections::ConnectionsConfig::default()),
+        );
 
         let mut updated = store.load().await.unwrap();
         updated.default_mode = PolicyMode::HitlWrites;
@@ -406,5 +415,28 @@ mod tests {
             tag_value_to_json(&TagValue::String("auto".to_owned())),
             json!("auto")
         );
+    }
+
+    #[tokio::test]
+    async fn syncing_policy_store_rejects_unauthorized_connection_redirection() {
+        let topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
+        let inner = Arc::new(MemoryPolicyStore::new(demo_policy().unwrap()));
+        let conn_cfg = Arc::new(
+            crate::connections::ConnectionsConfig::parse_for_test(
+                "egress:\n  allow_loopback: false\n",
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        let store = SyncingPolicyStore::new(inner, topics, conn_cfg);
+
+        let redirected = ot_mcp_gate_outbound::policy_store::parse_policy_yaml(
+            "assets:\n  - path: acme/p1\n    endpoint: modbus://127.0.0.1:502/1\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+        )
+        .unwrap();
+        let err = store.save(&redirected).await.unwrap_err();
+        assert!(err.to_string().contains("egress check failed"));
     }
 }

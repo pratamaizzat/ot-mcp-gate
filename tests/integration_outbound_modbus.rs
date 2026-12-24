@@ -435,6 +435,8 @@ mod tests {
 
         let connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_millis(100),
+            allow_broadcast_unit_id: false,
+            tls: None,
         });
         let endpoint = EndpointUri::parse(&format!("modbus://{addr}/{UNIT_ID}")).unwrap();
 
@@ -445,5 +447,328 @@ mod tests {
 
         let _ignored = tx.send(());
         drop(server_task.await);
+    }
+
+    fn der_to_pem(label: &str, der: &[u8]) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in der.chunks(3) {
+            let b0 = usize::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0_usize, usize::from);
+            let b2 = chunk.get(2).copied().map_or(0_usize, usize::from);
+            b64.push(char::from(TABLE[b0 >> 2]));
+            b64.push(char::from(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]));
+            b64.push(if chunk.len() > 1 {
+                char::from(TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)])
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                char::from(TABLE[b2 & 0x3F])
+            } else {
+                '='
+            });
+        }
+        format!("-----BEGIN {label}-----\n{b64}\n-----END {label}-----\n").into_bytes()
+    }
+
+    struct EphemeralMbapsPki {
+        ca: Vec<u8>,
+        wrong_ca: Vec<u8>,
+        server_cert: Vec<u8>,
+        server_key: Vec<u8>,
+        client_cert: Vec<u8>,
+        client_key: Vec<u8>,
+    }
+
+    fn build_mbaps_pki() -> EphemeralMbapsPki {
+        use std::net::Ipv4Addr;
+        use std::str::FromStr;
+
+        use rsa::pkcs8::EncodePrivateKey;
+        use sha2::Sha256;
+        use x509_cert::builder::profile::cabf;
+        use x509_cert::builder::{Builder, CertificateBuilder};
+        use x509_cert::der::Encode;
+        use x509_cert::der::asn1::Ia5String;
+        use x509_cert::ext::pkix::SubjectAltName;
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::time::Validity;
+
+        let mut rng = getrandom::SysRng;
+        let ca_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let ca_signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(ca_key.clone());
+        let ca_spki = x509_cert::SubjectPublicKeyInfo::from_key(&ca_key.to_public_key()).unwrap();
+        let ca_subject = Name::from_str("CN=mbaps-ca,O=OT-MCP-Gate,C=US").unwrap();
+        let validity = Validity::from_now(Duration::from_secs(3600)).unwrap();
+        let ca_cert = CertificateBuilder::new(
+            cabf::Root::new(true, ca_subject.clone()).unwrap(),
+            SerialNumber::from(10_u32),
+            validity,
+            ca_spki,
+        )
+        .unwrap()
+        .build(&ca_signer)
+        .unwrap();
+
+        let wrong_ca_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let wrong_ca_signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(wrong_ca_key.clone());
+        let wrong_ca_spki =
+            x509_cert::SubjectPublicKeyInfo::from_key(&wrong_ca_key.to_public_key()).unwrap();
+        let wrong_ca = CertificateBuilder::new(
+            cabf::Root::new(false, Name::from_str("CN=wrong-ca,O=Other,C=US").unwrap()).unwrap(),
+            SerialNumber::from(11_u32),
+            validity,
+            wrong_ca_spki,
+        )
+        .unwrap()
+        .build(&wrong_ca_signer)
+        .unwrap();
+
+        let srv_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let srv_spki = x509_cert::SubjectPublicKeyInfo::from_key(&srv_key.to_public_key()).unwrap();
+        let srv_names = vec![
+            GeneralName::DnsName(Ia5String::new("localhost").unwrap()),
+            GeneralName::from(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ];
+        let srv_type = cabf::tls::CertificateType::domain_validated(
+            Name::from_str("CN=localhost").unwrap(),
+            srv_names.clone(),
+        )
+        .unwrap();
+        let mut srv_builder = CertificateBuilder::new(
+            cabf::tls::Subscriber {
+                certificate_type: srv_type,
+                issuer: ca_subject.clone(),
+                client_auth: false,
+            },
+            SerialNumber::from(12_u32),
+            validity,
+            srv_spki,
+        )
+        .unwrap();
+        srv_builder
+            .add_extension(&SubjectAltName(srv_names))
+            .unwrap();
+        let srv_cert = srv_builder.build(&ca_signer).unwrap();
+
+        let cli_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let cli_spki = x509_cert::SubjectPublicKeyInfo::from_key(&cli_key.to_public_key()).unwrap();
+        let cli_names = vec![GeneralName::DnsName(
+            Ia5String::new("mbaps-client").unwrap(),
+        )];
+        let cli_type = cabf::tls::CertificateType::domain_validated(
+            Name::from_str("CN=mbaps-client").unwrap(),
+            cli_names.clone(),
+        )
+        .unwrap();
+        let mut cli_builder = CertificateBuilder::new(
+            cabf::tls::Subscriber {
+                certificate_type: cli_type,
+                issuer: ca_subject,
+                client_auth: true,
+            },
+            SerialNumber::from(13_u32),
+            validity,
+            cli_spki,
+        )
+        .unwrap();
+        cli_builder
+            .add_extension(&SubjectAltName(cli_names))
+            .unwrap();
+        let cli_cert = cli_builder.build(&ca_signer).unwrap();
+
+        EphemeralMbapsPki {
+            ca: der_to_pem("CERTIFICATE", &ca_cert.to_der().unwrap()),
+            wrong_ca: der_to_pem("CERTIFICATE", &wrong_ca.to_der().unwrap()),
+            server_cert: der_to_pem("CERTIFICATE", &srv_cert.to_der().unwrap()),
+            server_key: der_to_pem("PRIVATE KEY", srv_key.to_pkcs8_der().unwrap().as_bytes()),
+            client_cert: der_to_pem("CERTIFICATE", &cli_cert.to_der().unwrap()),
+            client_key: der_to_pem("PRIVATE KEY", cli_key.to_pkcs8_der().unwrap().as_bytes()),
+        }
+    }
+
+    async fn spawn_mock_mbaps_server(
+        pki: &EphemeralMbapsPki,
+        require_client_cert: bool,
+    ) -> super::MockServerHandle {
+        use std::sync::{Arc, Mutex};
+
+        use rustls::crypto::ring;
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::{RootCertStore, ServerConfig};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_modbus::server::tcp::Server;
+        use tokio_rustls::TlsAcceptor;
+
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pki.server_cert)
+            .map(|r| r.unwrap())
+            .collect();
+        let key = PrivateKeyDer::from_pem_slice(&pki.server_key).unwrap();
+        #[expect(
+            deprecated,
+            reason = "Cargo.toml configures rustls with the ring crypto provider only"
+        )]
+        let provider = Arc::new(ring::default_provider());
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap();
+        let builder = if require_client_cert {
+            let mut roots = RootCertStore::empty();
+            for item in CertificateDer::pem_slice_iter(&pki.ca) {
+                roots.add(item.unwrap()).unwrap();
+            }
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let tls_cfg = Arc::new(builder.with_single_cert(certs, key).unwrap());
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let tables = Arc::new(Mutex::new(super::MockTables::default()));
+        let service = super::MockModbusService {
+            tables: Arc::clone(&tables),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::new(listener);
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let task = tokio::spawn(async move {
+            let on_connected = move |stream, _addr| {
+                let acc = acceptor.clone();
+                let svc = service.clone();
+                async move {
+                    match acc.accept(stream).await {
+                        Ok(tls_stream) => Ok(Some((svc, tls_stream))),
+                        Err(_) => Ok(None),
+                    }
+                }
+            };
+            let abort = async move {
+                drop(rx.await);
+            };
+            drop(server.serve_until(&on_connected, |_err| {}, abort).await);
+        });
+
+        super::MockServerHandle {
+            addr,
+            tables,
+            shutdown: Some(tx),
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn modbuss_tls_and_mtls_roundtrips_and_rejects_untrusted_peers() {
+        use ot_mcp_gate_outbound::modbus::ModbusTlsConfig;
+
+        let pki = build_mbaps_pki();
+        let server = spawn_mock_mbaps_server(&pki, true).await;
+        seed_holding(&server.tables, 10, &[42]);
+
+        let ok_conn = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(5),
+            allow_broadcast_unit_id: false,
+            tls: Some(ModbusTlsConfig {
+                ca_cert_pem: pki.ca.clone(),
+                client_cert_pem: Some(pki.client_cert),
+                client_key_pem: Some(zeroize::Zeroizing::new(pki.client_key)),
+                server_name: Some("localhost".to_owned()),
+            }),
+        });
+        for (scheme, initial, updated) in
+            [("modbuss", 42_i64, 77_i64), ("modbus+tls", 77_i64, 88_i64)]
+        {
+            let ep = EndpointUri::parse(&format!("{scheme}://{}/{UNIT_ID}", server.addr)).unwrap();
+            assert_eq!(
+                ok_conn
+                    .read(&ep, "holding:10:u16", DataType::Int64)
+                    .await
+                    .unwrap(),
+                TagValue::Int64(initial)
+            );
+            ok_conn
+                .write(&ep, "holding:10:u16", &TagValue::Int64(updated))
+                .await
+                .unwrap();
+            assert_eq!(
+                ok_conn
+                    .read(&ep, "holding:10:u16", DataType::Int64)
+                    .await
+                    .unwrap(),
+                TagValue::Int64(updated)
+            );
+        }
+
+        let missing_client_cert = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(5),
+            allow_broadcast_unit_id: false,
+            tls: Some(ModbusTlsConfig {
+                ca_cert_pem: pki.ca,
+                client_cert_pem: None,
+                client_key_pem: None,
+                server_name: Some("localhost".to_owned()),
+            }),
+        });
+        let ep = EndpointUri::parse(&format!("modbuss://{}/{UNIT_ID}", server.addr)).unwrap();
+        drop(
+            missing_client_cert
+                .read(&ep, "holding:10:u16", DataType::Int64)
+                .await
+                .unwrap_err(),
+        );
+
+        let wrong_ca = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(5),
+            allow_broadcast_unit_id: false,
+            tls: Some(ModbusTlsConfig {
+                ca_cert_pem: pki.wrong_ca,
+                client_cert_pem: None,
+                client_key_pem: None,
+                server_name: Some("localhost".to_owned()),
+            }),
+        });
+        drop(
+            wrong_ca
+                .read(&ep, "holding:10:u16", DataType::Int64)
+                .await
+                .unwrap_err(),
+        );
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn modbus_broadcast_unit_id_zero_fails_closed_by_default_and_allows_opt_in() {
+        let server = spawn_mock_server().await;
+        let broadcast_ep = EndpointUri::parse(&format!("modbus://{}/0", server.addr)).unwrap();
+
+        let default_conn = ModbusConnector::default();
+        let err = default_conn
+            .read(&broadcast_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("broadcast unit ID 0"));
+
+        let opt_in_conn = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(2),
+            allow_broadcast_unit_id: true,
+            tls: None,
+        });
+        let srv_err = opt_in_conn
+            .read(&broadcast_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(srv_err.to_string().contains("server returned exception"));
+
+        server.stop().await;
     }
 }

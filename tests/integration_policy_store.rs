@@ -122,6 +122,8 @@ mod tests {
             AssetPolicy {
                 path: path_a,
                 endpoint: EndpointUri::parse("opcua://plc.local:4840").unwrap(),
+                connection:
+                    ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::insecure_plaintext(),
                 max_polls_per_second: 4,
                 burst: 8,
                 failure_threshold: 5,
@@ -131,19 +133,27 @@ mod tests {
             },
         ));
         let path_b = Isa95Path::parse("acme/plant-b").unwrap();
-        drop(assets.insert(
-            path_b.clone(),
-            AssetPolicy {
-                path: path_b,
-                endpoint: EndpointUri::parse("mqtts://broker.local:8883").unwrap(),
-                max_polls_per_second: 1,
-                burst: 2,
-                failure_threshold: DEFAULT_FAILURE_THRESHOLD,
-                cooldown_duration: DEFAULT_COOLDOWN_DURATION,
-                coalesce_window_ms: 0,
-                tags: BTreeMap::new(),
-            },
-        ));
+        drop(
+            assets.insert(
+                path_b.clone(),
+                AssetPolicy {
+                    path: path_b,
+                    endpoint: EndpointUri::parse("mqtts://broker.local:8883").unwrap(),
+                    connection: ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::profile(
+                        ot_mcp_gate_core::domain::policy::ConnectionProfileName::parse(
+                            "mqtts-broker",
+                        )
+                        .unwrap(),
+                    ),
+                    max_polls_per_second: 1,
+                    burst: 2,
+                    failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+                    cooldown_duration: DEFAULT_COOLDOWN_DURATION,
+                    coalesce_window_ms: 0,
+                    tags: BTreeMap::new(),
+                },
+            ),
+        );
         Policy {
             default_mode: PolicyMode::HitlWrites,
             max_read_batch_size: 32,
@@ -199,6 +209,7 @@ assets:
           max_string_len: 12
   - path: acme/plant-2
     endpoint: modbus://127.0.0.1:502/1
+    allow_insecure_plaintext: true
     max_polls_per_second: 2
     burst: 3
     failure_threshold: 7
@@ -392,6 +403,7 @@ assets:
 assets:
   - path: acme/plant-opc
     endpoint: opc.tcp://plc.local:4840
+    connection_profile: opc-secure
     max_polls_per_second: 2
     tags:
       - name: temp

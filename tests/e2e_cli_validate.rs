@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::process::Command;
 
     use tempfile::tempdir;
@@ -64,6 +65,245 @@ mod tests {
                 .unwrap();
             assert!(!res.status.success(), "expected failure for {name}");
             assert!(!res.stderr.is_empty(), "expected diagnostic for {name}");
+        }
+    }
+
+    const MULTI_PROTOCOL_POLICY: &str = "\
+default_mode: read_only
+circuit_breaker:
+  max_polls_per_second: 2
+  burst: 4
+  failure_threshold: 3
+  cooldown_ms: 30000
+  coalesce_window_ms: 500
+assets:
+  - path: acme/plant-1/filler-01
+    endpoint: opc.tcp://10.20.1.10:4840
+    connection_profile: plc-filler-01
+    tags:
+      - name: speed_pv
+        node: ns=2;i=1001
+        data_type: float64
+        access: read
+  - path: acme/plant-1/uns-01
+    endpoint: mqtts://10.20.1.11:8883
+    connection_profile: broker-uns
+    tags:
+      - name: line_state
+        node: plant/line1/state
+        data_type: string
+        access: read
+  - path: acme/plant-1/meter-01
+    endpoint: modbuss://10.20.1.12:802/1
+    connection_profile: mbaps-meter
+    tags:
+      - name: kwh_total
+        node: holding:100:u32be
+        data_type: int64
+        access: read
+";
+
+    const MULTI_PROTOCOL_CONNECTIONS: &str = "\
+egress:
+  allow_loopback: false
+  allowed_cidrs: [\"10.20.0.0/16\"]
+profiles:
+  plc-filler-01:
+    protocol: opcua
+    allowed_endpoints: [\"opc.tcp://10.20.1.10:4840\"]
+    security_policy: basic256sha256
+    security_mode: sign_and_encrypt
+    client_cert_path: \"client/gate.der\"
+    client_key_path: \"client/gate.key\"
+    server_trust_cert_path: \"trusted/server.der\"
+    expected_server_app_uri: \"urn:plc-filler-01:opcua\"
+    auth:
+      type: x509
+  broker-uns:
+    protocol: mqtts
+    allowed_endpoints: [\"mqtts://10.20.1.11:8883\"]
+    tls:
+      ca_cert_path: \"trusted/server.pem\"
+      client_cert_path: \"client/gate.pem\"
+      client_key_path: \"client/gate.key\"
+      min_tls_version: \"1.3\"
+    auth:
+      type: username_password
+      username: \"ot-gate\"
+      password_env: \"OT_MCP_GATE_OT_MQTT_PW\"
+  mbaps-meter:
+    protocol: modbuss
+    allowed_endpoints: [\"modbuss://10.20.1.12:802/1\"]
+    allow_broadcast_unit_id: false
+    tls:
+      ca_cert_path: \"trusted/server.pem\"
+      client_cert_path: \"client/gate.pem\"
+      client_key_path: \"client/gate.key\"
+";
+
+    fn bootstrap_test_pki(certs_dir: &Path) {
+        let client_dir = certs_dir.join("client");
+        let trusted_dir = certs_dir.join("trusted");
+
+        let boot_client = Command::new(BIN)
+            .args([
+                "pki",
+                "init",
+                "--out-dir",
+                client_dir.to_str().unwrap(),
+                "--name",
+                "gate",
+            ])
+            .output()
+            .unwrap();
+        assert!(boot_client.status.success());
+
+        let boot_srv = Command::new(BIN)
+            .args([
+                "pki",
+                "init",
+                "--out-dir",
+                trusted_dir.to_str().unwrap(),
+                "--name",
+                "server",
+                "--app-uri",
+                "urn:plc-filler-01:opcua",
+                "--dns",
+                "plc-filler-01.ot.local",
+            ])
+            .output()
+            .unwrap();
+        assert!(boot_srv.status.success());
+    }
+
+    #[test]
+    fn validate_checks_connections_certs_egress_and_secret_env_across_protocols() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        bootstrap_test_pki(&certs_dir);
+
+        let policy_path = dir.path().join("policy.yaml");
+        fs::write(&policy_path, MULTI_PROTOCOL_POLICY).unwrap();
+        let conns_path = dir.path().join("connections.yaml");
+        fs::write(&conns_path, MULTI_PROTOCOL_CONNECTIONS).unwrap();
+
+        let ok = Command::new(BIN)
+            .args([
+                "validate",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--connections",
+                conns_path.to_str().unwrap(),
+                "--certs-dir",
+                certs_dir.to_str().unwrap(),
+            ])
+            .env("OT_MCP_GATE_OT_MQTT_PW", "secret-pass")
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+        assert!(ok_stdout.contains("profiles=3"));
+
+        let missing_env = Command::new(BIN)
+            .args([
+                "validate",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--connections",
+                conns_path.to_str().unwrap(),
+                "--certs-dir",
+                certs_dir.to_str().unwrap(),
+            ])
+            .env_remove("OT_MCP_GATE_OT_MQTT_PW")
+            .output()
+            .unwrap();
+        assert!(!missing_env.status.success());
+
+        assert_unprofiled_and_invalid_connections(dir.path(), &certs_dir, &policy_path);
+    }
+
+    fn assert_unprofiled_and_invalid_connections(dir: &Path, certs_dir: &Path, policy_path: &Path) {
+        let unprofiled_policy = dir.join("unprofiled.yaml");
+        fs::write(
+            &unprofiled_policy,
+            "\
+default_mode: read_only
+circuit_breaker:
+  max_polls_per_second: 2
+  burst: 4
+  failure_threshold: 3
+  cooldown_ms: 30000
+  coalesce_window_ms: 500
+assets:
+  - path: acme/plant-1/filler-01
+    endpoint: opc.tcp://10.20.1.10:4840
+    tags:
+      - name: speed_pv
+        node: ns=2;i=1001
+        data_type: float64
+        access: read
+",
+        )
+        .unwrap();
+        let fail_unprofiled = Command::new(BIN)
+            .args(["validate", "--policy", unprofiled_policy.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!fail_unprofiled.status.success());
+        let fail_unprofiled_err = String::from_utf8_lossy(&fail_unprofiled.stderr);
+        assert!(
+            fail_unprofiled_err.contains("connection_profile"),
+            "unexpected stderr: {fail_unprofiled_err}"
+        );
+
+        let invalid_cases = [
+            (
+                "traversal.yaml",
+                MULTI_PROTOCOL_CONNECTIONS.replace("\"client/gate.key\"", "\"../outside.key\""),
+            ),
+            (
+                "bad_secret_prefix.yaml",
+                MULTI_PROTOCOL_CONNECTIONS
+                    .replace("\"OT_MCP_GATE_OT_MQTT_PW\"", "\"AWS_SECRET_ACCESS_KEY\""),
+            ),
+            (
+                "endpoint_mismatch.yaml",
+                MULTI_PROTOCOL_CONNECTIONS.replace(
+                    "\"modbuss://10.20.1.12:802/1\"",
+                    "\"modbuss://10.20.1.99:802/1\"",
+                ),
+            ),
+            (
+                "loopback_denied.yaml",
+                MULTI_PROTOCOL_CONNECTIONS.replace(
+                    "\"opc.tcp://10.20.1.10:4840\"",
+                    "\"opc.tcp://127.0.0.1:4840\"",
+                ),
+            ),
+        ];
+
+        for (label, bad_conns) in invalid_cases {
+            let bad_path = dir.join(label);
+            fs::write(&bad_path, bad_conns).unwrap();
+            let res = Command::new(BIN)
+                .args([
+                    "validate",
+                    "--policy",
+                    policy_path.to_str().unwrap(),
+                    "--connections",
+                    bad_path.to_str().unwrap(),
+                    "--certs-dir",
+                    certs_dir.to_str().unwrap(),
+                ])
+                .env("OT_MCP_GATE_OT_MQTT_PW", "secret-pass")
+                .env("AWS_SECRET_ACCESS_KEY", "secret-pass")
+                .output()
+                .unwrap();
+            assert!(!res.status.success(), "expected failure for {label}");
         }
     }
 }

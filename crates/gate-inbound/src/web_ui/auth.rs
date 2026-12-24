@@ -273,12 +273,11 @@ fn strip_scheme_ascii_ci(raw: &str) -> Option<&str> {
 }
 
 fn is_authorized(headers: &HeaderMap, expected_token: &str, sessions: &SessionStore) -> bool {
-    if let Some(auth_value) = single_header_str(headers, header::AUTHORIZATION.as_str()) {
-        if let Some(bearer_token) = extract_bearer_token(auth_value) {
-            if constant_time_eq(bearer_token, expected_token) {
-                return true;
-            }
-        }
+    if let Some(auth_value) = single_header_str(headers, header::AUTHORIZATION.as_str())
+        && let Some(bearer_token) = extract_bearer_token(auth_value)
+        && constant_time_eq(bearer_token, expected_token)
+    {
+        return true;
     }
     for cookie_value in extract_cookie_values(headers, SESSION_COOKIE_NAME) {
         if sessions.is_valid(&cookie_value) {

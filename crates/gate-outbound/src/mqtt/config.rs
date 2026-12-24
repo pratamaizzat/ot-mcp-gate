@@ -1,12 +1,14 @@
 //! Configuration types and endpoint parsing for the MQTT/MQTTS connector.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::time::Duration;
 
 use ot_mcp_gate_core::domain::error::GateError;
 use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
 use rumqttc::mqttbytes::QoS as V4QoS;
 use rumqttc::v5::mqttbytes::QoS as V5QoS;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Default TCP port for plain MQTT (`mqtt://`).
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
@@ -78,8 +80,54 @@ pub enum MqttProtocolVersion {
     V5,
 }
 
+/// Minimum TLS protocol version permitted for `mqtts://` connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MqttMinTlsVersion {
+    /// Permit TLS 1.2 and TLS 1.3 (default).
+    #[default]
+    Tls12,
+    /// Require TLS 1.3 only.
+    Tls13,
+}
+
+/// MQTT broker authentication credentials.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum MqttAuth {
+    /// Unauthenticated broker `CONNECT` (no username or password flag).
+    #[default]
+    Anonymous,
+    /// Username and password credentials sent in MQTT `CONNECT`.
+    UsernamePassword {
+        /// Non-empty MQTT username.
+        username: String,
+        /// Password bytes (redacted in `Debug` output and zeroized on drop).
+        password: String,
+    },
+}
+
+impl Drop for MqttAuth {
+    fn drop(&mut self) {
+        if let Self::UsernamePassword { password, .. } = self {
+            password.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for MqttAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::UsernamePassword { username, .. } => f
+                .debug_struct("UsernamePassword")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for [`crate::mqtt::MqttConnector`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MqttConnectorConfig {
     /// Validated `mqtt://` or `mqtts://` broker endpoint URI.
     pub endpoint: EndpointUri,
@@ -101,6 +149,41 @@ pub struct MqttConnectorConfig {
     pub max_payload_age: Option<Duration>,
     /// Optional root CA certificate bundle in PEM format required for `mqtts://`.
     pub tls_ca_pem: Option<Vec<u8>>,
+    /// Optional PEM client certificate chain for mutual TLS.
+    pub tls_client_cert_pem: Option<Vec<u8>>,
+    /// Optional PEM client private key for mutual TLS (redacted in `Debug` output).
+    pub tls_client_key_pem: Option<Zeroizing<Vec<u8>>>,
+    /// Optional TLS SNI server name override for `mqtts://` verification.
+    pub tls_server_name: Option<String>,
+    /// Minimum TLS protocol version for `mqtts://` (`Tls12` by default).
+    pub tls_min_version: MqttMinTlsVersion,
+    /// Broker `CONNECT` authentication mode.
+    pub auth: MqttAuth,
+}
+
+impl fmt::Debug for MqttConnectorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqttConnectorConfig")
+            .field("endpoint", &self.endpoint)
+            .field("client_id", &self.client_id)
+            .field("protocol_version", &self.protocol_version)
+            .field("allowlisted_topics", &self.allowlisted_topics)
+            .field("publish_qos", &self.publish_qos)
+            .field("publish_retain", &self.publish_retain)
+            .field("keep_alive", &self.keep_alive)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_payload_age", &self.max_payload_age)
+            .field("has_tls_ca_pem", &self.tls_ca_pem.is_some())
+            .field(
+                "has_tls_client_cert_pem",
+                &self.tls_client_cert_pem.is_some(),
+            )
+            .field("has_tls_client_key_pem", &self.tls_client_key_pem.is_some())
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_min_version", &self.tls_min_version)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MqttConnectorConfig {
@@ -124,13 +207,61 @@ impl MqttConnectorConfig {
         }
         let keep_alive_secs = validate_keep_alive(self.keep_alive)?;
         validate_topics(&self.allowlisted_topics)?;
-        if is_tls && self.tls_ca_pem.is_none() {
+        validate_auth_and_tls(
+            is_tls,
+            &self.auth,
+            self.tls_ca_pem.as_ref(),
+            self.tls_client_cert_pem.as_ref(),
+            self.tls_client_key_pem.as_ref(),
+            self.tls_server_name.as_deref(),
+        )?;
+        Ok((is_tls, host, port, keep_alive_secs))
+    }
+}
+
+fn validate_auth_and_tls(
+    is_tls: bool,
+    auth: &MqttAuth,
+    tls_ca_pem: Option<&Vec<u8>>,
+    tls_client_cert_pem: Option<&Vec<u8>>,
+    tls_client_key_pem: Option<&Zeroizing<Vec<u8>>>,
+    tls_server_name: Option<&str>,
+) -> Result<(), GateError> {
+    if let MqttAuth::UsernamePassword { username, .. } = auth
+        && username.trim().is_empty()
+    {
+        return Err(GateError::ConnectorError {
+            reason: "MQTT username must not be empty".to_owned(),
+        });
+    }
+    if tls_client_cert_pem.is_some() != tls_client_key_pem.is_some() {
+        return Err(GateError::ConnectorError {
+            reason: "MQTT mTLS requires both tls_client_cert_pem and tls_client_key_pem".to_owned(),
+        });
+    }
+    if let Some(name) = tls_server_name
+        && name.trim().is_empty()
+    {
+        return Err(GateError::ConnectorError {
+            reason: "MQTT tls_server_name must not be empty when set".to_owned(),
+        });
+    }
+    if is_tls {
+        if tls_ca_pem.is_none() {
             return Err(GateError::ConnectorError {
                 reason: "mqtts:// endpoint requires tls_ca_pem root CA bundle".to_owned(),
             });
         }
-        Ok((is_tls, host, port, keep_alive_secs))
+    } else if tls_client_cert_pem.is_some()
+        || tls_client_key_pem.is_some()
+        || tls_server_name.is_some()
+    {
+        return Err(GateError::ConnectorError {
+            reason: "TLS mTLS/server_name options are invalid for plaintext mqtt:// endpoint"
+                .to_owned(),
+        });
     }
+    Ok(())
 }
 
 fn validate_keep_alive(keep_alive: Duration) -> Result<u16, GateError> {
@@ -186,7 +317,10 @@ pub fn parse_mqtt_endpoint(endpoint: &EndpointUri) -> Result<(bool, String, u16)
     let (is_tls, prefix, default_port) = match endpoint.scheme() {
         ProtocolScheme::Mqtt => (false, "mqtt://", DEFAULT_MQTT_PORT),
         ProtocolScheme::Mqtts => (true, "mqtts://", DEFAULT_MQTTS_PORT),
-        other @ (ProtocolScheme::Sim | ProtocolScheme::Modbus | ProtocolScheme::Opcua) => {
+        other @ (ProtocolScheme::Sim
+        | ProtocolScheme::Modbus
+        | ProtocolScheme::Modbuss
+        | ProtocolScheme::Opcua) => {
             return Err(GateError::UnsupportedProtocol {
                 scheme: other.as_str().to_owned(),
             });
@@ -296,8 +430,8 @@ mod tests {
     use ot_mcp_gate_core::domain::policy::EndpointUri;
 
     use super::{
-        DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttConnectorConfig, MqttProtocolVersion, MqttQos,
-        parse_mqtt_endpoint,
+        DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
+        MqttProtocolVersion, MqttQos, parse_mqtt_endpoint,
     };
 
     #[test]
@@ -391,6 +525,11 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             max_payload_age: None,
             tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            tls_server_name: None,
+            tls_min_version: MqttMinTlsVersion::default(),
+            auth: MqttAuth::default(),
         }
     }
 
@@ -487,5 +626,32 @@ mod tests {
                 reason: format!("endpoint `{ep}` has invalid port ``"),
             }
         );
+
+        let mut unpaired_cert = base.clone();
+        unpaired_cert.endpoint = EndpointUri::parse("mqtts://127.0.0.1:8883").unwrap();
+        unpaired_cert.tls_ca_pem = Some(b"ca".to_vec());
+        unpaired_cert.tls_client_cert_pem = Some(b"cert".to_vec());
+        drop(unpaired_cert.validate().unwrap_err());
+
+        let mut plaintext_mtls = base.clone();
+        plaintext_mtls.tls_server_name = Some("broker.internal".to_owned());
+        drop(plaintext_mtls.validate().unwrap_err());
+
+        let mut empty_user = base;
+        empty_user.auth = MqttAuth::UsernamePassword {
+            username: "   ".to_owned(),
+            password: "secret".to_owned(),
+        };
+        drop(empty_user.validate().unwrap_err());
+
+        let redacted = format!(
+            "{:?}",
+            MqttAuth::UsernamePassword {
+                username: "ot".to_owned(),
+                password: "very-secret-password".to_owned()
+            }
+        );
+        assert!(redacted.contains("<redacted>"));
+        assert!(!redacted.contains("very-secret-password"));
     }
 }

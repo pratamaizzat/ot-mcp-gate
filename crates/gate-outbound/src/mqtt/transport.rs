@@ -12,13 +12,13 @@ use rumqttc::v5::mqttbytes::{Error as V5Error, v5};
 use rustls::crypto::ring;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use super::config::{MqttProtocolVersion, MqttQos};
+use super::config::{MqttAuth, MqttMinTlsVersion, MqttProtocolVersion, MqttQos};
 
 /// Maximum MQTT frame size accepted or emitted (1 MiB).
 pub(crate) const MAX_PACKET_SIZE: usize = 1024 * 1024;
@@ -69,14 +69,34 @@ impl MqttStream {
     }
 }
 
-/// Builds a fail-closed `rustls::ClientConfig` trusting only `tls_ca_pem`.
+/// TLS trust and optional mTLS client identity parameters for `mqtts://`.
+#[derive(Clone, Copy)]
+pub(crate) struct MqttTlsParams<'a> {
+    pub(crate) ca_pem: Option<&'a [u8]>,
+    pub(crate) client_cert_pem: Option<&'a [u8]>,
+    pub(crate) client_key_pem: Option<&'a [u8]>,
+    pub(crate) min_version: MqttMinTlsVersion,
+}
+
+/// Connection parameters for [`open_stream`].
+#[derive(Clone, Copy)]
+pub(crate) struct OpenStreamParams<'a> {
+    pub(crate) is_tls: bool,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) tls: MqttTlsParams<'a>,
+    pub(crate) server_name_override: Option<&'a str>,
+    pub(crate) timeout: Duration,
+}
+
+/// Builds a fail-closed `rustls::ClientConfig` trusting only `ca_pem`, with optional mTLS.
 ///
 /// # Errors
 ///
-/// Returns [`GateError::ConnectorError`] if `tls_ca_pem` is missing, contains
-/// malformed PEM data, yields zero certificates, or TLS configuration fails.
-pub(crate) fn build_tls_config(tls_ca_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>, GateError> {
-    let Some(pem) = tls_ca_pem else {
+/// Returns [`GateError::ConnectorError`] if `ca_pem` is missing/malformed, client
+/// mTLS cert/key pairing is invalid, or TLS configuration fails.
+pub(crate) fn build_tls_config(params: MqttTlsParams<'_>) -> Result<Arc<ClientConfig>, GateError> {
+    let Some(pem) = params.ca_pem else {
         return Err(GateError::ConnectorError {
             reason: "mqtts:// requires tls_ca_pem to be configured".to_owned(),
         });
@@ -104,13 +124,48 @@ pub(crate) fn build_tls_config(tls_ca_pem: Option<&[u8]>) -> Result<Arc<ClientCo
         reason = "Cargo.toml configures rustls with the ring crypto provider only"
     )]
     let provider = Arc::new(ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let versions: &[&'static rustls::SupportedProtocolVersion] = match params.min_version {
+        MqttMinTlsVersion::Tls12 => &[&rustls::version::TLS13, &rustls::version::TLS12],
+        MqttMinTlsVersion::Tls13 => &[&rustls::version::TLS13],
+    };
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
         .map_err(|err| GateError::ConnectorError {
             reason: format!("failed to configure TLS protocol versions: {err}"),
         })?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .with_root_certificates(root_store);
+
+    let config = match (params.client_cert_pem, params.client_key_pem) {
+        (Some(cert_pem), Some(key_pem)) => {
+            let mut certs = Vec::new();
+            for item in CertificateDer::pem_slice_iter(cert_pem) {
+                certs.push(item.map_err(|err| GateError::ConnectorError {
+                    reason: format!("invalid mTLS client certificate PEM: {err}"),
+                })?);
+            }
+            if certs.is_empty() {
+                return Err(GateError::ConnectorError {
+                    reason: "mTLS client certificate PEM contained no certificates".to_owned(),
+                });
+            }
+            let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|err| {
+                GateError::ConnectorError {
+                    reason: format!("invalid mTLS client private key PEM: {err}"),
+                }
+            })?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|err| GateError::ConnectorError {
+                    reason: format!("invalid mTLS client certificate/key pair: {err}"),
+                })?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(GateError::ConnectorError {
+                reason: "mTLS requires both client certificate and private key".to_owned(),
+            });
+        }
+    };
     Ok(Arc::new(config))
 }
 
@@ -119,19 +174,15 @@ pub(crate) fn build_tls_config(tls_ca_pem: Option<&[u8]>) -> Result<Arc<ClientCo
 /// # Errors
 ///
 /// Returns [`GateError::ConnectorError`] on DNS, TCP, TLS, or timeout failures.
-pub(crate) async fn open_stream(
-    is_tls: bool,
-    host: &str,
-    port: u16,
-    tls_ca_pem: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<MqttStream, GateError> {
-    let tls_config = if is_tls {
-        Some(build_tls_config(tls_ca_pem)?)
+pub(crate) async fn open_stream(params: OpenStreamParams<'_>) -> Result<MqttStream, GateError> {
+    let tls_config = if params.is_tls {
+        Some(build_tls_config(params.tls)?)
     } else {
         None
     };
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+    let host = params.host;
+    let port = params.port;
+    let tcp = tokio::time::timeout(params.timeout, TcpStream::connect((host, port)))
         .await
         .map_err(|err| GateError::ConnectorError {
             reason: format!("MQTT TCP connect to {host}:{port} timed out: {err}"),
@@ -142,12 +193,13 @@ pub(crate) async fn open_stream(
     let Some(config) = tls_config else {
         return Ok(MqttStream::Plain(tcp));
     };
+    let sni_host = params.server_name_override.unwrap_or(host);
     let server_name =
-        ServerName::try_from(host.to_owned()).map_err(|err| GateError::ConnectorError {
-            reason: format!("invalid TLS server name `{host}`: {err}"),
+        ServerName::try_from(sni_host.to_owned()).map_err(|err| GateError::ConnectorError {
+            reason: format!("invalid TLS server name `{sni_host}`: {err}"),
         })?;
     let connector = TlsConnector::from(config);
-    let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+    let tls_stream = tokio::time::timeout(params.timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|err| GateError::ConnectorError {
             reason: format!("MQTT TLS handshake with {host}:{port} timed out: {err}"),
@@ -269,12 +321,16 @@ impl MqttFramed {
         &mut self,
         client_id: &str,
         keep_alive_secs: u16,
+        auth: &MqttAuth,
     ) -> Result<(), GateError> {
         match self.protocol {
             MqttProtocolVersion::V311 => {
                 let mut connect = v4::Connect::new(client_id);
                 connect.keep_alive = keep_alive_secs;
                 connect.clean_session = true;
+                if let MqttAuth::UsernamePassword { username, password } = auth {
+                    let _updated = connect.set_login(username.clone(), password.clone());
+                }
                 self.write_v4(&v4::Packet::Connect(connect)).await
             }
             MqttProtocolVersion::V5 => {
@@ -284,7 +340,13 @@ impl MqttFramed {
                     clean_start: true,
                     properties: None,
                 };
-                self.write_v5(&v5::Packet::Connect(connect, None, None))
+                let login = match auth {
+                    MqttAuth::Anonymous => None,
+                    MqttAuth::UsernamePassword { username, password } => {
+                        Some(v5::Login::new(username.clone(), password.clone()))
+                    }
+                };
+                self.write_v5(&v5::Packet::Connect(connect, None, login))
                     .await
             }
         }
@@ -580,30 +642,29 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        InboundPacket, MAX_PACKET_SIZE, MqttFramed, MqttProtocolVersion, MqttQos, MqttStream,
-        build_tls_config, map_v4_packet, map_v5_packet, open_stream,
+        InboundPacket, MAX_PACKET_SIZE, MqttFramed, MqttMinTlsVersion, MqttProtocolVersion,
+        MqttQos, MqttStream, MqttTlsParams, OpenStreamParams, build_tls_config, map_v4_packet,
+        map_v5_packet, open_stream,
     };
 
     #[test]
     fn tls_config_fails_closed_on_missing_or_invalid_pem() {
-        assert!(matches!(
-            build_tls_config(None),
-            Err(GateError::ConnectorError { .. })
-        ));
-        assert!(matches!(
-            build_tls_config(Some(b"")),
-            Err(GateError::ConnectorError { .. })
-        ));
-        assert!(matches!(
-            build_tls_config(Some(b"not a valid pem")),
-            Err(GateError::ConnectorError { .. })
-        ));
-        assert!(matches!(
-            build_tls_config(Some(
-                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
-            )),
-            Err(GateError::ConnectorError { .. })
-        ));
+        for bad_ca in [
+            None,
+            Some(b"".as_slice()),
+            Some(b"not a valid pem".as_slice()),
+            Some(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".as_slice()),
+        ] {
+            drop(
+                build_tls_config(MqttTlsParams {
+                    ca_pem: bad_ca,
+                    client_cert_pem: None,
+                    client_key_pem: None,
+                    min_version: MqttMinTlsVersion::Tls12,
+                })
+                .unwrap_err(),
+            );
+        }
     }
 
     #[test]
@@ -1111,13 +1172,19 @@ mod tests {
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = unused.local_addr().unwrap().port();
         drop(unused);
-        let err_conn = open_stream(
-            false,
-            "127.0.0.1",
-            closed_port,
-            None,
-            Duration::from_secs(5),
-        )
+        let err_conn = open_stream(OpenStreamParams {
+            is_tls: false,
+            host: "127.0.0.1",
+            port: closed_port,
+            tls: MqttTlsParams {
+                ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                min_version: MqttMinTlsVersion::Tls12,
+            },
+            server_name_override: None,
+            timeout: Duration::from_secs(5),
+        })
         .await
         .unwrap_err();
         assert!(
