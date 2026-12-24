@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Normalize OPC-UA endpoint URIs to the standard `opc.tcp://` transport scheme in UA-TCP `HEL` and `CreateSessionRequest` messages, and accept `opc.tcp://` alongside `opcua://` in YAML policy endpoints (#17).
+- Support all six OPC 10000-6 `NodeId` binary encodings—adding `Guid` (`0x04`) and `ByteString` (`0x05`) alongside `ns=<u16>;g=<uuid>` and `ns=<u16>;b=<base64>` string forms—plus `ExpandedNodeId` decoding in `ExtensionObject` so `CreateSessionResponse.authenticationToken` and `sessionId` work with `async-opcua`, `UA-.NETStandard`, `open62541`, and `Eclipse Milo` (#18).
 
 ## [0.1.1] - 2026-12-22
 

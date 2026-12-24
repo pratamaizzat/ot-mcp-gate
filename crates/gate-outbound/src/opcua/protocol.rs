@@ -569,7 +569,7 @@ pub fn write_binary_extension_object(
 ///
 /// Returns [`GateError::ConnectorError`] on unknown encoding flags or truncation.
 pub fn read_extension_object(cursor: &mut ByteCursor<'_>) -> Result<ExtensionObject, GateError> {
-    let type_id = cursor.read_node_id()?;
+    let type_id = cursor.read_expanded_node_id()?;
     let encoding = cursor.read_u8()?;
     let body = match encoding {
         EXTENSION_BODY_NONE => None,
@@ -731,7 +731,10 @@ fn expect_numeric_zero_node(node_id: &UaNodeId) -> Result<u32, GateError> {
             namespace: 0,
             identifier,
         } => Ok(*identifier),
-        other @ (UaNodeId::Numeric { .. } | UaNodeId::String { .. }) => Err(codec_err(format!(
+        other @ (UaNodeId::Numeric { .. }
+        | UaNodeId::String { .. }
+        | UaNodeId::Guid { .. }
+        | UaNodeId::ByteString { .. }) => Err(codec_err(format!(
             "expected namespace-0 numeric service NodeId, got {other}"
         ))),
     }
@@ -1428,6 +1431,18 @@ mod tests {
         let parsed_xml = read_extension_object(&mut ByteCursor::new(ext_xml.as_slice())).unwrap();
         assert_eq!(parsed_xml.body, Some(b"<x/>".to_vec()));
 
+        let mut ext_expanded = ByteWriter::new();
+        ext_expanded.write_u8(0xC0);
+        ext_expanded.write_u8(42);
+        ext_expanded.write_ua_string(Some("urn:ext")).unwrap();
+        ext_expanded.write_u32(3);
+        ext_expanded.write_u8(0x01);
+        ext_expanded.write_ua_byte_string(Some(b"body")).unwrap();
+        let parsed_expanded =
+            read_extension_object(&mut ByteCursor::new(ext_expanded.as_slice())).unwrap();
+        assert_eq!(parsed_expanded.type_id, UaNodeId::numeric(0, 42));
+        assert_eq!(parsed_expanded.body.as_deref(), Some(b"body".as_slice()));
+
         let mut ext_bad = ByteWriter::new();
         ext_bad.write_node_id(&UaNodeId::numeric(0, 1)).unwrap();
         ext_bad.write_u8(0x09);
@@ -1485,23 +1500,25 @@ mod tests {
             Err(GateError::ConnectorError { .. })
         ));
 
-        let bad_sym = {
+        for bad_node in [
+            UaNodeId::String {
+                namespace: 2,
+                identifier: "bad".to_owned(),
+            },
+            UaNodeId::guid(0, [1_u8; 16]),
+            UaNodeId::byte_string(0, vec![1, 2, 3]),
+        ] {
             let mut w = ByteWriter::new();
             w.write_u32(1);
             w.write_u32(2);
             w.write_u32(3);
             w.write_u32(4);
-            w.write_node_id(&UaNodeId::String {
-                namespace: 2,
-                identifier: "bad".to_owned(),
-            })
-            .unwrap();
-            w.into_bytes()
-        };
-        assert!(matches!(
-            decode_symmetric_prefix(&bad_sym),
-            Err(GateError::ConnectorError { .. })
-        ));
+            w.write_node_id(&bad_node).unwrap();
+            assert!(matches!(
+                decode_symmetric_prefix(&w.into_bytes()),
+                Err(GateError::ConnectorError { .. })
+            ));
+        }
     }
 
     #[test]
