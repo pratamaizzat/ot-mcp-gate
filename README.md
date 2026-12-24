@@ -71,7 +71,7 @@ circuit_breaker:
 
 assets:
   - path: acme/jakarta/packaging/line-1/filler-01
-    endpoint: opcua://plc-filler-01.ot.local:4840
+    endpoint: opc.tcp://plc-filler-01.ot.local:4840 # opcua:// is also accepted and normalized to opc.tcp:// on the wire
     tags:
       - name: line_speed_rpm
         node: "ns=2;s=Filler01.SpeedRPM"

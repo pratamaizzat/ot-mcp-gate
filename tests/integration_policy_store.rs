@@ -385,4 +385,29 @@ assets:
         ));
         assert_eq!(dir_entries_sorted(dir.path()), vec!["not-a-dir"]);
     }
+
+    #[test]
+    fn roundtrips_opc_tcp_endpoint_uri_in_policy_yaml() {
+        let yaml = r#"
+assets:
+  - path: acme/plant-opc
+    endpoint: opc.tcp://plc.local:4840
+    max_polls_per_second: 2
+    tags:
+      - name: temp
+        node: "ns=2;s=Temperature"
+        data_type: float64
+        access: read
+"#;
+        let policy = parse_policy_yaml(yaml).unwrap();
+        let asset = &policy.assets[&Isa95Path::parse("acme/plant-opc").unwrap()];
+        assert_eq!(asset.endpoint.as_str(), "opc.tcp://plc.local:4840");
+        assert_eq!(
+            asset.endpoint.scheme(),
+            ot_mcp_gate_core::domain::policy::ProtocolScheme::Opcua
+        );
+        let serialized = serialize_policy_yaml(&policy).unwrap();
+        assert!(serialized.contains("opc.tcp://plc.local:4840"));
+        assert_eq!(parse_policy_yaml(&serialized).unwrap(), policy);
+    }
 }

@@ -71,7 +71,7 @@ pub enum ProtocolScheme {
     Mqtt,
     /// TLS-encrypted MQTT UNS (`mqtts://`).
     Mqtts,
-    /// OPC-UA binary TCP (`opcua://`).
+    /// OPC-UA binary TCP (`opc.tcp://` or legacy `opcua://`).
     Opcua,
 }
 
@@ -87,7 +87,7 @@ impl ProtocolScheme {
             "modbus" => Ok(Self::Modbus),
             "mqtt" => Ok(Self::Mqtt),
             "mqtts" => Ok(Self::Mqtts),
-            "opcua" => Ok(Self::Opcua),
+            "opcua" | "opc.tcp" => Ok(Self::Opcua),
             other => Err(GateError::UnsupportedProtocol {
                 scheme: other.to_owned(),
             }),
@@ -630,6 +630,7 @@ mod tests {
             ("mqtt://broker:1883", ProtocolScheme::Mqtt, "mqtt"),
             ("mqtts://broker:8883", ProtocolScheme::Mqtts, "mqtts"),
             ("opcua://plc:4840", ProtocolScheme::Opcua, "opcua"),
+            ("opc.tcp://plc:4840", ProtocolScheme::Opcua, "opcua"),
         ] {
             let parsed = EndpointUri::parse(uri).unwrap();
             assert_eq!(parsed.scheme(), scheme);
@@ -638,30 +639,24 @@ mod tests {
             assert_eq!(scheme.as_str(), expected_str);
             assert_eq!(scheme.to_string(), expected_str);
         }
-        assert!(matches!(
-            EndpointUri::parse("ftp://plc:21"),
-            Err(GateError::UnsupportedProtocol { .. })
-        ));
-        assert!(matches!(
-            EndpointUri::parse("opcda://host"),
-            Err(GateError::UnsupportedProtocol { .. })
-        ));
-        assert!(matches!(
-            EndpointUri::parse("opcua://"),
-            Err(GateError::InvalidEndpointUri { .. })
-        ));
-        assert!(matches!(
-            EndpointUri::parse("sim://a\0b"),
-            Err(GateError::InvalidEndpointUri { .. })
-        ));
-        assert!(matches!(
-            EndpointUri::parse("sim:// plant "),
-            Err(GateError::InvalidEndpointUri { .. })
-        ));
-        assert!(matches!(
-            EndpointUri::parse("missing-scheme"),
-            Err(GateError::InvalidEndpointUri { .. })
-        ));
+        for bad_proto in ["ftp://plc:21", "opc.https://plc:4840", "opcda://host"] {
+            assert!(matches!(
+                EndpointUri::parse(bad_proto),
+                Err(GateError::UnsupportedProtocol { .. })
+            ));
+        }
+        for bad_uri in [
+            "opcua://",
+            "opc.tcp://",
+            "sim://a\0b",
+            "sim:// plant ",
+            "missing-scheme",
+        ] {
+            assert!(matches!(
+                EndpointUri::parse(bad_uri),
+                Err(GateError::InvalidEndpointUri { .. })
+            ));
+        }
     }
 
     #[test]
