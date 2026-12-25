@@ -10,18 +10,30 @@ documentation = "https://docs.rs/ot-mcp-gate-outbound"
 exclude = ["AGENTS.md"]
 
 [dependencies]
+aes = "0.9"
 bytes = "1.10.1"
+cbc = "0.2"
+getrandom = "0.4"
+hmac = "0.13"
 ot-mcp-gate-core = { version = "0.1.1", path = "../gate-core" }
+rsa = { version = "0.10.0", features = ["sha1", "pkcs1v15"] }
 rumqttc = { version = "0.25.1", default-features = false }
 rustls = { version = "0.23.25", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.11.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
-sha2 = "0.10.8"
+sha1 = "0.11"
+sha2 = "0.11"
+subtle = "2.6"
 tokio = { version = "1.44.2", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 tokio-modbus = { version = "0.17.0", default-features = false, features = ["tcp"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
+x509-cert = "0.3.2"
 yaml-rust2 = "0.10.1"
+zeroize = "1.8"
+
+[dev-dependencies]
+x509-cert = { version = "0.3.2", features = ["builder"] }
 
 [lints]
 workspace = true

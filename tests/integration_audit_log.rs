@@ -366,6 +366,7 @@ fn lifecycle_events(path: &Isa95Path, sp: &TagName) -> Vec<AuditEvent> {
             asset_path: path.clone(),
             tag_name: sp.clone(),
             value: TagValue::Bool(true),
+            transport_security: Some("sim:in_memory".to_owned()),
         },
         AuditEvent::WriteFailed {
             timestamp_utc_ms: 1_700_000_000_015,
@@ -374,6 +375,7 @@ fn lifecycle_events(path: &Isa95Path, sp: &TagName) -> Vec<AuditEvent> {
             asset_path: path.clone(),
             tag_name: sp.clone(),
             reason: "plc disconnected".to_owned(),
+            transport_security: None,
         },
         AuditEvent::ApprovalStatusQueried {
             timestamp_utc_ms: 1_700_000_000_016,
@@ -516,6 +518,7 @@ mod tests {
             asset_path: asset_path("acme/plant1"),
             tag_name: tag_name("mode"),
             value: TagValue::String("auto".to_owned()),
+            transport_security: None,
         });
         for (idx, event) in events.iter().enumerate() {
             let receipt = log.append(event.clone()).await.unwrap();

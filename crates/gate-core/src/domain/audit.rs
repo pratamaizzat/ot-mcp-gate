@@ -184,6 +184,8 @@ pub enum AuditEvent {
         tag_name: TagName,
         /// Executed typed value.
         value: TagValue,
+        /// Non-secret summary of negotiated/configured transport security posture.
+        transport_security: Option<String>,
     },
     /// An approved OT write failed on connector execution.
     WriteFailed {
@@ -199,6 +201,8 @@ pub enum AuditEvent {
         tag_name: TagName,
         /// Connector error message.
         reason: String,
+        /// Non-secret summary of negotiated/configured transport security posture.
+        transport_security: Option<String>,
     },
     /// A read-only approval status query succeeded.
     ApprovalStatusQueried {

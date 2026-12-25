@@ -72,6 +72,7 @@ circuit_breaker:
 assets:
   - path: acme/jakarta/packaging/line-1/filler-01
     endpoint: opc.tcp://plc-filler-01.ot.local:4840 # opcua:// is also accepted and normalized to opc.tcp:// on the wire
+    connection_profile: plc-filler-01 # resolves PKI/credentials/egress from host-only --connections YAML
     tags:
       - name: line_speed_rpm
         node: "ns=2;s=Filler01.SpeedRPM"
@@ -89,14 +90,70 @@ assets:
           max: 1200.0
 ```
 
+Credentials, certificates, and DMZ IP egress allowlists stay isolated outside Web-UI-editable `policy.yaml` in a host-only `connections.yaml` passed via `--connections ./connections.yaml --certs-dir ./certs`:
+
+```yaml
+egress:
+  allow_loopback: false
+  allowed_cidrs: ["10.20.0.0/16"]
+
+profiles:
+  plc-filler-01:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://plc-filler-01.ot.local:4840"]
+    security_policy: basic256sha256 # or aes128_sha256_rsaoaep, aes256_sha256_rsapss
+    security_mode: sign_and_encrypt
+    client_cert_path: "client/gate.der"
+    client_key_path: "client/gate.key"
+    server_trust_cert_path: "trusted/plc-filler-01.der"
+    expected_server_app_uri: "urn:plc-filler-01:opcua"
+    auth:
+      type: username_password # or x509 / anonymous
+      username: "ot-mcp-gate"
+      password_env: "OT_MCP_GATE_OT_FILLER_PASSWORD"
+
+  broker-uns:
+    protocol: mqtts
+    allowed_endpoints: ["mqtts://uns-broker.ot.local:8883"]
+    tls:
+      ca_cert_path: "trusted/uns-ca.pem"
+      client_cert_path: "client/gate.pem"
+      client_key_path: "client/gate.key"
+      server_name: "uns-broker.ot.local"
+      min_tls_version: "1.3"
+    auth:
+      type: username_password
+      username: "ot-mcp-gate"
+      password_env: "OT_MCP_GATE_OT_MQTT_PASSWORD"
+
+  mbaps-meter:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://meter-01.ot.local:802/1"]
+    allow_broadcast_unit_id: false # fail-closed guard against unit ID 0 broadcast writes
+    tls:
+      ca_cert_path: "trusted/modbus-ca.pem"
+      client_cert_path: "client/gate.pem"
+      client_key_path: "client/gate.key"
+```
+
 ## CLI Quick Start
 
 ```sh
+# Generate an OPC-UA / OT mTLS client keypair (or pass --csr for an enterprise CA)
+ot-mcp-gate pki init --out-dir ./certs/client --name gate
+# Then copy ./certs/client/gate.der to your OPC-UA server's trusted cert store
+# (e.g., UA-EdgeTranslator / Ignition / Kepware PKI/trusted/certs)
+ot-mcp-gate pki init --out-dir ./certs/client --name gate --csr
+ot-mcp-gate pki inspect --cert ./certs/client/gate.der
+
 # Generate a fail-closed starter policy (default_mode: read_only)
 ot-mcp-gate init --output ./policy.yaml
 
-# Strictly validate a policy file without starting network listeners
-ot-mcp-gate validate --policy ./policy.yaml
+# Strictly validate policy + connections + jailed PKI files without starting listeners
+ot-mcp-gate validate \
+  --policy ./policy.yaml \
+  --connections ./connections.yaml \
+  --certs-dir ./certs
 
 # Run immediately with the built-in sim:// plant simulator (read-only by default)
 ot-mcp-gate demo
@@ -104,6 +161,8 @@ ot-mcp-gate demo
 # Run in production (bare `ot-mcp-gate` is identical to `ot-mcp-gate run`)
 ot-mcp-gate run \
   --policy ./policy.yaml \
+  --connections ./connections.yaml \
+  --certs-dir ./certs \
   --audit-log ./audit.jsonl \
   --ui-bind 127.0.0.1:8787 \
   --mcp-bind 127.0.0.1:8788 \
@@ -126,6 +185,9 @@ ot-mcp-gate service uninstall
 | Variable | Purpose |
 | --- | --- |
 | `OT_MCP_GATE_POLICY` | Default path for `--policy` |
+| `OT_MCP_GATE_CONNECTIONS` | Default path for `--connections` |
+| `OT_MCP_GATE_CERTS_DIR` | Default root directory for `--certs-dir` |
+| `OT_MCP_GATE_OT_*` | Required prefix for OT connector credential env vars referenced in `connections.yaml` |
 | `OT_MCP_GATE_AUDIT_LOG` | Default path for `--audit-log` |
 | `OT_MCP_GATE_UI_TOKEN` | Required bearer/session token when `--ui-bind` is non-loopback |
 | `OT_MCP_GATE_MCP_TOKEN` | Required bearer token when `--mcp-bind` is non-loopback |
@@ -136,9 +198,13 @@ ot-mcp-gate service uninstall
 docker build -t ot-mcp-gate:0.1.1 .
 docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
   -v "$(pwd)/policy.yaml:/etc/ot-mcp-gate/policy.yaml:ro" \
+  -v "$(pwd)/connections.yaml:/etc/ot-mcp-gate/connections.yaml:ro" \
+  -v "$(pwd)/certs:/etc/ot-mcp-gate/certs:ro" \
   -v "$(pwd)/audit:/var/lib/ot-mcp-gate" \
   ot-mcp-gate:0.1.1 run \
   --policy /etc/ot-mcp-gate/policy.yaml \
+  --connections /etc/ot-mcp-gate/connections.yaml \
+  --certs-dir /etc/ot-mcp-gate/certs \
   --audit-log /var/lib/ot-mcp-gate/audit.jsonl
 ```
 
@@ -209,7 +275,7 @@ cargo install ot-mcp-gate --locked
 
 ### From source
 
-Requires Rust 1.85 or later (Edition 2024).
+Requires Rust 1.101 or later (Edition 2024).
 
 ```sh
 git clone https://github.com/pratamaizzat/ot-mcp-gate.git

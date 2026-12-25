@@ -1,4 +1,6 @@
-//! UA-TCP framing and UA Binary service message codecs (`SecurityPolicy::None`).
+//! UA-TCP framing and UA Binary service message codecs.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ot_mcp_gate_core::domain::error::GateError;
 
@@ -23,10 +25,25 @@ pub const HEADER_LEN: usize = 8;
 pub const DEFAULT_BUFFER_SIZE: u32 = 65_536;
 
 /// Default maximum chunk count advertised during `HEL`.
-pub const DEFAULT_MAX_CHUNK_COUNT: u32 = 1;
+pub const DEFAULT_MAX_CHUNK_COUNT: u32 = 64;
 
 /// Final chunk marker (`'F'`).
 pub const CHUNK_FINAL: u8 = b'F';
+
+/// Intermediate chunk marker (`'C'`).
+pub const CHUNK_INTERMEDIATE: u8 = b'C';
+
+/// Abort chunk marker (`'A'`).
+pub const CHUNK_ABORT: u8 = b'A';
+
+/// Standard OPC-UA binary encoding `NodeId` for `ServiceFault`.
+pub const NODE_SERVICE_FAULT: u32 = 397;
+
+/// Standard OPC-UA binary encoding `NodeId` for `GetEndpointsRequest`.
+pub const NODE_GET_ENDPOINTS_REQUEST: u32 = 428;
+
+/// Standard OPC-UA binary encoding `NodeId` for `GetEndpointsResponse`.
+pub const NODE_GET_ENDPOINTS_RESPONSE: u32 = 431;
 
 /// Standard OPC-UA binary encoding `NodeId` for `OpenSecureChannelRequest`.
 pub const NODE_OPEN_SECURE_CHANNEL_REQUEST: u32 = 446;
@@ -73,6 +90,9 @@ pub const NODE_ANONYMOUS_IDENTITY_TOKEN: u32 = 321;
 /// Standard OPC-UA binary encoding `NodeId` for `UserNameIdentityToken`.
 pub const NODE_USERNAME_IDENTITY_TOKEN: u32 = 324;
 
+/// Standard OPC-UA binary encoding `NodeId` for `X509IdentityToken`.
+pub const NODE_X509_IDENTITY_TOKEN: u32 = 327;
+
 /// Standard OPC-UA `Value` attribute identifier.
 pub const ATTRIBUTE_ID_VALUE: u32 = 13;
 
@@ -85,8 +105,17 @@ pub const APPLICATION_TYPE_CLIENT: u32 = 1;
 /// Standard OPC-UA `SecurityTokenRequestType::Issue` discriminant.
 pub const TOKEN_REQUEST_TYPE_ISSUE: u32 = 0;
 
+/// Standard OPC-UA `SecurityTokenRequestType::Renew` discriminant.
+pub const TOKEN_REQUEST_TYPE_RENEW: u32 = 1;
+
 /// Standard OPC-UA `MessageSecurityMode::None` discriminant.
 pub const SECURITY_MODE_NONE: u32 = 1;
+
+const FILETIME_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+const TICKS_PER_SEC: u64 = 10_000_000;
+const NANOS_PER_TICK: u64 = 100;
+const DEFAULT_TRANSPORT_PROFILE_URI: &str =
+    "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary";
 
 const EXTENSION_BODY_NONE: u8 = 0x00;
 const EXTENSION_BODY_BYTE_STRING: u8 = 0x01;
@@ -182,7 +211,7 @@ impl FrameHeader {
     pub fn decode(bytes: [u8; HEADER_LEN]) -> Result<Self, GateError> {
         let msg_type = MessageType::parse([bytes[0], bytes[1], bytes[2]])?;
         let chunk_type = bytes[3];
-        if chunk_type != CHUNK_FINAL {
+        if !matches!(chunk_type, CHUNK_FINAL | CHUNK_INTERMEDIATE | CHUNK_ABORT) {
             return Err(codec_err(format!(
                 "unsupported UA-TCP chunk type 0x{chunk_type:02X}"
             )));
@@ -400,18 +429,46 @@ pub struct RequestHeader {
     pub timeout_hint: u32,
 }
 
+/// Converts a duration since [`UNIX_EPOCH`] into Windows FILETIME 100-nanosecond ticks.
+#[must_use]
+pub fn duration_to_opcua_filetime(duration: std::time::Duration) -> i64 {
+    let unix_secs = duration.as_secs();
+    let subsec_ticks = u64::from(duration.subsec_nanos()) / NANOS_PER_TICK;
+    let total_ticks = unix_secs
+        .saturating_add(FILETIME_UNIX_EPOCH_SECS)
+        .saturating_mul(TICKS_PER_SEC)
+        .saturating_add(subsec_ticks);
+    i64::try_from(total_ticks).unwrap_or(i64::MAX)
+}
+
+/// Returns the current UTC time in Windows FILETIME 100-nanosecond ticks since `1601-01-01T00:00:00Z`.
+#[must_use]
+pub fn opcua_utc_now_filetime() -> i64 {
+    let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return 0;
+    };
+    duration_to_opcua_filetime(duration)
+}
+
 impl RequestHeader {
-    /// Builds a minimal `RequestHeader` with default diagnostics and empty audit ID.
+    /// Builds a `RequestHeader` with current UTC FILETIME timestamp and empty audit ID.
     #[must_use]
-    pub const fn new(authentication_token: UaNodeId, request_handle: u32, timeout_ms: u32) -> Self {
+    pub fn new(authentication_token: UaNodeId, request_handle: u32, timeout_ms: u32) -> Self {
         Self {
             authentication_token,
-            timestamp: 0,
+            timestamp: opcua_utc_now_filetime(),
             request_handle,
             return_diagnostics: 0,
             audit_entry_id: None,
             timeout_hint: timeout_ms,
         }
+    }
+
+    /// Attaches an operator/trace `auditEntryId` to this `RequestHeader`.
+    #[must_use]
+    pub fn with_audit_entry_id(mut self, audit_entry_id: String) -> Self {
+        self.audit_entry_id = Some(audit_entry_id);
+        self
     }
 
     /// Encodes this request header in UA Binary format.
@@ -740,7 +797,336 @@ fn expect_numeric_zero_node(node_id: &UaNodeId) -> Result<u32, GateError> {
     }
 }
 
-/// Encodes an `OpenSecureChannelRequest` payload.
+/// Decodes an OPC-UA `ServiceFault` (`NodeId = 397`) response payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if the response header cannot be decoded.
+pub fn decode_service_fault(cursor: &mut ByteCursor<'_>) -> Result<ResponseHeader, GateError> {
+    ResponseHeader::decode(cursor)
+}
+
+/// Encodes an OPC-UA `ServiceFault` (`NodeId = 397`) response payload.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_service_fault(header: &ResponseHeader) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(32);
+    header.encode(&mut writer)?;
+    Ok(writer.into_bytes())
+}
+
+/// OPC-UA `SignatureData` structure.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignatureData {
+    /// Signature algorithm URI (`Option<String>`).
+    pub algorithm: Option<String>,
+    /// Raw signature bytes (`Option<Vec<u8>>`).
+    pub signature: Option<Vec<u8>>,
+}
+
+impl SignatureData {
+    /// Encodes `SignatureData` in UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding fails.
+    pub fn encode(&self, writer: &mut ByteWriter) -> Result<(), GateError> {
+        writer.write_ua_string(self.algorithm.as_deref())?;
+        writer.write_ua_byte_string(self.signature.as_deref())
+    }
+
+    /// Decodes `SignatureData` from UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or oversized fields.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let algorithm = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let signature = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        Ok(Self {
+            algorithm,
+            signature,
+        })
+    }
+}
+
+/// OPC-UA `UserTokenType` enumeration (`Part 4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserTokenType {
+    /// Anonymous token (`0`).
+    Anonymous,
+    /// Username/password token (`1`).
+    UserName,
+    /// X.509 certificate token (`2`).
+    Certificate,
+    /// WS-Security / JWT issued token (`3`).
+    IssuedToken,
+}
+
+impl UserTokenType {
+    /// Returns the wire `u32` discriminant.
+    #[must_use]
+    pub const fn wire_value(self) -> u32 {
+        match self {
+            Self::Anonymous => 0,
+            Self::UserName => 1,
+            Self::Certificate => 2,
+            Self::IssuedToken => 3,
+        }
+    }
+
+    /// Parses a wire `u32` discriminant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for unknown token type codes.
+    pub fn from_wire_value(value: u32) -> Result<Self, GateError> {
+        match value {
+            0 => Ok(Self::Anonymous),
+            1 => Ok(Self::UserName),
+            2 => Ok(Self::Certificate),
+            3 => Ok(Self::IssuedToken),
+            other => Err(codec_err(format!("unknown OPC-UA UserTokenType {other}"))),
+        }
+    }
+}
+
+/// OPC-UA `UserTokenPolicy` metadata returned in `EndpointDescription`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserTokenPolicy {
+    /// Server-assigned `policyId` string.
+    pub policy_id: String,
+    /// Token category (`Anonymous`, `UserName`, `Certificate`, `IssuedToken`).
+    pub token_type: UserTokenType,
+    /// Optional override security policy URI for protecting token secrets.
+    pub security_policy_uri: Option<String>,
+}
+
+impl UserTokenPolicy {
+    /// Encodes a `UserTokenPolicy` in UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding fails.
+    pub fn encode(&self, writer: &mut ByteWriter) -> Result<(), GateError> {
+        writer.write_ua_string(Some(self.policy_id.as_str()))?;
+        writer.write_u32(self.token_type.wire_value());
+        writer.write_ua_string(None)?;
+        writer.write_ua_string(None)?;
+        writer.write_ua_string(self.security_policy_uri.as_deref())
+    }
+
+    /// Decodes a `UserTokenPolicy` from UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or unknown token type.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let policy_id = cursor.read_ua_string(MAX_STRING_BYTES)?.unwrap_or_default();
+        let token_type = UserTokenType::from_wire_value(cursor.read_u32()?)?;
+        let _issued_token_type = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let _issuer_endpoint_url = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let security_policy_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        Ok(Self {
+            policy_id,
+            token_type,
+            security_policy_uri,
+        })
+    }
+}
+
+/// OPC-UA `EndpointDescription` metadata returned by `GetEndpoints` and `CreateSession`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointDescription {
+    /// Endpoint URI (e.g., `opc.tcp://host:4840`).
+    pub endpoint_url: String,
+    /// Server application instance X.509 DER certificate bytes.
+    pub server_certificate: Option<Vec<u8>>,
+    /// Wire `MessageSecurityMode` (`1 = None`, `2 = Sign`, `3 = SignAndEncrypt`).
+    pub security_mode: u32,
+    /// `SecurityPolicy` URI supported by this endpoint.
+    pub security_policy_uri: String,
+    /// Supported user identity token policies on this endpoint.
+    pub user_identity_tokens: Vec<UserTokenPolicy>,
+}
+
+impl EndpointDescription {
+    /// Encodes an `EndpointDescription` in UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if encoding or array conversion fails.
+    pub fn encode(&self, writer: &mut ByteWriter) -> Result<(), GateError> {
+        writer.write_ua_string(Some(self.endpoint_url.as_str()))?;
+        writer.write_ua_string(Some("urn:ot-mcp-gate:server"))?;
+        writer.write_ua_string(Some("urn:ot-mcp-gate:product"))?;
+        writer.write_localized_text(&LocalizedText {
+            locale: None,
+            text: Some("ot-mcp-gate".to_owned()),
+        })?;
+        writer.write_u32(0);
+        writer.write_ua_string(None)?;
+        writer.write_ua_string(None)?;
+        writer.write_i32(0);
+        writer.write_ua_byte_string(self.server_certificate.as_deref())?;
+        writer.write_u32(self.security_mode);
+        writer.write_ua_string(Some(self.security_policy_uri.as_str()))?;
+        let token_count = i32::try_from(self.user_identity_tokens.len())
+            .map_err(|err| codec_err(format!("UserTokenPolicy count overflows i32: {err}")))?;
+        writer.write_i32(token_count);
+        for token in &self.user_identity_tokens {
+            token.encode(writer)?;
+        }
+        writer.write_ua_string(Some(DEFAULT_TRANSPORT_PROFILE_URI))?;
+        writer.write_u8(1);
+        Ok(())
+    }
+
+    /// Decodes an `EndpointDescription` from UA Binary format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+    pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let endpoint_url = cursor.read_ua_string(MAX_STRING_BYTES)?.unwrap_or_default();
+        skip_application_description(cursor)?;
+        let server_certificate = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        let security_mode = cursor.read_u32()?;
+        let security_policy_uri = cursor.read_ua_string(MAX_STRING_BYTES)?.unwrap_or_default();
+        let token_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+        let mut user_identity_tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            user_identity_tokens.push(UserTokenPolicy::decode(cursor)?);
+        }
+        let _transport_profile_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+        let _security_level = cursor.read_u8()?;
+        Ok(Self {
+            endpoint_url,
+            server_certificate,
+            security_mode,
+            security_policy_uri,
+            user_identity_tokens,
+        })
+    }
+}
+
+fn skip_application_description(cursor: &mut ByteCursor<'_>) -> Result<(), GateError> {
+    let _app_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _prod_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _app_name = cursor.read_localized_text()?;
+    let _app_type = cursor.read_u32()?;
+    let _gateway_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let _disc_prof_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let disc_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..disc_count {
+        let _url = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    Ok(())
+}
+
+/// Decoded OPC-UA `AsymmetricAlgorithmSecurityHeader` preceding `OPN` bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsymmetricSecurityHeader {
+    /// Secure channel identifier (`0` on client initial `OPN` Issue).
+    pub channel_id: u32,
+    /// `SecurityPolicy` URI for this channel.
+    pub security_policy_uri: String,
+    /// Sender X.509 DER certificate (`None` when `SecurityPolicy::None`).
+    pub sender_certificate: Option<Vec<u8>>,
+    /// 20-byte SHA-1 receiver certificate thumbprint (`None` when `SecurityPolicy::None`).
+    pub receiver_cert_thumbprint: Option<Vec<u8>>,
+}
+
+impl AsymmetricSecurityHeader {
+    /// Serializes `channel_id` and `AsymmetricAlgorithmSecurityHeader` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if any field overflows limits.
+    pub fn encode(&self) -> Result<Vec<u8>, GateError> {
+        let mut writer = ByteWriter::with_capacity(128);
+        writer.write_u32(self.channel_id);
+        writer.write_ua_string(Some(self.security_policy_uri.as_str()))?;
+        writer.write_ua_byte_string(self.sender_certificate.as_deref())?;
+        writer.write_ua_byte_string(self.receiver_cert_thumbprint.as_deref())?;
+        Ok(writer.into_bytes())
+    }
+
+    /// Decodes an `AsymmetricSecurityHeader` from an `OPN` body and returns `(header, offset)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on truncation or missing `securityPolicyUri`.
+    pub fn decode_with_offset(opn_body: &[u8]) -> Result<(Self, usize), GateError> {
+        let mut cursor = ByteCursor::new(opn_body);
+        let channel_id = cursor.read_u32()?;
+        let security_policy_uri = cursor
+            .read_ua_string(MAX_STRING_BYTES)?
+            .ok_or_else(|| codec_err("OPN missing SecurityPolicyUri"))?;
+        let sender_certificate = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        let receiver_cert_thumbprint = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        Ok((
+            Self {
+                channel_id,
+                security_policy_uri,
+                sender_certificate,
+                receiver_cert_thumbprint,
+            },
+            cursor.position(),
+        ))
+    }
+}
+
+/// Parameters for `OpenSecureChannelRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSecureChannelParams<'a> {
+    /// `0` = Issue, `1` = Renew.
+    pub request_type: u32,
+    /// `1` = None, `2` = Sign, `3` = `SignAndEncrypt`.
+    pub security_mode: u32,
+    /// Optional client random nonce bytes.
+    pub client_nonce: Option<&'a [u8]>,
+    /// Requested token lifetime in milliseconds.
+    pub requested_lifetime_ms: u32,
+}
+
+/// Decoded `OpenSecureChannelRequest` fields for server/test inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedOpenSecureChannelRequest {
+    /// Decoded request header.
+    pub header: RequestHeader,
+    /// `0` = Issue, `1` = Renew.
+    pub request_type: u32,
+    /// Wire `MessageSecurityMode`.
+    pub security_mode: u32,
+    /// Optional client nonce bytes.
+    pub client_nonce: Option<Vec<u8>>,
+    /// Requested channel token lifetime in milliseconds.
+    pub requested_lifetime_ms: u32,
+}
+
+/// Encodes an `OpenSecureChannelRequest` payload with explicit security parameters.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if header or nonce encoding fails.
+pub fn encode_open_secure_channel_request_with_params(
+    request_header: &RequestHeader,
+    params: &OpenSecureChannelParams<'_>,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(96);
+    request_header.encode(&mut writer)?;
+    writer.write_u32(PROTOCOL_VERSION);
+    writer.write_u32(params.request_type);
+    writer.write_u32(params.security_mode);
+    writer.write_ua_byte_string(params.client_nonce)?;
+    writer.write_u32(params.requested_lifetime_ms);
+    Ok(writer.into_bytes())
+}
+
+/// Encodes an `OpenSecureChannelRequest` payload (`SecurityPolicy::None`).
 ///
 /// # Errors
 ///
@@ -749,14 +1135,113 @@ pub fn encode_open_secure_channel_request(
     request_header: &RequestHeader,
     requested_lifetime_ms: u32,
 ) -> Result<Vec<u8>, GateError> {
-    let mut writer = ByteWriter::with_capacity(64);
+    encode_open_secure_channel_request_with_params(
+        request_header,
+        &OpenSecureChannelParams {
+            request_type: TOKEN_REQUEST_TYPE_ISSUE,
+            security_mode: SECURITY_MODE_NONE,
+            client_nonce: None,
+            requested_lifetime_ms,
+        },
+    )
+}
+
+/// Decodes an `OpenSecureChannelRequest` payload (used by tests and mock servers).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_open_secure_channel_request(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<DecodedOpenSecureChannelRequest, GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let _protocol_version = cursor.read_u32()?;
+    let request_type = cursor.read_u32()?;
+    let security_mode = cursor.read_u32()?;
+    let client_nonce = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let requested_lifetime_ms = cursor.read_u32()?;
+    Ok(DecodedOpenSecureChannelRequest {
+        header,
+        request_type,
+        security_mode,
+        client_nonce,
+        requested_lifetime_ms,
+    })
+}
+
+/// Encodes a `GetEndpointsRequest` payload (`NodeId = 428`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_get_endpoints_request(
+    request_header: &RequestHeader,
+    endpoint_url: &str,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(96);
     request_header.encode(&mut writer)?;
-    writer.write_u32(PROTOCOL_VERSION);
-    writer.write_u32(TOKEN_REQUEST_TYPE_ISSUE);
-    writer.write_u32(SECURITY_MODE_NONE);
-    writer.write_ua_byte_string(None)?;
-    writer.write_u32(requested_lifetime_ms);
+    writer.write_ua_string(Some(endpoint_url))?;
+    writer.write_i32(0);
+    writer.write_i32(0);
     Ok(writer.into_bytes())
+}
+
+/// Decodes a `GetEndpointsRequest` payload into `(RequestHeader, endpoint_url)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed arrays.
+pub fn decode_get_endpoints_request(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, Option<String>), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let endpoint_url = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let locale_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..locale_count {
+        let _loc = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    let profile_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..profile_count {
+        let _prof = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    Ok((header, endpoint_url))
+}
+
+/// Encodes a `GetEndpointsResponse` payload (`NodeId = 431`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_get_endpoints_response(
+    response_header: &ResponseHeader,
+    endpoints: &[EndpointDescription],
+) -> Result<Vec<u8>, GateError> {
+    let count = i32::try_from(endpoints.len())
+        .map_err(|err| codec_err(format!("EndpointDescription count overflows i32: {err}")))?;
+    let mut writer = ByteWriter::with_capacity(256);
+    response_header.encode(&mut writer)?;
+    writer.write_i32(count);
+    for ep in endpoints {
+        ep.encode(&mut writer)?;
+    }
+    Ok(writer.into_bytes())
+}
+
+/// Decodes a `GetEndpointsResponse` payload into `(ResponseHeader, Vec<EndpointDescription>)`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed endpoint records.
+pub fn decode_get_endpoints_response(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(ResponseHeader, Vec<EndpointDescription>), GateError> {
+    let response_header = ResponseHeader::decode(cursor)?;
+    let count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    let mut endpoints = Vec::with_capacity(count);
+    for _ in 0..count {
+        endpoints.push(EndpointDescription::decode(cursor)?);
+    }
+    Ok((response_header, endpoints))
 }
 
 /// Decoded `OpenSecureChannelResponse` payload.
@@ -814,20 +1299,22 @@ impl OpenSecureChannelResponse {
     }
 }
 
-/// Encodes a `CreateSessionRequest` payload.
+/// Encodes a `CreateSessionRequest` payload with optional client certificate and nonce.
 ///
 /// # Errors
 ///
 /// Returns [`GateError::ConnectorError`] if encoding fails.
-pub fn encode_create_session_request(
+pub fn encode_create_session_request_secure(
     request_header: &RequestHeader,
     endpoint_url: &str,
     session_name: &str,
     requested_timeout_ms: f64,
+    client_nonce: Option<&[u8]>,
+    client_certificate: Option<&[u8]>,
 ) -> Result<Vec<u8>, GateError> {
     let max_resp = u32::try_from(MAX_MESSAGE_SIZE)
         .map_err(|err| codec_err(format!("MAX_MESSAGE_SIZE overflows u32: {err}")))?;
-    let mut writer = ByteWriter::with_capacity(160);
+    let mut writer = ByteWriter::with_capacity(256);
     request_header.encode(&mut writer)?;
     writer.write_ua_string(Some("urn:ot-mcp-gate:client"))?;
     writer.write_ua_string(Some("urn:ot-mcp-gate"))?;
@@ -842,11 +1329,32 @@ pub fn encode_create_session_request(
     writer.write_ua_string(None)?;
     writer.write_ua_string(Some(endpoint_url))?;
     writer.write_ua_string(Some(session_name))?;
-    writer.write_ua_byte_string(None)?;
-    writer.write_ua_byte_string(None)?;
+    writer.write_ua_byte_string(client_nonce)?;
+    writer.write_ua_byte_string(client_certificate)?;
     writer.write_f64(requested_timeout_ms);
     writer.write_u32(max_resp);
     Ok(writer.into_bytes())
+}
+
+/// Encodes a `CreateSessionRequest` payload (`SecurityPolicy::None`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_create_session_request(
+    request_header: &RequestHeader,
+    endpoint_url: &str,
+    session_name: &str,
+    requested_timeout_ms: f64,
+) -> Result<Vec<u8>, GateError> {
+    encode_create_session_request_secure(
+        request_header,
+        endpoint_url,
+        session_name,
+        requested_timeout_ms,
+        None,
+        None,
+    )
 }
 
 /// Decodes the `RequestHeader` and `endpointUrl` from a `CreateSessionRequest` payload.
@@ -858,22 +1366,48 @@ pub fn decode_create_session_endpoint_url(
     cursor: &mut ByteCursor<'_>,
 ) -> Result<(RequestHeader, Option<String>), GateError> {
     let header = RequestHeader::decode(cursor)?;
-    let _application_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    let _product_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    let _application_name = cursor.read_localized_text()?;
-    let _application_type = cursor.read_u32()?;
-    let _gateway_server_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    let _discovery_profile_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    let discovery_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
-    for _ in 0..discovery_count {
-        let _url = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    }
+    skip_application_description(cursor)?;
     let _server_uri = cursor.read_ua_string(MAX_STRING_BYTES)?;
     let endpoint_url = cursor.read_ua_string(MAX_STRING_BYTES)?;
     Ok((header, endpoint_url))
 }
 
-/// Decoded minimal `CreateSessionResponse` fields required by the client.
+/// Decoded `CreateSessionRequest` fields for server/test inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCreateSessionRequest {
+    /// Decoded request header.
+    pub header: RequestHeader,
+    /// Client requested endpoint URL.
+    pub endpoint_url: Option<String>,
+    /// Client nonce bytes.
+    pub client_nonce: Option<Vec<u8>>,
+    /// Client X.509 DER certificate bytes.
+    pub client_certificate: Option<Vec<u8>>,
+}
+
+/// Decodes `CreateSessionRequest` fields needed by secure mock servers.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_create_session_request(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<DecodedCreateSessionRequest, GateError> {
+    let (header, endpoint_url) = decode_create_session_endpoint_url(cursor)?;
+    let _session_name = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    let client_nonce = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let client_certificate = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    let _requested_timeout = cursor.read_f64()?;
+    let _max_resp = cursor.read_u32()?;
+    Ok(DecodedCreateSessionRequest {
+        header,
+        endpoint_url,
+        client_nonce,
+        client_certificate,
+    })
+}
+
+/// Decoded `CreateSessionResponse` fields required by secure and plaintext clients.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateSessionResponse {
     /// Service response header.
@@ -884,26 +1418,61 @@ pub struct CreateSessionResponse {
     pub authentication_token: UaNodeId,
     /// Revised session timeout in milliseconds.
     pub revised_session_timeout: f64,
+    /// Optional server nonce bytes for session signature & password encryption.
+    pub server_nonce: Option<Vec<u8>>,
+    /// Optional server X.509 DER certificate bytes.
+    pub server_certificate: Option<Vec<u8>>,
+    /// Endpoint descriptions advertised by the server.
+    pub server_endpoints: Vec<EndpointDescription>,
+    /// Optional server `SignatureData` over `clientCertificate || clientNonce`.
+    pub server_signature: Option<SignatureData>,
 }
 
 impl CreateSessionResponse {
-    /// Encodes a minimal `CreateSessionResponse` payload.
+    /// Constructs a minimal `CreateSessionResponse` with no optional security fields.
+    #[must_use]
+    pub const fn minimal(
+        response_header: ResponseHeader,
+        session_id: UaNodeId,
+        authentication_token: UaNodeId,
+        revised_session_timeout: f64,
+    ) -> Self {
+        Self {
+            response_header,
+            session_id,
+            authentication_token,
+            revised_session_timeout,
+            server_nonce: None,
+            server_certificate: None,
+            server_endpoints: Vec::new(),
+            server_signature: None,
+        }
+    }
+
+    /// Encodes a `CreateSessionResponse` payload.
     ///
     /// # Errors
     ///
     /// Returns [`GateError::ConnectorError`] if encoding fails.
     pub fn encode(&self) -> Result<Vec<u8>, GateError> {
-        let mut writer = ByteWriter::with_capacity(96);
+        let mut writer = ByteWriter::with_capacity(256);
         self.response_header.encode(&mut writer)?;
         writer.write_node_id(&self.session_id)?;
         writer.write_node_id(&self.authentication_token)?;
         writer.write_f64(self.revised_session_timeout);
-        writer.write_ua_byte_string(None)?;
-        writer.write_ua_byte_string(None)?;
+        writer.write_ua_byte_string(self.server_nonce.as_deref())?;
+        writer.write_ua_byte_string(self.server_certificate.as_deref())?;
+        let ep_count = i32::try_from(self.server_endpoints.len())
+            .map_err(|err| codec_err(format!("serverEndpoints count overflows i32: {err}")))?;
+        writer.write_i32(ep_count);
+        for ep in &self.server_endpoints {
+            ep.encode(&mut writer)?;
+        }
         writer.write_i32(0);
-        writer.write_i32(0);
-        writer.write_ua_string(None)?;
-        writer.write_ua_byte_string(None)?;
+        match &self.server_signature {
+            Some(sig) => sig.encode(&mut writer)?,
+            None => write_empty_signature(&mut writer)?,
+        }
         writer.write_u32(
             u32::try_from(MAX_MESSAGE_SIZE)
                 .map_err(|err| codec_err(format!("MAX_MESSAGE_SIZE overflows u32: {err}")))?,
@@ -917,11 +1486,48 @@ impl CreateSessionResponse {
     ///
     /// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
     pub fn decode(cursor: &mut ByteCursor<'_>) -> Result<Self, GateError> {
+        let response_header = ResponseHeader::decode(cursor)?;
+        let session_id = cursor.read_node_id()?;
+        let authentication_token = cursor.read_node_id()?;
+        let revised_session_timeout = cursor.read_f64()?;
+        if cursor.remaining() == 0 {
+            return Ok(Self::minimal(
+                response_header,
+                session_id,
+                authentication_token,
+                revised_session_timeout,
+            ));
+        }
+        let server_nonce = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        let server_certificate = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        let ep_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+        let mut server_endpoints = Vec::with_capacity(ep_count);
+        for _ in 0..ep_count {
+            server_endpoints.push(EndpointDescription::decode(cursor)?);
+        }
+        let soft_cert_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+        for _ in 0..soft_cert_count {
+            let _cert_data = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+            let _cert_sig = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+        }
+        let sig = SignatureData::decode(cursor)?;
+        let server_signature = if sig.algorithm.is_some() || sig.signature.is_some() {
+            Some(sig)
+        } else {
+            None
+        };
+        if cursor.remaining() >= 4 {
+            let _max_req_size = cursor.read_u32()?;
+        }
         Ok(Self {
-            response_header: ResponseHeader::decode(cursor)?,
-            session_id: cursor.read_node_id()?,
-            authentication_token: cursor.read_node_id()?,
-            revised_session_timeout: cursor.read_f64()?,
+            response_header,
+            session_id,
+            authentication_token,
+            revised_session_timeout,
+            server_nonce,
+            server_certificate,
+            server_endpoints,
+            server_signature,
         })
     }
 }
@@ -964,7 +1570,76 @@ pub fn encode_username_identity_token(
     Ok(writer.into_bytes())
 }
 
-/// Encodes an `ActivateSessionRequest` payload with a pre-built identity token.
+/// Encodes a `UserNameIdentityToken` with an RSA-OAEP encrypted secret and encryption algorithm URI.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_encrypted_username_identity_token(
+    policy_id: &str,
+    username: &str,
+    encrypted_password: &[u8],
+    encryption_algorithm_uri: &str,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(
+        policy_id
+            .len()
+            .saturating_add(username.len())
+            .saturating_add(encrypted_password.len())
+            .saturating_add(encryption_algorithm_uri.len())
+            .saturating_add(24),
+    );
+    writer.write_ua_string(Some(policy_id))?;
+    writer.write_ua_string(Some(username))?;
+    writer.write_ua_byte_string(Some(encrypted_password))?;
+    writer.write_ua_string(Some(encryption_algorithm_uri))?;
+    Ok(writer.into_bytes())
+}
+
+/// Encodes an `X509IdentityToken` binary `ExtensionObject` body (`NodeId = 327`).
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_x509_identity_token(policy_id: &str, cert_der: &[u8]) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(
+        policy_id
+            .len()
+            .saturating_add(cert_der.len())
+            .saturating_add(16),
+    );
+    writer.write_ua_string(Some(policy_id))?;
+    writer.write_ua_byte_string(Some(cert_der))?;
+    Ok(writer.into_bytes())
+}
+
+/// Encodes an `ActivateSessionRequest` payload with optional client and user-token signatures.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_activate_session_request_with_signatures(
+    request_header: &RequestHeader,
+    client_signature: &SignatureData,
+    identity_token_type_id: u32,
+    identity_token_body: &[u8],
+    user_token_signature: &SignatureData,
+) -> Result<Vec<u8>, GateError> {
+    let mut writer = ByteWriter::with_capacity(identity_token_body.len().saturating_add(256));
+    request_header.encode(&mut writer)?;
+    client_signature.encode(&mut writer)?;
+    writer.write_i32(0);
+    writer.write_i32(0);
+    write_binary_extension_object(
+        &mut writer,
+        &UaNodeId::numeric(0, identity_token_type_id),
+        identity_token_body,
+    )?;
+    user_token_signature.encode(&mut writer)?;
+    Ok(writer.into_bytes())
+}
+
+/// Encodes an `ActivateSessionRequest` payload with empty signatures (`SecurityPolicy::None`).
 ///
 /// # Errors
 ///
@@ -974,18 +1649,37 @@ pub fn encode_activate_session_request(
     identity_token_type_id: u32,
     identity_token_body: &[u8],
 ) -> Result<Vec<u8>, GateError> {
-    let mut writer = ByteWriter::with_capacity(identity_token_body.len().saturating_add(96));
-    request_header.encode(&mut writer)?;
-    write_empty_signature(&mut writer)?;
-    writer.write_i32(0);
-    writer.write_i32(0);
-    write_binary_extension_object(
-        &mut writer,
-        &UaNodeId::numeric(0, identity_token_type_id),
+    let empty_sig = SignatureData::default();
+    encode_activate_session_request_with_signatures(
+        request_header,
+        &empty_sig,
+        identity_token_type_id,
         identity_token_body,
-    )?;
-    write_empty_signature(&mut writer)?;
-    Ok(writer.into_bytes())
+        &empty_sig,
+    )
+}
+
+/// Decodes `RequestHeader`, `clientSignature`, `userIdentityToken`, and `userTokenSignature` from `ActivateSessionRequest`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] on truncation or malformed fields.
+pub fn decode_activate_session_request_full(
+    cursor: &mut ByteCursor<'_>,
+) -> Result<(RequestHeader, SignatureData, ExtensionObject, SignatureData), GateError> {
+    let header = RequestHeader::decode(cursor)?;
+    let client_signature = SignatureData::decode(cursor)?;
+    let cert_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..cert_count {
+        let _cert = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
+    }
+    let locale_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
+    for _ in 0..locale_count {
+        let _locale = cursor.read_ua_string(MAX_STRING_BYTES)?;
+    }
+    let token = read_extension_object(cursor)?;
+    let user_token_signature = SignatureData::decode(cursor)?;
+    Ok((header, client_signature, token, user_token_signature))
 }
 
 /// Decodes the `ExtensionObject` identity token inside an `ActivateSessionRequest`.
@@ -996,18 +1690,7 @@ pub fn encode_activate_session_request(
 pub fn decode_activate_session_identity(
     cursor: &mut ByteCursor<'_>,
 ) -> Result<(RequestHeader, ExtensionObject), GateError> {
-    let header = RequestHeader::decode(cursor)?;
-    skip_signature(cursor)?;
-    let cert_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
-    for _ in 0..cert_count {
-        let _cert = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
-    }
-    let locale_count = cursor.read_array_len(MAX_ARRAY_LEN)?;
-    for _ in 0..locale_count {
-        let _locale = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    }
-    let token = read_extension_object(cursor)?;
-    skip_signature(cursor)?;
+    let (header, _client_sig, token, _token_sig) = decode_activate_session_request_full(cursor)?;
     Ok((header, token))
 }
 
@@ -1277,12 +1960,6 @@ fn write_empty_signature(writer: &mut ByteWriter) -> Result<(), GateError> {
     writer.write_ua_byte_string(None)
 }
 
-fn skip_signature(cursor: &mut ByteCursor<'_>) -> Result<(), GateError> {
-    let _algorithm = cursor.read_ua_string(MAX_STRING_BYTES)?;
-    let _signature = cursor.read_ua_byte_string(MAX_STRING_BYTES)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1317,9 +1994,14 @@ mod tests {
         assert_eq!(decoded.chunk_type, CHUNK_FINAL);
         assert_eq!(decoded.body_len().unwrap(), 5);
 
-        let non_final = [b'M', b'S', b'G', b'C', 8, 0, 0, 0];
+        let intermediate = FrameHeader::decode([b'M', b'S', b'G', b'C', 8, 0, 0, 0]).unwrap();
+        assert_eq!(intermediate.chunk_type, super::CHUNK_INTERMEDIATE);
+        let abort = FrameHeader::decode([b'M', b'S', b'G', b'A', 8, 0, 0, 0]).unwrap();
+        assert_eq!(abort.chunk_type, super::CHUNK_ABORT);
+
+        let invalid_chunk = [b'M', b'S', b'G', b'X', 8, 0, 0, 0];
         assert!(matches!(
-            FrameHeader::decode(non_final),
+            FrameHeader::decode(invalid_chunk),
             Err(GateError::ConnectorError { .. })
         ));
 
@@ -1670,7 +2352,10 @@ mod tests {
         write_empty_signature(&mut sig_w).unwrap();
         assert_eq!(sig_w.len(), 8);
         let mut sig_c = ByteCursor::new(sig_w.as_slice());
-        super::skip_signature(&mut sig_c).unwrap();
+        assert_eq!(
+            super::SignatureData::decode(&mut sig_c).unwrap(),
+            super::SignatureData::default()
+        );
         assert_eq!(sig_c.remaining(), 0);
 
         let req_hdr = RequestHeader::new(UaNodeId::numeric(0, 77), 12, 5000);
@@ -1753,12 +2438,12 @@ mod tests {
         assert_eq!(disc_hdr.request_handle, 12);
         assert_eq!(disc_ep.as_deref(), Some("opc.tcp://127.0.0.1:4840/session"));
 
-        let create_resp = CreateSessionResponse {
-            response_header: ResponseHeader::ok(13),
-            session_id: UaNodeId::numeric(1, 100),
-            authentication_token: UaNodeId::numeric(1, 200),
-            revised_session_timeout: 60_000.0,
-        };
+        let create_resp = CreateSessionResponse::minimal(
+            ResponseHeader::ok(13),
+            UaNodeId::numeric(1, 100),
+            UaNodeId::numeric(1, 200),
+            60_000.0,
+        );
         let create_resp_bytes = create_resp.encode().unwrap();
         assert_eq!(
             CreateSessionResponse::decode(&mut ByteCursor::new(&create_resp_bytes)).unwrap(),
@@ -1842,5 +2527,243 @@ mod tests {
             decode_write_response(&mut ByteCursor::new(&write_resp)).unwrap();
         assert_eq!(wresp_hdr.request_handle, 16);
         assert_eq!(wresp_codes, vec![StatusCode::GOOD]);
+    }
+
+    #[test]
+    fn secure_protocol_filetime_fault_and_opn_headers_roundtrip() {
+        use super::{
+            AsymmetricSecurityHeader, OpenSecureChannelParams, decode_get_endpoints_request,
+            decode_open_secure_channel_request, decode_service_fault, encode_get_endpoints_request,
+            encode_open_secure_channel_request_with_params, encode_service_fault,
+            opcua_utc_now_filetime,
+        };
+
+        let ts = opcua_utc_now_filetime();
+        assert!(ts > 130_000_000_000_000_000);
+
+        let hdr = RequestHeader::new(UaNodeId::numeric(0, 10), 42, 3000)
+            .with_audit_entry_id("audit-123".to_owned());
+        assert_eq!(hdr.audit_entry_id.as_deref(), Some("audit-123"));
+        assert!(hdr.timestamp > 0);
+
+        let fault = ResponseHeader {
+            timestamp: ts,
+            request_handle: 99,
+            service_result: StatusCode(0x8020_0000),
+        };
+        let encoded_fault = encode_service_fault(&fault).unwrap();
+        let decoded_fault = decode_service_fault(&mut ByteCursor::new(&encoded_fault)).unwrap();
+        assert_eq!(decoded_fault.service_result, StatusCode(0x8020_0000));
+
+        let asym = AsymmetricSecurityHeader {
+            channel_id: 77,
+            security_policy_uri: "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+                .to_owned(),
+            sender_certificate: Some(b"cert".to_vec()),
+            receiver_cert_thumbprint: Some(vec![7_u8; 20]),
+        };
+        let asym_bytes = asym.encode().unwrap();
+        let (decoded_asym, offset) =
+            AsymmetricSecurityHeader::decode_with_offset(&asym_bytes).unwrap();
+        assert_eq!(decoded_asym, asym);
+        assert_eq!(offset, asym_bytes.len());
+
+        let opn_req = encode_open_secure_channel_request_with_params(
+            &hdr,
+            &OpenSecureChannelParams {
+                request_type: super::TOKEN_REQUEST_TYPE_RENEW,
+                security_mode: 3,
+                client_nonce: Some(b"nonce-bytes"),
+                requested_lifetime_ms: 120_000,
+            },
+        )
+        .unwrap();
+        let decoded_opn =
+            decode_open_secure_channel_request(&mut ByteCursor::new(&opn_req)).unwrap();
+        assert_eq!(decoded_opn.request_type, 1);
+        assert_eq!(decoded_opn.security_mode, 3);
+        assert_eq!(
+            decoded_opn.client_nonce.as_deref(),
+            Some(b"nonce-bytes".as_slice())
+        );
+        assert_eq!(decoded_opn.requested_lifetime_ms, 120_000);
+
+        let ge_req = encode_get_endpoints_request(&hdr, "opc.tcp://plc:4840").unwrap();
+        let (_ge_hdr, ge_url) =
+            decode_get_endpoints_request(&mut ByteCursor::new(&ge_req)).unwrap();
+        assert_eq!(ge_url.as_deref(), Some("opc.tcp://plc:4840"));
+    }
+
+    #[test]
+    fn secure_protocol_endpoints_and_create_session_roundtrip() {
+        use super::{
+            CreateSessionResponse, EndpointDescription, SignatureData, UserTokenPolicy,
+            UserTokenType, decode_create_session_request, decode_get_endpoints_response,
+            encode_create_session_request_secure, encode_get_endpoints_response,
+        };
+
+        let hdr = RequestHeader::new(UaNodeId::numeric(0, 10), 42, 3000);
+        let endpoint = EndpointDescription {
+            endpoint_url: "opc.tcp://plc:4840".to_owned(),
+            server_certificate: Some(b"server-cert".to_vec()),
+            security_mode: 3,
+            security_policy_uri: "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+                .to_owned(),
+            user_identity_tokens: vec![
+                UserTokenPolicy {
+                    policy_id: "Kepware_UserName".to_owned(),
+                    token_type: UserTokenType::UserName,
+                    security_policy_uri: None,
+                },
+                UserTokenPolicy {
+                    policy_id: "Siemens_X509".to_owned(),
+                    token_type: UserTokenType::Certificate,
+                    security_policy_uri: Some(
+                        "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".to_owned(),
+                    ),
+                },
+            ],
+        };
+        let ge_resp =
+            encode_get_endpoints_response(&ResponseHeader::ok(42), std::slice::from_ref(&endpoint))
+                .unwrap();
+        let (_gr_hdr, decoded_eps) =
+            decode_get_endpoints_response(&mut ByteCursor::new(&ge_resp)).unwrap();
+        assert_eq!(decoded_eps, vec![endpoint.clone()]);
+
+        let cs_req = encode_create_session_request_secure(
+            &hdr,
+            "opc.tcp://plc:4840",
+            "sess",
+            60_000.0,
+            Some(b"cnonce"),
+            Some(b"ccert"),
+        )
+        .unwrap();
+        let decoded_cs = decode_create_session_request(&mut ByteCursor::new(&cs_req)).unwrap();
+        assert_eq!(
+            decoded_cs.endpoint_url.as_deref(),
+            Some("opc.tcp://plc:4840")
+        );
+        assert_eq!(
+            decoded_cs.client_nonce.as_deref(),
+            Some(b"cnonce".as_slice())
+        );
+        assert_eq!(
+            decoded_cs.client_certificate.as_deref(),
+            Some(b"ccert".as_slice())
+        );
+
+        let cs_resp = CreateSessionResponse {
+            response_header: ResponseHeader::ok(43),
+            session_id: UaNodeId::numeric(1, 5),
+            authentication_token: UaNodeId::numeric(1, 6),
+            revised_session_timeout: 30_000.0,
+            server_nonce: Some(b"snonce".to_vec()),
+            server_certificate: Some(b"scert".to_vec()),
+            server_endpoints: vec![endpoint],
+            server_signature: Some(SignatureData {
+                algorithm: Some("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256".to_owned()),
+                signature: Some(b"sigbytes".to_vec()),
+            }),
+        };
+        let cs_resp_bytes = cs_resp.encode().unwrap();
+        assert_eq!(
+            CreateSessionResponse::decode(&mut ByteCursor::new(&cs_resp_bytes)).unwrap(),
+            cs_resp
+        );
+    }
+
+    #[test]
+    fn secure_protocol_identity_tokens_and_activate_roundtrip() {
+        use super::{
+            SignatureData, decode_activate_session_request_full,
+            encode_activate_session_request_with_signatures,
+            encode_encrypted_username_identity_token, encode_x509_identity_token,
+        };
+
+        let hdr = RequestHeader::new(UaNodeId::numeric(0, 10), 42, 3000);
+        let enc_user = encode_encrypted_username_identity_token(
+            "Kepware_UserName",
+            "op",
+            b"ciphertext",
+            "http://www.w3.org/2001/04/xmlenc#rsa-oaep",
+        )
+        .unwrap();
+        let mut uc = ByteCursor::new(&enc_user);
+        assert_eq!(
+            uc.read_ua_string(64).unwrap().as_deref(),
+            Some("Kepware_UserName")
+        );
+        assert_eq!(uc.read_ua_string(64).unwrap().as_deref(), Some("op"));
+        assert_eq!(
+            uc.read_ua_byte_string(64).unwrap().as_deref(),
+            Some(b"ciphertext".as_slice())
+        );
+        assert_eq!(
+            uc.read_ua_string(128).unwrap().as_deref(),
+            Some("http://www.w3.org/2001/04/xmlenc#rsa-oaep")
+        );
+
+        let x509_tok = encode_x509_identity_token("Siemens_X509", b"x509der").unwrap();
+        let csig = SignatureData {
+            algorithm: Some("alg-1".to_owned()),
+            signature: Some(b"sig-1".to_vec()),
+        };
+        let tsig = SignatureData {
+            algorithm: Some("alg-2".to_owned()),
+            signature: Some(b"sig-2".to_vec()),
+        };
+        let act_req = encode_activate_session_request_with_signatures(
+            &hdr,
+            &csig,
+            super::NODE_X509_IDENTITY_TOKEN,
+            &x509_tok,
+            &tsig,
+        )
+        .unwrap();
+        let (_ahdr, client_sig, a_tok, token_sig) =
+            decode_activate_session_request_full(&mut ByteCursor::new(&act_req)).unwrap();
+        assert_eq!(client_sig, csig);
+        assert_eq!(
+            a_tok.type_id,
+            UaNodeId::numeric(0, super::NODE_X509_IDENTITY_TOKEN)
+        );
+        let mut xc = ByteCursor::new(a_tok.body.as_deref().unwrap());
+        assert_eq!(
+            xc.read_ua_string(64).unwrap().as_deref(),
+            Some("Siemens_X509")
+        );
+        assert_eq!(
+            xc.read_ua_byte_string(64).unwrap().as_deref(),
+            Some(b"x509der".as_slice())
+        );
+        assert_eq!(token_sig, tsig);
+
+        let mut min_cs = super::CreateSessionResponse::minimal(
+            ResponseHeader::ok(44),
+            UaNodeId::numeric(1, 7),
+            UaNodeId::numeric(1, 8),
+            12_000.0,
+        );
+        min_cs.server_endpoints = Vec::new();
+        let min_bytes = min_cs.encode().unwrap();
+        let mut min_cur = ByteCursor::new(&min_bytes);
+        let min_dec = super::CreateSessionResponse::decode(&mut min_cur).unwrap();
+        assert!(min_dec.server_signature.is_none());
+        assert_eq!(min_dec.authentication_token, UaNodeId::numeric(1, 8));
+        assert_eq!(min_cur.remaining(), 0);
+
+        min_cs.server_signature = Some(SignatureData {
+            algorithm: Some("alg-only".to_owned()),
+            signature: None,
+        });
+        let half_sig_bytes = min_cs.encode().unwrap();
+        let half_sig_dec =
+            super::CreateSessionResponse::decode(&mut ByteCursor::new(&half_sig_bytes)).unwrap();
+        assert!(half_sig_dec.server_signature.is_some());
+
+        let exact_ft = super::duration_to_opcua_filetime(std::time::Duration::new(1, 500));
+        assert_eq!(exact_ft, 116_444_736_010_000_005);
     }
 }

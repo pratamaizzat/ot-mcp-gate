@@ -110,7 +110,8 @@ fn run_service_daemon(shutdown_rx: oneshot::Receiver<()>) -> ServiceExitCode {
         CliAction::Init(_)
         | CliAction::Validate(_)
         | CliAction::AuditVerify(_)
-        | CliAction::Service(_) => return ServiceExitCode::Win32(1),
+        | CliAction::Service(_)
+        | CliAction::Pki(_) => return ServiceExitCode::Win32(1),
     };
     let Ok(cfg) = config else {
         return ServiceExitCode::Win32(1);

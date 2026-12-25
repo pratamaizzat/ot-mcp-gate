@@ -1,45 +1,58 @@
-//! Composite outbound OT connector routing strictly by URI scheme.
+//! Composite outbound OT connector enforcing connection profiles and egress policy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ot_mcp_gate_core::domain::error::GateError;
-use ot_mcp_gate_core::domain::policy::{EndpointUri, Policy, ProtocolScheme};
+use ot_mcp_gate_core::domain::policy::{
+    AssetConnectionPolicy, ConnectionProfileName, EndpointUri, Policy, ProtocolScheme,
+};
 use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
 use ot_mcp_gate_core::ports::future::BoxFuture;
-use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+use ot_mcp_gate_core::ports::ot_connector::{AssetTarget, OtConnector};
 use ot_mcp_gate_outbound::modbus::ModbusConnector;
+use ot_mcp_gate_outbound::modbus::address::parse_modbus_endpoint_full;
 use ot_mcp_gate_outbound::mqtt::{
-    MqttConnector, MqttConnectorConfig, MqttProtocolVersion, MqttQos,
+    MqttAuth, MqttConnector, MqttConnectorConfig, MqttMinTlsVersion, MqttProtocolVersion, MqttQos,
+    parse_mqtt_endpoint,
 };
-use ot_mcp_gate_outbound::opcua::OpcuaConnector;
+use ot_mcp_gate_outbound::opcua::{OpcuaConnector, parse_opcua_endpoint};
 use ot_mcp_gate_outbound::sim::SimConnector;
 use tokio::sync::Mutex;
 
+use crate::connections::{ConnectionsConfig, ProtocolProfile};
+
 const DEFAULT_MQTT_KEEP_ALIVE: Duration = Duration::from_secs(30);
 const DEFAULT_MQTT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MQTT_MAX_AGE: Duration = Duration::from_secs(60);
 
-/// Multiplexes `sim://`, `modbus://`, `opcua://`, `mqtt://`, and `mqtts://`
-/// behind a single [`OtConnector`] trait object with lazy MQTT connection reuse.
+type MqttClientKey = (EndpointUri, Option<ConnectionProfileName>);
+
+/// Multiplexes OT connectors per asset/profile behind [`OtConnector`],
+/// enforcing host-only connection profiles and DMZ egress guardrails.
 #[derive(Debug)]
 pub(crate) struct CompositeOtConnector {
     sim: Arc<SimConnector>,
-    modbus: ModbusConnector,
-    opcua: OpcuaConnector,
-    mqtt_clients: Mutex<BTreeMap<EndpointUri, Arc<MqttConnector>>>,
+    connections: Arc<ConnectionsConfig>,
+    mqtt_clients: Mutex<BTreeMap<MqttClientKey, Arc<MqttConnector>>>,
+    opcua_clients: Mutex<BTreeMap<Option<ConnectionProfileName>, Arc<OpcuaConnector>>>,
     policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
 }
 
 impl CompositeOtConnector {
     /// Creates a new [`CompositeOtConnector`] seeded with allowlisted MQTT topics.
     #[must_use]
-    pub(crate) fn new(sim: Arc<SimConnector>, initial_policy: &Policy) -> Self {
+    pub(crate) fn new(
+        sim: Arc<SimConnector>,
+        initial_policy: &Policy,
+        connections: Arc<ConnectionsConfig>,
+    ) -> Self {
         Self {
             sim,
-            modbus: ModbusConnector::default(),
-            opcua: OpcuaConnector::default(),
+            connections,
             mqtt_clients: Mutex::new(BTreeMap::new()),
+            opcua_clients: Mutex::new(BTreeMap::new()),
             policy_topics: Arc::new(RwLock::new(extract_mqtt_topics(initial_policy))),
         }
     }
@@ -50,24 +63,147 @@ impl CompositeOtConnector {
         Arc::clone(&self.policy_topics)
     }
 
-    /// Gracefully shuts down all lazily established MQTT connections.
+    /// Gracefully shuts down all lazily established MQTT and OPC-UA connections.
     pub(crate) async fn shutdown(&self) {
-        let clients: Vec<Arc<MqttConnector>> = {
+        let mqtt_clients: Vec<Arc<MqttConnector>> = {
             let mut guard = self.mqtt_clients.lock().await;
             let drained = std::mem::take(&mut *guard);
             drained.into_values().collect()
         };
-        for client in clients {
+        for client in mqtt_clients {
             client.shutdown().await;
         }
+        let opcua_clients: Vec<Arc<OpcuaConnector>> = {
+            let mut guard = self.opcua_clients.lock().await;
+            let drained = std::mem::take(&mut *guard);
+            drained.into_values().collect()
+        };
+        for client in opcua_clients {
+            client.shutdown().await;
+        }
+    }
+
+    async fn read_target(
+        &self,
+        endpoint: &EndpointUri,
+        connection: &AssetConnectionPolicy,
+        node: &str,
+        expected_type: DataType,
+    ) -> Result<TagValue, GateError> {
+        if endpoint.scheme() == ProtocolScheme::Sim {
+            return self.sim.read(endpoint, node, expected_type).await;
+        }
+        let profile = self
+            .authorize_and_check_egress(endpoint, connection)
+            .await?;
+        match endpoint.scheme() {
+            ProtocolScheme::Sim => self.sim.read(endpoint, node, expected_type).await,
+            ProtocolScheme::Modbus | ProtocolScheme::Modbuss => {
+                let connector = build_modbus_connector(profile)?;
+                connector.read(endpoint, node, expected_type).await
+            }
+            ProtocolScheme::Opcua => {
+                let connector = self
+                    .get_or_create_opcua(connection.profile.as_ref(), profile)
+                    .await?;
+                connector.read(endpoint, node, expected_type).await
+            }
+            ProtocolScheme::Mqtt | ProtocolScheme::Mqtts => {
+                let client = self
+                    .get_or_connect_mqtt(endpoint, connection.profile.as_ref(), profile)
+                    .await?;
+                client.read(endpoint, node, expected_type).await
+            }
+        }
+    }
+
+    async fn write_target(
+        &self,
+        endpoint: &EndpointUri,
+        connection: &AssetConnectionPolicy,
+        node: &str,
+        value: &TagValue,
+    ) -> Result<(), GateError> {
+        if endpoint.scheme() == ProtocolScheme::Sim {
+            return self.sim.write(endpoint, node, value).await;
+        }
+        let profile = self
+            .authorize_and_check_egress(endpoint, connection)
+            .await?;
+        match endpoint.scheme() {
+            ProtocolScheme::Sim => self.sim.write(endpoint, node, value).await,
+            ProtocolScheme::Modbus | ProtocolScheme::Modbuss => {
+                let connector = build_modbus_connector(profile)?;
+                connector.write(endpoint, node, value).await
+            }
+            ProtocolScheme::Opcua => {
+                let connector = self
+                    .get_or_create_opcua(connection.profile.as_ref(), profile)
+                    .await?;
+                connector.write(endpoint, node, value).await
+            }
+            ProtocolScheme::Mqtt | ProtocolScheme::Mqtts => {
+                let client = self
+                    .get_or_connect_mqtt(endpoint, connection.profile.as_ref(), profile)
+                    .await?;
+                client.write(endpoint, node, value).await
+            }
+        }
+    }
+
+    async fn authorize_and_check_egress(
+        &self,
+        endpoint: &EndpointUri,
+        connection: &AssetConnectionPolicy,
+    ) -> Result<Option<&crate::connections::ConnectionProfile>, GateError> {
+        let profile = if let Some(profile_name) = &connection.profile {
+            Some(self.connections.resolve_profile(profile_name, endpoint)?)
+        } else {
+            if matches!(
+                endpoint.scheme(),
+                ProtocolScheme::Mqtts | ProtocolScheme::Modbuss
+            ) || !connection.allow_insecure_plaintext
+            {
+                return Err(GateError::ConnectorError {
+                    reason: format!(
+                        "refusing outbound connection to `{endpoint}` without connection_profile or explicit allow_insecure_plaintext"
+                    ),
+                });
+            }
+            None
+        };
+        let (host, port) = resolve_host_port(endpoint)?;
+        self.connections
+            .egress
+            .validate_host_port(&host, port)
+            .await?;
+        Ok(profile)
+    }
+
+    async fn get_or_create_opcua(
+        &self,
+        profile_name: Option<&ConnectionProfileName>,
+        profile: Option<&crate::connections::ConnectionProfile>,
+    ) -> Result<Arc<OpcuaConnector>, GateError> {
+        let key = profile_name.cloned();
+        let mut guard = self.opcua_clients.lock().await;
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let connector = Arc::new(build_opcua_connector(profile)?);
+        drop(guard.insert(key, Arc::clone(&connector)));
+        Ok(connector)
     }
 
     async fn get_or_connect_mqtt(
         &self,
         endpoint: &EndpointUri,
+        profile_name: Option<&ConnectionProfileName>,
+        profile: Option<&crate::connections::ConnectionProfile>,
     ) -> Result<Arc<MqttConnector>, GateError> {
+        let key = (endpoint.clone(), profile_name.cloned());
         let mut guard = self.mqtt_clients.lock().await;
-        if let Some(existing) = guard.get(endpoint) {
+        if let Some(existing) = guard.get(&key) {
             return Ok(Arc::clone(existing));
         }
         let allowlisted_topics = {
@@ -84,7 +220,48 @@ impl CompositeOtConnector {
                 reason: format!("no allowlisted MQTT topics configured for `{endpoint}`"),
             });
         }
-        let config = MqttConnectorConfig {
+        let config = build_mqtt_config(endpoint, allowlisted_topics, profile)?;
+        let connector = Arc::new(MqttConnector::connect(config).await?);
+        drop(guard.insert(key, Arc::clone(&connector)));
+        Ok(connector)
+    }
+}
+
+fn build_modbus_connector(
+    profile: Option<&crate::connections::ConnectionProfile>,
+) -> Result<ModbusConnector, GateError> {
+    let Some(prof) = profile else {
+        return Ok(ModbusConnector::default());
+    };
+    let ProtocolProfile::Modbus(cfg) = &prof.settings else {
+        return Err(GateError::ConnectorError {
+            reason: "connection profile is not a Modbus profile".to_owned(),
+        });
+    };
+    Ok(ModbusConnector::new(cfg.to_connector_config()?))
+}
+
+fn build_opcua_connector(
+    profile: Option<&crate::connections::ConnectionProfile>,
+) -> Result<OpcuaConnector, GateError> {
+    let Some(prof) = profile else {
+        return Ok(OpcuaConnector::default());
+    };
+    let ProtocolProfile::Opcua(cfg) = &prof.settings else {
+        return Err(GateError::ConnectorError {
+            reason: "connection profile is not an OPC-UA profile".to_owned(),
+        });
+    };
+    Ok(OpcuaConnector::new(cfg.to_connector_config()))
+}
+
+fn build_mqtt_config(
+    endpoint: &EndpointUri,
+    allowlisted_topics: BTreeSet<String>,
+    profile: Option<&crate::connections::ConnectionProfile>,
+) -> Result<MqttConnectorConfig, GateError> {
+    let Some(prof) = profile else {
+        return Ok(MqttConnectorConfig {
             endpoint: endpoint.clone(),
             client_id: format!("ot-mcp-gate-{}", endpoint.scheme().as_str()),
             protocol_version: MqttProtocolVersion::V311,
@@ -93,12 +270,53 @@ impl CompositeOtConnector {
             publish_retain: false,
             keep_alive: DEFAULT_MQTT_KEEP_ALIVE,
             request_timeout: DEFAULT_MQTT_TIMEOUT,
-            max_payload_age: None,
+            max_payload_age: Some(DEFAULT_MQTT_MAX_AGE),
             tls_ca_pem: None,
-        };
-        let connector = Arc::new(MqttConnector::connect(config).await?);
-        drop(guard.insert(endpoint.clone(), Arc::clone(&connector)));
-        Ok(connector)
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            tls_server_name: None,
+            tls_min_version: MqttMinTlsVersion::default(),
+            auth: MqttAuth::Anonymous,
+        });
+    };
+    let ProtocolProfile::Mqtt(cfg) = &prof.settings else {
+        return Err(GateError::ConnectorError {
+            reason: "connection profile is not an MQTT profile".to_owned(),
+        });
+    };
+    Ok(MqttConnectorConfig {
+        endpoint: endpoint.clone(),
+        client_id: cfg
+            .client_id
+            .clone()
+            .unwrap_or_else(|| format!("ot-mcp-gate-{}", endpoint.scheme().as_str())),
+        protocol_version: cfg.protocol_version,
+        allowlisted_topics,
+        publish_qos: MqttQos::AtLeastOnce,
+        publish_retain: false,
+        keep_alive: DEFAULT_MQTT_KEEP_ALIVE,
+        request_timeout: cfg.request_timeout,
+        max_payload_age: cfg.max_payload_age,
+        tls_ca_pem: cfg.ca_cert_pem.clone(),
+        tls_client_cert_pem: cfg.client_cert_pem.clone(),
+        tls_client_key_pem: cfg.client_key_pem.clone(),
+        tls_server_name: cfg.server_name.clone(),
+        tls_min_version: cfg.min_tls_version.to_mqtt_min_version(),
+        auth: cfg.auth.to_connector_auth(),
+    })
+}
+
+fn resolve_host_port(endpoint: &EndpointUri) -> Result<(String, u16), GateError> {
+    match endpoint.scheme() {
+        ProtocolScheme::Sim => Ok((String::new(), 0)),
+        ProtocolScheme::Opcua => parse_opcua_endpoint(endpoint),
+        ProtocolScheme::Mqtt | ProtocolScheme::Mqtts => {
+            parse_mqtt_endpoint(endpoint).map(|(_tls, host, port)| (host, port))
+        }
+        ProtocolScheme::Modbus | ProtocolScheme::Modbuss => {
+            let parsed = parse_modbus_endpoint_full(endpoint)?;
+            Ok((parsed.host, parsed.port))
+        }
     }
 }
 
@@ -110,15 +328,14 @@ impl OtConnector for CompositeOtConnector {
         expected_type: DataType,
     ) -> BoxFuture<'a, Result<TagValue, GateError>> {
         Box::pin(async move {
-            match endpoint.scheme() {
-                ProtocolScheme::Sim => self.sim.read(endpoint, node, expected_type).await,
-                ProtocolScheme::Modbus => self.modbus.read(endpoint, node, expected_type).await,
-                ProtocolScheme::Opcua => self.opcua.read(endpoint, node, expected_type).await,
-                ProtocolScheme::Mqtt | ProtocolScheme::Mqtts => {
-                    let client = self.get_or_connect_mqtt(endpoint).await?;
-                    client.read(endpoint, node, expected_type).await
-                }
+            if endpoint.scheme() == ProtocolScheme::Sim {
+                return self.sim.read(endpoint, node, expected_type).await;
             }
+            Err(GateError::ConnectorError {
+                reason: format!(
+                    "direct read to `{endpoint}` without AssetTarget is forbidden; use read_asset"
+                ),
+            })
         })
     }
 
@@ -129,16 +346,56 @@ impl OtConnector for CompositeOtConnector {
         value: &'a TagValue,
     ) -> BoxFuture<'a, Result<(), GateError>> {
         Box::pin(async move {
-            match endpoint.scheme() {
-                ProtocolScheme::Sim => self.sim.write(endpoint, node, value).await,
-                ProtocolScheme::Modbus => self.modbus.write(endpoint, node, value).await,
-                ProtocolScheme::Opcua => self.opcua.write(endpoint, node, value).await,
-                ProtocolScheme::Mqtt | ProtocolScheme::Mqtts => {
-                    let client = self.get_or_connect_mqtt(endpoint).await?;
-                    client.write(endpoint, node, value).await
-                }
+            if endpoint.scheme() == ProtocolScheme::Sim {
+                return self.sim.write(endpoint, node, value).await;
             }
+            Err(GateError::ConnectorError {
+                reason: format!(
+                    "direct write to `{endpoint}` without AssetTarget is forbidden; use write_asset"
+                ),
+            })
         })
+    }
+
+    fn read_asset<'a>(
+        &'a self,
+        target: &'a AssetTarget<'a>,
+        node: &'a str,
+        expected_type: DataType,
+    ) -> BoxFuture<'a, Result<TagValue, GateError>> {
+        Box::pin(async move {
+            self.read_target(target.endpoint, target.connection, node, expected_type)
+                .await
+        })
+    }
+
+    fn write_asset<'a>(
+        &'a self,
+        target: &'a AssetTarget<'a>,
+        node: &'a str,
+        value: &'a TagValue,
+    ) -> BoxFuture<'a, Result<(), GateError>> {
+        Box::pin(async move {
+            self.write_target(target.endpoint, target.connection, node, value)
+                .await
+        })
+    }
+
+    fn transport_security_label(&self, target: &AssetTarget<'_>) -> Option<String> {
+        if target.endpoint.scheme() == ProtocolScheme::Sim {
+            return Some("sim:in_memory".to_owned());
+        }
+        if let Some(profile_name) = &target.connection.profile
+            && let Ok(profile) = self
+                .connections
+                .resolve_profile(profile_name, target.endpoint)
+        {
+            return Some(profile.security_label());
+        }
+        if target.connection.allow_insecure_plaintext {
+            return Some(format!("{}:plaintext_opted_in", target.endpoint.scheme()));
+        }
+        None
     }
 }
 
@@ -162,24 +419,40 @@ pub(crate) fn extract_mqtt_topics(policy: &Policy) -> BTreeMap<EndpointUri, BTre
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::sync::Arc;
 
     use ot_mcp_gate_core::domain::isa95::Isa95Path;
     use ot_mcp_gate_core::domain::policy::{
-        ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
+        ApprovalMode, AssetConnectionPolicy, AssetPolicy, ConnectionProfileName, EndpointUri,
+        Policy, PolicyMode, TagAccess, TagPolicy,
     };
     use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
-    use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+    use ot_mcp_gate_core::ports::ot_connector::{AssetTarget, OtConnector};
     use ot_mcp_gate_outbound::sim::SimConnector;
+    use tempfile::tempdir;
 
     use super::{CompositeOtConnector, extract_mqtt_topics};
     use crate::config::demo_policy;
+    use crate::connections::ConnectionsConfig;
+    use crate::connections::egress::EgressPolicy;
+
+    fn loopback_connections() -> Arc<ConnectionsConfig> {
+        Arc::new(ConnectionsConfig {
+            egress: EgressPolicy {
+                allow_loopback: true,
+                allowed_cidrs: Vec::new(),
+            },
+            profiles: BTreeMap::new(),
+        })
+    }
 
     #[tokio::test]
     async fn routes_sim_read_and_write_and_fails_closed_on_missing_mqtt_topics() {
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
         let policy = demo_policy().unwrap();
-        let composite = CompositeOtConnector::new(sim, &policy);
+        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
 
         let sim_ep = EndpointUri::parse("sim://reactor-1").unwrap();
         let pv = composite
@@ -199,27 +472,40 @@ mod tests {
         assert_eq!(sp, TagValue::float64(55.0).unwrap());
 
         let mqtt_ep = EndpointUri::parse("mqtt://127.0.0.1:1").unwrap();
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let insecure = AssetConnectionPolicy::insecure_plaintext();
+        let mqtt_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &mqtt_ep,
+            connection: &insecure,
+        };
         let mqtt_err = composite
-            .read(&mqtt_ep, "topic/a", DataType::Float64)
+            .read_asset(&mqtt_target, "topic/a", DataType::Float64)
             .await
             .unwrap_err();
         assert!(mqtt_err.to_string().contains("allowlisted MQTT topics"));
 
         let tls_broker_ep = EndpointUri::parse("mqtts://127.0.0.1:8883").unwrap();
+        let tls_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &tls_broker_ep,
+            connection: &insecure,
+        };
         let tls_err = composite
-            .write(&tls_broker_ep, "topic/a", &TagValue::Bool(true))
+            .write_asset(&tls_target, "topic/a", &TagValue::Bool(true))
             .await
             .unwrap_err();
-        assert!(tls_err.to_string().contains("allowlisted MQTT topics"));
+        assert!(tls_err.to_string().contains("connection_profile"));
 
         composite.shutdown().await;
     }
 
     #[test]
     fn extract_mqtt_topics_collects_only_mqtt_and_mqtts_nodes() {
-        let mqtt_asset = AssetPolicy::from_tags(
+        let mqtt_asset = AssetPolicy::from_tags_with_connection(
             Isa95Path::parse("acme/site-1").unwrap(),
             EndpointUri::parse("mqtt://broker:1883").unwrap(),
+            AssetConnectionPolicy::insecure_plaintext(),
             1,
             None,
             0,
@@ -261,9 +547,10 @@ mod tests {
 
     #[tokio::test]
     async fn routes_modbus_opcua_and_mqtt_with_allowlisted_topics_to_connectors() {
-        let mqtt_asset = AssetPolicy::from_tags(
+        let mqtt_asset = AssetPolicy::from_tags_with_connection(
             Isa95Path::parse("acme/site-1").unwrap(),
             EndpointUri::parse("mqtt://127.0.0.1:1").unwrap(),
+            AssetConnectionPolicy::insecure_plaintext(),
             1,
             None,
             0,
@@ -280,38 +567,60 @@ mod tests {
         .unwrap();
         let policy = Policy::from_assets(PolicyMode::HitlWrites, None, vec![mqtt_asset]).unwrap();
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
-        let composite = CompositeOtConnector::new(sim, &policy);
+        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
         let topics_handle = composite.policy_topics();
         let mqtt_ep = EndpointUri::parse("mqtt://127.0.0.1:1").unwrap();
         assert!(topics_handle.read().unwrap().contains_key(&mqtt_ep));
 
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let insecure = AssetConnectionPolicy::insecure_plaintext();
+
         let modbus_ep = EndpointUri::parse("modbus://127.0.0.1:1/1").unwrap();
+        let modbus_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &modbus_ep,
+            connection: &insecure,
+        };
         let _m_read = composite
-            .read(&modbus_ep, "holding:0", DataType::Int64)
+            .read_asset(&modbus_target, "holding:0", DataType::Int64)
             .await
             .unwrap_err();
         let _m_write = composite
-            .write(&modbus_ep, "holding:0", &TagValue::Int64(1))
+            .write_asset(&modbus_target, "holding:0", &TagValue::Int64(1))
             .await
             .unwrap_err();
 
         let opcua_ep = EndpointUri::parse("opcua://127.0.0.1:1").unwrap();
+        let opcua_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opcua_ep,
+            connection: &insecure,
+        };
         let _o_read = composite
-            .read(&opcua_ep, "ns=2;s=Temp", DataType::Float64)
+            .read_asset(&opcua_target, "ns=2;s=Temp", DataType::Float64)
             .await
             .unwrap_err();
         let _o_write = composite
-            .write(&opcua_ep, "ns=2;s=Temp", &TagValue::float64(1.0).unwrap())
+            .write_asset(
+                &opcua_target,
+                "ns=2;s=Temp",
+                &TagValue::float64(1.0).unwrap(),
+            )
             .await
             .unwrap_err();
 
+        let mqtt_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &mqtt_ep,
+            connection: &insecure,
+        };
         let _q_read = composite
-            .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
+            .read_asset(&mqtt_target, "acme/site-1/speed", DataType::Float64)
             .await
             .unwrap_err();
         topics_handle.write().unwrap().clear();
         let cleared_err = composite
-            .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
+            .read_asset(&mqtt_target, "acme/site-1/speed", DataType::Float64)
             .await
             .unwrap_err();
         assert!(cleared_err.to_string().contains("allowlisted MQTT topics"));
@@ -340,9 +649,12 @@ mod tests {
 
         let endpoint_str = format!("mqtt://{addr}");
         let mqtt_ep = EndpointUri::parse(&endpoint_str).unwrap();
-        let asset = AssetPolicy::from_tags(
-            Isa95Path::parse("acme/site-1").unwrap(),
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let insecure = AssetConnectionPolicy::insecure_plaintext();
+        let asset = AssetPolicy::from_tags_with_connection(
+            path.clone(),
             mqtt_ep.clone(),
+            insecure.clone(),
             1,
             None,
             0,
@@ -359,10 +671,15 @@ mod tests {
         .unwrap();
         let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
         let sim = Arc::new(SimConnector::new());
-        let composite = CompositeOtConnector::new(sim, &policy);
+        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
+        let target = AssetTarget {
+            asset_path: &path,
+            endpoint: &mqtt_ep,
+            connection: &insecure,
+        };
 
         let err = composite
-            .read(&mqtt_ep, "acme/site-1/speed", DataType::Float64)
+            .read_asset(&target, "acme/site-1/speed", DataType::Float64)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no cached MQTT payload"));
@@ -371,5 +688,240 @@ mod tests {
         composite.shutdown().await;
         assert!(composite.mqtt_clients.lock().await.is_empty());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mqtts_profile_wires_tls_ca_and_egress_blocks_loopback_by_default() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(
+            certs_dir.join("ca.pem"),
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: false
+profiles:
+  broker-tls:
+    protocol: mqtts
+    allowed_endpoints: ["mqtts://127.0.0.1:8883"]
+    tls:
+      ca_cert_path: "ca.pem"
+"#;
+        let cfg = Arc::new(
+            ConnectionsConfig::parse_for_test(conn_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap(),
+        );
+        let mqtt_ep = EndpointUri::parse("mqtts://127.0.0.1:8883").unwrap();
+        let prof_name = ConnectionProfileName::parse("broker-tls").unwrap();
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let conn_policy = AssetConnectionPolicy::profile(prof_name);
+        let asset = AssetPolicy::from_tags_with_connection(
+            path.clone(),
+            mqtt_ep.clone(),
+            conn_policy.clone(),
+            1,
+            None,
+            0,
+            vec![TagPolicy {
+                name: TagName::parse("speed").unwrap(),
+                node: "acme/site-1/speed".to_owned(),
+                data_type: DataType::Float64,
+                access: TagAccess::Read,
+                approval: ApprovalMode::None,
+                units: None,
+                bounds: ValueBounds::default(),
+            }],
+        )
+        .unwrap();
+        let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
+        let sim = Arc::new(SimConnector::new());
+        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+        let target = AssetTarget {
+            asset_path: &path,
+            endpoint: &mqtt_ep,
+            connection: &conn_policy,
+        };
+        assert_eq!(
+            composite.transport_security_label(&target),
+            Some("mqtts:tls1.2:tls:anonymous".to_owned())
+        );
+        let err = composite
+            .read_asset(&target, "acme/site-1/speed", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("loopback"));
+    }
+
+    #[tokio::test]
+    async fn direct_read_write_builder_helpers_and_security_labels() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  opc-p:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4840"]
+    security_policy: basic256sha256
+    security_mode: sign_and_encrypt
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+  mb-p:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:802/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+  mq-p:
+    protocol: mqtts
+    allowed_endpoints: ["mqtts://127.0.0.1:8883"]
+    client_id: "custom-mq"
+    max_payload_age_ms: 9000
+    tls:
+      ca_cert_path: "ca.pem"
+      min_tls_version: "1.3"
+"#;
+        let cfg = Arc::new(
+            ConnectionsConfig::parse_for_test(conn_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap(),
+        );
+        let sim = Arc::new(SimConnector::demo_plant().unwrap());
+        let policy = demo_policy().unwrap();
+        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let sim_ep = EndpointUri::parse("sim://reactor-1").unwrap();
+        let sim_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &sim_ep,
+            connection: &AssetConnectionPolicy::default(),
+        };
+        assert_eq!(
+            composite.transport_security_label(&sim_target),
+            Some("sim:in_memory".to_owned())
+        );
+
+        let opc_ep = EndpointUri::parse("opc.tcp://127.0.0.1:4840").unwrap();
+        let opc_prof = ConnectionProfileName::parse("opc-p").unwrap();
+        let opc_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::profile(opc_prof),
+        };
+        assert_eq!(
+            composite.transport_security_label(&opc_target),
+            Some("opcua:basic256sha256:sign_and_encrypt:anonymous".to_owned())
+        );
+
+        let missing_prof = ConnectionProfileName::parse("missing").unwrap();
+        let missing_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::profile(missing_prof),
+        };
+        assert_eq!(composite.transport_security_label(&missing_target), None);
+
+        let plain_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::insecure_plaintext(),
+        };
+        assert_eq!(
+            composite.transport_security_label(&plain_target),
+            Some("opcua:plaintext_opted_in".to_owned())
+        );
+
+        drop(
+            composite
+                .read(&opc_ep, "ns=2;s=Temp", DataType::Float64)
+                .await
+                .unwrap_err(),
+        );
+        drop(
+            composite
+                .write(&opc_ep, "ns=2;s=Temp", &TagValue::Int64(1))
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_builders_wire_opcua_and_modbus_settings() {
+        use ot_mcp_gate_outbound::opcua::security::OpcuaSecurityPolicy;
+
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  opc-p:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4840"]
+    security_policy: basic256sha256
+    security_mode: sign_and_encrypt
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+  mb-p:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:802/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+"#;
+        let cfg = Arc::new(
+            ConnectionsConfig::parse_for_test(conn_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap(),
+        );
+        let sim = Arc::new(SimConnector::demo_plant().unwrap());
+        let policy = demo_policy().unwrap();
+        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+
+        let opc_ep = EndpointUri::parse("opc.tcp://127.0.0.1:4840").unwrap();
+        let opc_prof_ref = composite
+            .connections
+            .resolve_profile(&ConnectionProfileName::parse("opc-p").unwrap(), &opc_ep)
+            .unwrap();
+        let opc_built = super::build_opcua_connector(Some(opc_prof_ref)).unwrap();
+        assert_eq!(
+            opc_built.config().security.policy,
+            OpcuaSecurityPolicy::Basic256Sha256
+        );
+        let cached_opc = composite
+            .get_or_create_opcua(
+                Some(&ConnectionProfileName::parse("opc-p").unwrap()),
+                Some(opc_prof_ref),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_opc.config().security.policy,
+            OpcuaSecurityPolicy::Basic256Sha256
+        );
+
+        let mb_ep = EndpointUri::parse("modbuss://127.0.0.1:802/1").unwrap();
+        let mb_prof_ref = composite
+            .connections
+            .resolve_profile(&ConnectionProfileName::parse("mb-p").unwrap(), &mb_ep)
+            .unwrap();
+        let mb_built = super::build_modbus_connector(Some(mb_prof_ref)).unwrap();
+        assert!(mb_built.config().tls.is_some());
+        drop(super::build_modbus_connector(Some(opc_prof_ref)).unwrap_err());
+        drop(super::build_opcua_connector(Some(mb_prof_ref)).unwrap_err());
     }
 }

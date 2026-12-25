@@ -275,12 +275,12 @@ impl ValueBounds {
             });
         }
         self.check_without_allowed(value)?;
-        if let Some(allowed) = &self.allowed_values {
-            if !allowed.iter().any(|entry| entry == value) {
-                return Err(GateError::BoundsViolation {
-                    reason: format!("value `{value}` is not in allowed_values"),
-                });
-            }
+        if let Some(allowed) = &self.allowed_values
+            && !allowed.iter().any(|entry| entry == value)
+        {
+            return Err(GateError::BoundsViolation {
+                reason: format!("value `{value}` is not in allowed_values"),
+            });
         }
         Ok(())
     }
@@ -292,26 +292,26 @@ impl ValueBounds {
                 reason: format!("min/max bounds are not applicable to {data_type} tags"),
             });
         }
-        if let Some(min_val) = self.min {
-            if !min_val.is_finite() {
-                return Err(GateError::PolicyInvalid {
-                    reason: "min bound must be finite".to_owned(),
-                });
-            }
+        if let Some(min_val) = self.min
+            && !min_val.is_finite()
+        {
+            return Err(GateError::PolicyInvalid {
+                reason: "min bound must be finite".to_owned(),
+            });
         }
-        if let Some(max_val) = self.max {
-            if !max_val.is_finite() {
-                return Err(GateError::PolicyInvalid {
-                    reason: "max bound must be finite".to_owned(),
-                });
-            }
+        if let Some(max_val) = self.max
+            && !max_val.is_finite()
+        {
+            return Err(GateError::PolicyInvalid {
+                reason: "max bound must be finite".to_owned(),
+            });
         }
-        if let (Some(min_val), Some(max_val)) = (self.min, self.max) {
-            if min_val > max_val {
-                return Err(GateError::PolicyInvalid {
-                    reason: format!("min bound ({min_val}) exceeds max bound ({max_val})"),
-                });
-            }
+        if let (Some(min_val), Some(max_val)) = (self.min, self.max)
+            && min_val > max_val
+        {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("min bound ({min_val}) exceeds max bound ({max_val})"),
+            });
         }
         Ok(())
     }
@@ -322,15 +322,15 @@ impl ValueBounds {
             TagValue::Int64(num) => check_int64_bounds(*num, self.min, self.max),
             TagValue::Float64(num) => check_float64_bounds(num.value(), self.min, self.max),
             TagValue::String(text) => {
-                if let Some(max_len) = self.max_string_len {
-                    if text.len() > max_len {
-                        return Err(GateError::BoundsViolation {
-                            reason: format!(
-                                "string byte length {} exceeds max_string_len {max_len}",
-                                text.len()
-                            ),
-                        });
-                    }
+                if let Some(max_len) = self.max_string_len
+                    && text.len() > max_len
+                {
+                    return Err(GateError::BoundsViolation {
+                        reason: format!(
+                            "string byte length {} exceeds max_string_len {max_len}",
+                            text.len()
+                        ),
+                    });
                 }
                 Ok(())
             }
@@ -339,37 +339,37 @@ impl ValueBounds {
 }
 
 fn check_int64_bounds(value: i64, min: Option<f64>, max: Option<f64>) -> Result<(), GateError> {
-    if let Some(min_bound) = min {
-        if cmp_i64_f64(value, min_bound) == Ordering::Less {
-            return Err(GateError::BoundsViolation {
-                reason: format!("value {value} is below min bound {min_bound}"),
-            });
-        }
+    if let Some(min_bound) = min
+        && cmp_i64_f64(value, min_bound) == Ordering::Less
+    {
+        return Err(GateError::BoundsViolation {
+            reason: format!("value {value} is below min bound {min_bound}"),
+        });
     }
-    if let Some(max_bound) = max {
-        if cmp_i64_f64(value, max_bound) == Ordering::Greater {
-            return Err(GateError::BoundsViolation {
-                reason: format!("value {value} exceeds max bound {max_bound}"),
-            });
-        }
+    if let Some(max_bound) = max
+        && cmp_i64_f64(value, max_bound) == Ordering::Greater
+    {
+        return Err(GateError::BoundsViolation {
+            reason: format!("value {value} exceeds max bound {max_bound}"),
+        });
     }
     Ok(())
 }
 
 fn check_float64_bounds(value: f64, min: Option<f64>, max: Option<f64>) -> Result<(), GateError> {
-    if let Some(min_bound) = min {
-        if value < min_bound {
-            return Err(GateError::BoundsViolation {
-                reason: format!("value {value} is below min bound {min_bound}"),
-            });
-        }
+    if let Some(min_bound) = min
+        && value < min_bound
+    {
+        return Err(GateError::BoundsViolation {
+            reason: format!("value {value} is below min bound {min_bound}"),
+        });
     }
-    if let Some(max_bound) = max {
-        if value > max_bound {
-            return Err(GateError::BoundsViolation {
-                reason: format!("value {value} exceeds max bound {max_bound}"),
-            });
-        }
+    if let Some(max_bound) = max
+        && value > max_bound
+    {
+        return Err(GateError::BoundsViolation {
+            reason: format!("value {value} exceeds max bound {max_bound}"),
+        });
     }
     Ok(())
 }

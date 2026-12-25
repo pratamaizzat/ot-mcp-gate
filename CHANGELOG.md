@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add pure-Rust PKI bootstrap CLI subcommands (`ot-mcp-gate pki init` and `ot-mcp-gate pki inspect`) generating OPC-UA/mTLS RSA keypairs (`0o600` private keys on Unix), DER+PEM application instance certificates with `SubjectAltName` URIs/DNS/IPs, `--csr` PKCS#10 requests for enterprise OT CAs, and SHA-1/SHA-256 thumbprint inspection.
+
+### Changed
+
+- Bump workspace MSRV (`rust-version`) and builder image from Rust `1.85` to `1.101`.
+- Harden outbound OT connection security policy & configuration (Phase 1): add host-only `--connections` profiles and `--certs-dir` path jailing, fail-closed `AssetPolicy` transport validation (`connection_profile` or explicit `allow_insecure_plaintext: true`), `modbuss://` scheme recognition, per-asset `OtConnector::read_asset`/`write_asset` routing, DMZ IP/CIDR egress guardrails, and `transport_security` posture metadata on write audit events.
+- Implement pure-Rust modern OPC-UA security & session pooling (Phase 2) without OpenSSL: add `Basic256Sha256`, `Aes128_Sha256_RsaOaep`, and `Aes256_Sha256_RsaPss` (`Sign` & `SignAndEncrypt`), RSA-2048+ X.509/SAN validation and certificate pinning, encrypted `UserNameIdentityToken`, `X509IdentityToken` with `userTokenSignature`, dynamic `GetEndpoints` / `UserTokenPolicy.policyId` negotiation (#25), multi-chunk `'C'`/`'F'`/`'A'` UA-TCP framing (#21), real UTC FILETIME timestamps and `auditEntryId` support (#22), `ServiceFault` (`NodeId 397`) decoding (#23), and persistent SecureChannel/Session pooling with 75%-lifetime token renewal and graceful shutdown.
+- Implement MQTT username/password authentication, mTLS client certificates, configurable TLS 1.2/1.3 floor and SNI `server_name`, and automatic exponential-backoff reconnect/resubscription (Phase 3).
+- Implement Modbus/TCP Security (MBAPS TLS 1.2/1.3 with optional mTLS for `modbuss://` and `modbus+tls://`) and fail-closed broadcast unit ID `0` guard (`allow_broadcast_unit_id`) (Phase 4).
+
 ### Fixed
 
 - Normalize OPC-UA endpoint URIs to the standard `opc.tcp://` transport scheme in UA-TCP `HEL` and `CreateSessionRequest` messages, and accept `opc.tcp://` alongside `opcua://` in YAML policy endpoints (#17).

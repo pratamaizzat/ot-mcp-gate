@@ -139,6 +139,81 @@ impl ModbusNode {
     }
 }
 
+/// Default Modbus TCP port (`502`).
+pub const DEFAULT_MODBUS_PORT: u16 = 502;
+
+/// Default Modbus/TCP Security (MBAPS TLS) port (`802`).
+pub const DEFAULT_MODBUSS_PORT: u16 = 802;
+
+/// Parsed Modbus TCP or MBAPS TLS endpoint components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedModbusEndpoint {
+    /// Whether the scheme requires MBAPS TLS (`modbuss://` or `modbus+tls://`).
+    pub is_tls: bool,
+    /// Target host or bracketed IPv6 literal without brackets.
+    pub host: String,
+    /// Target TCP port.
+    pub port: u16,
+    /// Target Modbus slave / unit identifier (`0..=255`).
+    pub unit_id: u8,
+}
+
+/// Parses a `modbus://host:port/unit_id`, `modbuss://host:port/unit_id`, or
+/// `modbus+tls://host:port/unit_id` endpoint URI into [`ParsedModbusEndpoint`].
+///
+/// # Errors
+///
+/// Returns [`GateError::UnsupportedProtocol`] if `endpoint.scheme()` is not
+/// `Modbus` or `Modbuss`, or [`GateError::InvalidEndpointUri`] if the host,
+/// port, or `unit_id` is missing, malformed, or out of range.
+pub fn parse_modbus_endpoint_full(
+    endpoint: &EndpointUri,
+) -> Result<ParsedModbusEndpoint, GateError> {
+    let raw = endpoint.as_str();
+    let (is_tls, rest) = match endpoint.scheme() {
+        ProtocolScheme::Modbus => {
+            let stripped =
+                raw.strip_prefix("modbus://")
+                    .ok_or_else(|| GateError::InvalidEndpointUri {
+                        reason: format!("Modbus endpoint `{raw}` must start with `modbus://`"),
+                    })?;
+            (false, stripped)
+        }
+        ProtocolScheme::Modbuss => {
+            let stripped = raw
+                .strip_prefix("modbuss://")
+                .or_else(|| raw.strip_prefix("modbus+tls://"))
+                .ok_or_else(|| GateError::InvalidEndpointUri {
+                    reason: format!(
+                        "MBAPS endpoint `{raw}` must start with `modbuss://` or `modbus+tls://`"
+                    ),
+                })?;
+            (true, stripped)
+        }
+        other @ (ProtocolScheme::Sim
+        | ProtocolScheme::Mqtt
+        | ProtocolScheme::Mqtts
+        | ProtocolScheme::Opcua) => {
+            return Err(GateError::UnsupportedProtocol {
+                scheme: other.as_str().to_owned(),
+            });
+        }
+    };
+    let Some((authority, unit_str)) = rest.split_once('/') else {
+        return Err(GateError::InvalidEndpointUri {
+            reason: format!("Modbus endpoint `{raw}` is missing required `/unit_id` path segment"),
+        });
+    };
+    let unit_id = parse_unit_id(raw, unit_str)?;
+    let (host, port) = parse_authority(raw, authority)?;
+    Ok(ParsedModbusEndpoint {
+        is_tls,
+        host: host.to_owned(),
+        port,
+        unit_id,
+    })
+}
+
 /// Parses a `modbus://host:port/unit_id` endpoint URI into `(host, port, unit_id)`.
 ///
 /// Supports IPv4/hostnames (`modbus://127.0.0.1:502/1`) and bracketed IPv6
@@ -155,20 +230,8 @@ pub fn parse_modbus_endpoint(endpoint: &EndpointUri) -> Result<(String, u16, u8)
             scheme: endpoint.scheme().as_str().to_owned(),
         });
     }
-    let raw = endpoint.as_str();
-    let Some(rest) = raw.strip_prefix("modbus://") else {
-        return Err(GateError::InvalidEndpointUri {
-            reason: format!("Modbus endpoint `{raw}` must start with `modbus://`"),
-        });
-    };
-    let Some((authority, unit_str)) = rest.split_once('/') else {
-        return Err(GateError::InvalidEndpointUri {
-            reason: format!("Modbus endpoint `{raw}` is missing required `/unit_id` path segment"),
-        });
-    };
-    let unit_id = parse_unit_id(raw, unit_str)?;
-    let (host, port) = parse_authority(raw, authority)?;
-    Ok((host.to_owned(), port, unit_id))
+    let parsed = parse_modbus_endpoint_full(endpoint)?;
+    Ok((parsed.host, parsed.port, parsed.unit_id))
 }
 
 /// Parses a Modbus node address string into a validated [`ModbusNode`].
@@ -365,11 +428,15 @@ mod tests {
     use ot_mcp_gate_core::domain::tag::DataType;
 
     use super::{
-        ModbusNode, RegisterKind, WireType, WordOrder, parse_modbus_endpoint, parse_modbus_node,
+        DEFAULT_MODBUS_PORT, DEFAULT_MODBUSS_PORT, ModbusNode, ParsedModbusEndpoint, RegisterKind,
+        WireType, WordOrder, parse_modbus_endpoint, parse_modbus_endpoint_full, parse_modbus_node,
     };
 
     #[test]
     fn parses_valid_ipv4_hostname_and_ipv6_endpoints() {
+        assert_eq!(DEFAULT_MODBUS_PORT, 502);
+        assert_eq!(DEFAULT_MODBUSS_PORT, 802);
+
         let ep_v4 = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
         assert_eq!(
             parse_modbus_endpoint(&ep_v4),
@@ -387,6 +454,28 @@ mod tests {
             parse_modbus_endpoint(&ep_v6),
             Ok(("::1".to_owned(), 5020, 0))
         );
+
+        let ep_tls = EndpointUri::parse("modbuss://plc-tls.ot.local:802/3").unwrap();
+        assert_eq!(
+            parse_modbus_endpoint_full(&ep_tls),
+            Ok(ParsedModbusEndpoint {
+                is_tls: true,
+                host: "plc-tls.ot.local".to_owned(),
+                port: 802,
+                unit_id: 3,
+            })
+        );
+        let ep_plus = EndpointUri::parse("modbus+tls://[::1]:8802/7").unwrap();
+        assert_eq!(
+            parse_modbus_endpoint_full(&ep_plus),
+            Ok(ParsedModbusEndpoint {
+                is_tls: true,
+                host: "::1".to_owned(),
+                port: 8802,
+                unit_id: 7,
+            })
+        );
+        drop(parse_modbus_endpoint(&ep_tls).unwrap_err());
     }
 
     #[test]

@@ -17,7 +17,9 @@ use crate::domain::circuit_breaker::{
 use crate::domain::error::GateError;
 use crate::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
 use crate::domain::isa95::{Isa95Path, Isa95Prefix};
-use crate::domain::policy::{AssetHealth, AssetSummary, Policy, PolicyMode, TagSummary};
+use crate::domain::policy::{
+    AssetConnectionPolicy, AssetHealth, AssetSummary, EndpointUri, Policy, PolicyMode, TagSummary,
+};
 use crate::domain::tag::{DataType, TagValue};
 use crate::ports::audit_sink::AuditSink;
 use crate::ports::clock::Clock;
@@ -28,7 +30,7 @@ use crate::ports::inbound::{
     RejectWriteRequest, SetPolicyModeRequest, UpdatePolicyRequest, WriteTagOutcome,
     WriteTagRequest,
 };
-use crate::ports::ot_connector::{OtConnector, ReadOutcome};
+use crate::ports::ot_connector::{AssetTarget, OtConnector, ReadOutcome};
 use crate::ports::policy_store::PolicyStore;
 
 /// Runtime configuration for [`GateService`].
@@ -82,7 +84,8 @@ struct AssetRuntime {
 
 #[derive(Debug, Clone)]
 struct ReadPlan {
-    endpoint: crate::domain::policy::EndpointUri,
+    endpoint: EndpointUri,
+    connection: AssetConnectionPolicy,
     node: String,
     data_type: DataType,
     coalesce_window_ms: u64,
@@ -306,6 +309,7 @@ impl GateService {
         let (asset, tag) = policy.lookup_tag(&request.asset_path, &request.tag_name)?;
         Ok(ReadPlan {
             endpoint: asset.endpoint.clone(),
+            connection: asset.connection.clone(),
             node: tag.node.clone(),
             data_type: tag.data_type,
             coalesce_window_ms: asset.coalesce_window_ms,
@@ -330,9 +334,14 @@ impl GateService {
             }
         };
 
+        let target = AssetTarget {
+            asset_path: &request.asset_path,
+            endpoint: &plan.endpoint,
+            connection: &plan.connection,
+        };
         let raw_result = self
             .connector
-            .read(&plan.endpoint, &plan.node, plan.data_type)
+            .read_asset(&target, &plan.node, plan.data_type)
             .await
             .and_then(|val| validate_returned_type(plan.data_type, val));
 
@@ -514,7 +523,7 @@ impl GateService {
         &self,
         req: &HitlRequest,
         now_mono: MonotonicMillis,
-    ) -> Result<crate::domain::policy::EndpointUri, Box<(GateError, AuditEvent)>> {
+    ) -> Result<(EndpointUri, AssetConnectionPolicy), Box<(GateError, AuditEvent)>> {
         let ts = self.clock.now_utc_ms();
         let policy = self.snapshot_policy().map_err(|err| {
             let evt = AuditEvent::WriteDenied {
@@ -570,13 +579,13 @@ impl GateService {
                 },
             )));
         }
-        Ok(asset.endpoint.clone())
+        Ok((asset.endpoint.clone(), asset.connection.clone()))
     }
 
     async fn execute_approved_write(
         &self,
         approved_req: HitlRequest,
-        endpoint: crate::domain::policy::EndpointUri,
+        target_cfg: (EndpointUri, AssetConnectionPolicy),
         operator_id: OperatorId,
         note: Option<String>,
     ) -> Result<HitlRequest, GateError> {
@@ -623,18 +632,25 @@ impl GateService {
                 }
             };
 
+        let (endpoint, connection) = target_cfg;
+        let target = AssetTarget {
+            asset_path: &approved_req.asset_path,
+            endpoint: &endpoint,
+            connection: &connection,
+        };
+        let transport_security = self.connector.transport_security_label(&target);
         let write_res = self
             .connector
-            .write(&endpoint, &approved_req.node, &approved_req.proposed_value)
+            .write_asset(&target, &approved_req.node, &approved_req.proposed_value)
             .await;
 
         match write_res {
             Ok(()) => {
-                self.finish_write_ok(approved_req, permit, operator_id)
+                self.finish_write_ok(approved_req, permit, operator_id, transport_security)
                     .await
             }
             Err(err) => {
-                self.finish_write_err(approved_req, permit, operator_id, err)
+                self.finish_write_err(approved_req, permit, operator_id, err, transport_security)
                     .await
             }
         }
@@ -645,6 +661,7 @@ impl GateService {
         approved_req: HitlRequest,
         permit: CallPermit,
         operator_id: OperatorId,
+        transport_security: Option<String>,
     ) -> Result<HitlRequest, GateError> {
         let now_utc = self.clock.now_utc_ms();
         if let Some(new_state) = self.record_breaker_success(&approved_req.asset_path, permit) {
@@ -664,6 +681,7 @@ impl GateService {
             asset_path: executed_req.asset_path.clone(),
             tag_name: executed_req.tag_name.clone(),
             value: executed_req.proposed_value.clone(),
+            transport_security,
         })
         .await?;
         if let Some(tx) = sender {
@@ -688,6 +706,7 @@ impl GateService {
         permit: CallPermit,
         operator_id: OperatorId,
         err: GateError,
+        transport_security: Option<String>,
     ) -> Result<HitlRequest, GateError> {
         let now_mono = self.clock.monotonic_now();
         let now_utc = self.clock.now_utc_ms();
@@ -718,6 +737,7 @@ impl GateService {
             asset_path: failed_req.asset_path.clone(),
             tag_name: failed_req.tag_name.clone(),
             reason: err.to_string(),
+            transport_security,
         })
         .await?;
         if let Some(tx) = sender {
@@ -846,6 +866,8 @@ impl GateInbound for GateService {
                     path: asset.path.clone(),
                     scheme: asset.endpoint.scheme(),
                     endpoint: asset.endpoint.clone(),
+                    connection_profile: asset.connection.profile.clone(),
+                    allow_insecure_plaintext: asset.connection.allow_insecure_plaintext,
                     read_only_tag_count,
                     writable_tag_count,
                     breaker_state: state.as_str().to_owned(),
@@ -1148,8 +1170,8 @@ impl GateInbound for GateService {
                     }
                 };
 
-            let endpoint = match self.verify_write_prechecks_at_approval(&pending_req, now_mono) {
-                Ok(ep) => ep,
+            let target_cfg = match self.verify_write_prechecks_at_approval(&pending_req, now_mono) {
+                Ok(cfg) => cfg,
                 Err(boxed) => {
                     let (err, audit_event) = *boxed;
                     return self
@@ -1171,7 +1193,7 @@ impl GateInbound for GateService {
                 }
             };
 
-            self.execute_approved_write(approved_req, endpoint, request.operator_id, request.note)
+            self.execute_approved_write(approved_req, target_cfg, request.operator_id, request.note)
                 .await
         })
     }
@@ -1276,6 +1298,8 @@ impl GateInbound for GateService {
                     path: asset.path.clone(),
                     scheme: asset.endpoint.scheme(),
                     endpoint: asset.endpoint.clone(),
+                    connection_profile: asset.connection.profile.clone(),
+                    allow_insecure_plaintext: asset.connection.allow_insecure_plaintext,
                     max_polls_per_second: asset.max_polls_per_second,
                     burst: asset.burst,
                     coalesce_window_ms: asset.coalesce_window_ms,
@@ -1306,7 +1330,8 @@ mod tests {
     use crate::domain::hitl::{ApprovalId, ClientMetadata, OperatorId};
     use crate::domain::isa95::{Isa95Path, Isa95Prefix};
     use crate::domain::policy::{
-        ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
+        ApprovalMode, AssetConnectionPolicy, AssetPolicy, EndpointUri, Policy, PolicyMode,
+        TagAccess, TagPolicy,
     };
     use crate::domain::tag::{DataType, TagName, TagValue, ValueBounds};
     use crate::ports::audit_sink::AuditSink;
@@ -1523,6 +1548,7 @@ mod tests {
         AssetPolicy {
             path: Isa95Path::parse(path).unwrap(),
             endpoint: EndpointUri::parse("sim://plant1").unwrap(),
+            connection: AssetConnectionPolicy::default(),
             max_polls_per_second: max_polls,
             burst,
             failure_threshold: 2,

@@ -3,6 +3,8 @@
 mod bootstrap;
 mod cli;
 mod config;
+mod connections;
+mod pki;
 mod service;
 
 use std::fs;
@@ -15,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::{AuditVerifyArgs, CliAction, InitArgs, ValidateArgs, parse_cli};
 use crate::config::{RuntimeConfig, write_starter_policy};
+use crate::connections::ConnectionsConfig;
 
 fn main() -> ExitCode {
     init_tracing();
@@ -57,6 +60,7 @@ fn dispatch_action(
         CliAction::Init(args) => run_init(&args, stdout),
         CliAction::Validate(args) => run_validate(&args, stdout),
         CliAction::AuditVerify(args) => run_audit_verify(&args, stdout),
+        CliAction::Pki(sub) => pki::run_pki_command(sub, stdout),
         CliAction::Service(action) => service::run_service_command(action, stdout, stderr),
     }
 }
@@ -110,12 +114,25 @@ fn run_validate(args: &ValidateArgs, stdout: &mut impl Write) -> Result<(), Stri
     })?;
     let policy = parse_policy_yaml(&content)
         .map_err(|err| format!("policy `{}` is invalid: {err}", args.policy.display()))?;
+    let connections = match &args.connections {
+        Some(path) => ConnectionsConfig::load_file(path, args.certs_dir.as_deref())?,
+        None => ConnectionsConfig::default(),
+    };
+    connections
+        .validate_against_policy(&policy)
+        .map_err(|err| {
+            format!(
+                "policy `{}` failed connection validation: {err}",
+                args.policy.display()
+            )
+        })?;
     writeln!(
         stdout,
-        "policy OK: {} (mode={}, assets={})",
+        "policy OK: {} (mode={}, assets={}, profiles={})",
         args.policy.display(),
         policy.default_mode,
-        policy.assets.len()
+        policy.assets.len(),
+        connections.profiles.len()
     )
     .map_err(|err| format!("failed to write stdout: {err}"))
 }
@@ -174,6 +191,8 @@ mod tests {
         run_validate(
             &ValidateArgs {
                 policy: policy_path.clone(),
+                connections: None,
+                certs_dir: None,
             },
             &mut out,
         )
@@ -188,7 +207,9 @@ mod tests {
         assert!(
             run_validate(
                 &ValidateArgs {
-                    policy: policy_path
+                    policy: policy_path,
+                    connections: None,
+                    certs_dir: None,
                 },
                 &mut out,
             )
@@ -197,7 +218,9 @@ mod tests {
         assert!(
             run_validate(
                 &ValidateArgs {
-                    policy: dir.path().join("missing.yaml")
+                    policy: dir.path().join("missing.yaml"),
+                    connections: None,
+                    certs_dir: None,
                 },
                 &mut out,
             )

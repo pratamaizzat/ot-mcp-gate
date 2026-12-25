@@ -78,6 +78,8 @@ struct AssetHealthDto {
     path: String,
     scheme: &'static str,
     endpoint: String,
+    connection_profile: Option<String>,
+    allow_insecure_plaintext: bool,
     max_polls_per_second: u32,
     burst: u32,
     coalesce_window_ms: u64,
@@ -158,6 +160,8 @@ struct AssetSummaryDto {
     path: String,
     scheme: &'static str,
     endpoint: String,
+    connection_profile: Option<String>,
+    allow_insecure_plaintext: bool,
     read_only_tag_count: usize,
     writable_tag_count: usize,
     breaker_state: String,
@@ -211,6 +215,8 @@ struct ReadTagResponse {
 struct PolicyAssetDto {
     path: String,
     endpoint: String,
+    connection_profile: Option<String>,
+    allow_insecure_plaintext: bool,
     max_polls_per_second: u32,
     burst: u32,
     failure_threshold: u32,
@@ -876,6 +882,11 @@ fn asset_health_dto(health: &AssetHealth) -> AssetHealthDto {
         path: health.path.as_str().to_owned(),
         scheme: health.scheme.as_str(),
         endpoint: health.endpoint.as_str().to_owned(),
+        connection_profile: health
+            .connection_profile
+            .as_ref()
+            .map(|p| p.as_str().to_owned()),
+        allow_insecure_plaintext: health.allow_insecure_plaintext,
         max_polls_per_second: health.max_polls_per_second,
         burst: health.burst,
         coalesce_window_ms: health.coalesce_window_ms,
@@ -895,6 +906,11 @@ fn asset_summary_dto(summary: AssetSummary) -> AssetSummaryDto {
         path: summary.path.as_str().to_owned(),
         scheme: summary.scheme.as_str(),
         endpoint: summary.endpoint.as_str().to_owned(),
+        connection_profile: summary
+            .connection_profile
+            .as_ref()
+            .map(|p| p.as_str().to_owned()),
+        allow_insecure_plaintext: summary.allow_insecure_plaintext,
         read_only_tag_count: summary.read_only_tag_count,
         writable_tag_count: summary.writable_tag_count,
         breaker_state: summary.breaker_state,
@@ -924,6 +940,12 @@ fn policy_asset_dto(asset: &AssetPolicy) -> PolicyAssetDto {
     PolicyAssetDto {
         path: asset.path.as_str().to_owned(),
         endpoint: asset.endpoint.as_str().to_owned(),
+        connection_profile: asset
+            .connection
+            .profile
+            .as_ref()
+            .map(|p| p.as_str().to_owned()),
+        allow_insecure_plaintext: asset.connection.allow_insecure_plaintext,
         max_polls_per_second: asset.max_polls_per_second,
         burst: asset.burst,
         failure_threshold: asset.failure_threshold,
@@ -1333,6 +1355,8 @@ mod tests {
             path: Isa95Path::parse("acme/plant1").unwrap(),
             scheme: ProtocolScheme::Mqtt,
             endpoint: EndpointUri::parse("mqtt://broker:1883").unwrap(),
+            connection_profile: None,
+            allow_insecure_plaintext: true,
             max_polls_per_second: 4,
             burst: 8,
             coalesce_window_ms: 100,

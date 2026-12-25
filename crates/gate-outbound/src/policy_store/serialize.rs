@@ -40,6 +40,12 @@ fn encode_asset(asset: &AssetPolicy) -> Result<Yaml, GateError> {
     let mut map = YamlHash::new();
     insert_str(&mut map, "path", asset.path.as_str());
     insert_str(&mut map, "endpoint", asset.endpoint.as_str());
+    if let Some(profile) = &asset.connection.profile {
+        insert_str(&mut map, "connection_profile", profile.as_str());
+    }
+    if asset.connection.allow_insecure_plaintext {
+        insert_yaml(&mut map, "allow_insecure_plaintext", Yaml::Boolean(true));
+    }
     insert_int(
         &mut map,
         "max_polls_per_second",

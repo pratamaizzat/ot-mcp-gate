@@ -34,7 +34,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full specification. Every change 
 
 - **License Compatibility:** This project is dual-licensed `MIT OR Apache-2.0`. Never add dependencies with copyleft licenses (`GPL`, `LGPL`, `AGPL`, `MPL`) or unknown sources without explicit maintainer approval.
 - **Lockfile Sync:** Keep `Cargo.lock` updated whenever `Cargo.toml` changes; CI runs with `--locked`.
-- **MSRV Compliance:** `Cargo.toml` pins `rust-version = "1.85"`. Do not use stdlib APIs or syntax newer than MSRV unless intentionally bumping `rust-version` with maintainer approval.
+- **MSRV Compliance:** `Cargo.toml` pins `rust-version = "1.101"`. Do not use stdlib APIs or syntax newer than MSRV unless intentionally bumping `rust-version` with maintainer approval.
 
 ## 5. Mandatory Local Verification Gate
 

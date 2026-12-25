@@ -40,9 +40,10 @@ mod tests {
 
     impl ViewsFakeGate {
         fn new() -> Self {
-            let asset_a = AssetPolicy::from_tags(
+            let asset_a = AssetPolicy::from_tags_with_connection(
                 Isa95Path::parse("acme/plant1/line1").unwrap(),
                 EndpointUri::parse("opcua://plc-1:4840").unwrap(),
+                ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::insecure_plaintext(),
                 10,
                 Some(20),
                 250,
@@ -78,9 +79,10 @@ mod tests {
                 ],
             )
             .unwrap();
-            let asset_b = AssetPolicy::from_tags(
+            let asset_b = AssetPolicy::from_tags_with_connection(
                 Isa95Path::parse("beta/site1").unwrap(),
                 EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap(),
+                ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::insecure_plaintext(),
                 2,
                 Some(4),
                 0,
@@ -118,6 +120,8 @@ mod tests {
                         path: asset.path.clone(),
                         scheme: asset.endpoint.scheme(),
                         endpoint: asset.endpoint.clone(),
+                        connection_profile: asset.connection.profile.clone(),
+                        allow_insecure_plaintext: asset.connection.allow_insecure_plaintext,
                         read_only_tag_count: ro,
                         writable_tag_count: rw,
                         breaker_state: "closed".to_owned(),
@@ -234,6 +238,8 @@ mod tests {
                     path: Isa95Path::parse("acme/plant1/line1").unwrap(),
                     scheme: ProtocolScheme::Opcua,
                     endpoint: EndpointUri::parse("opcua://plc-1:4840").unwrap(),
+                    connection_profile: None,
+                    allow_insecure_plaintext: true,
                     max_polls_per_second: 10,
                     burst: 20,
                     coalesce_window_ms: 250,
@@ -252,6 +258,8 @@ mod tests {
                     path: Isa95Path::parse("beta/site1").unwrap(),
                     scheme: ProtocolScheme::Modbus,
                     endpoint: EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap(),
+                    connection_profile: None,
+                    allow_insecure_plaintext: true,
                     max_polls_per_second: 2,
                     burst: 4,
                     coalesce_window_ms: 0,

@@ -61,6 +61,8 @@ pub(crate) enum PolicySource {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeConfig {
     pub(crate) policy_source: PolicySource,
+    pub(crate) connections_path: Option<PathBuf>,
+    pub(crate) certs_dir: Option<PathBuf>,
     pub(crate) audit_log_path: PathBuf,
     pub(crate) ui_config: WebUiConfig,
     pub(crate) mcp_http_config: McpHttpConfig,
@@ -72,7 +74,7 @@ impl RuntimeConfig {
     /// Builds and validates a [`RuntimeConfig`] from `run` or bare CLI args.
     pub(crate) fn from_run_args(args: RunArgs) -> Result<Self, String> {
         let policy_label = args.policy.display().to_string();
-        let cfg = build_runtime_config(
+        let mut cfg = build_runtime_config(
             PolicySource::File(args.policy),
             policy_label,
             args.audit_log,
@@ -83,6 +85,8 @@ impl RuntimeConfig {
             args.stdio,
             args.hitl_timeout_secs,
         )?;
+        cfg.connections_path = args.connections;
+        cfg.certs_dir = args.certs_dir;
         Ok(cfg)
     }
 
@@ -147,6 +151,8 @@ fn build_runtime_config(
 
     Ok(RuntimeConfig {
         policy_source,
+        connections_path: None,
+        certs_dir: None,
         audit_log_path,
         ui_config,
         mcp_http_config,
@@ -289,6 +295,8 @@ mod tests {
     fn sample_run_args() -> RunArgs {
         RunArgs {
             policy: PathBuf::from("policy.yaml"),
+            connections: None,
+            certs_dir: None,
             audit_log: PathBuf::from("audit.jsonl"),
             ui_bind: "127.0.0.1:8787".parse().unwrap(),
             mcp_bind: "127.0.0.1:8788".parse().unwrap(),

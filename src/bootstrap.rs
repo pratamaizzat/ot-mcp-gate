@@ -32,6 +32,7 @@ use self::adapters::{
 use self::audit_query::JsonlAuditQueryAdapter;
 use self::connector::CompositeOtConnector;
 use crate::config::{PolicySource, RuntimeConfig, demo_policy};
+use crate::connections::ConnectionsConfig;
 
 const DEMO_SIM_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -60,6 +61,16 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
 
     let (initial_policy, base_policy_store, demo_sim) =
         load_policy_and_sim(&config.policy_source).await?;
+    let connections = match &config.connections_path {
+        Some(path) => Arc::new(ConnectionsConfig::load_file(
+            path,
+            config.certs_dir.as_deref(),
+        )?),
+        None => Arc::new(ConnectionsConfig::default()),
+    };
+    connections
+        .validate_against_policy(&initial_policy)
+        .map_err(|err| format!("policy failed connection validation: {err}"))?;
     let raw_audit = JsonlAuditLog::open(&config.audit_log_path).map_err(|err| {
         format!(
             "audit log startup check failed for `{}`: {err}",
@@ -80,11 +91,13 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
     let connector = Arc::new(CompositeOtConnector::new(
         sim_for_connector,
         &initial_policy,
+        Arc::clone(&connections),
     ));
     let event_hub = Arc::new(WebUiEventHub::default());
     let policy_store: Arc<dyn PolicyStore> = Arc::new(SyncingPolicyStore::new(
         base_policy_store,
         connector.policy_topics(),
+        connections,
     ));
     let audit_sink: Arc<dyn AuditSink> = Arc::new(NotifyingAuditSink::new(
         Arc::new(raw_audit),
@@ -323,6 +336,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_cfg = RuntimeConfig::from_run_args(RunArgs {
             policy: dir.path().join("missing.yaml"),
+            connections: None,
+            certs_dir: None,
             audit_log: dir.path().join("audit.jsonl"),
             ui_bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -408,6 +423,8 @@ mod tests {
 
         let file_cfg = RuntimeConfig::from_run_args(RunArgs {
             policy: policy_path.clone(),
+            connections: None,
+            certs_dir: None,
             audit_log: dir.path().join("file.jsonl"),
             ui_bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),
@@ -423,6 +440,8 @@ mod tests {
         fs::write(&policy_path, "default_mode: bogus\nassets: []\n").unwrap();
         let invalid_cfg = RuntimeConfig::from_run_args(RunArgs {
             policy: policy_path,
+            connections: None,
+            certs_dir: None,
             audit_log: dir.path().join("invalid.jsonl"),
             ui_bind: "127.0.0.1:0".parse().unwrap(),
             mcp_bind: "127.0.0.1:0".parse().unwrap(),

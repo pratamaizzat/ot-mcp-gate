@@ -212,6 +212,7 @@ assets:
           max_string_len: 8
   - path: acme/plant-a
     endpoint: modbus://127.0.0.1:502/1
+    allow_insecure_plaintext: true
     max_polls_per_second: 2
     tags:
       - name: sp_temp
@@ -290,6 +291,8 @@ assets:
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: -1\n    tags: []\n",
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    coalesce_window_ms: -5\n    tags: []\n",
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: string\n        access: read\n        bounds:\n          max_string_len: -1\n",
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://10.0.0.1:4840\n    max_polls_per_second: 1\n    allow_insecure_plaintext: false\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    allow_insecure_plaintext: \"yes\"\n    tags: []\n",
         ] {
             assert!(
                 matches!(parse_policy_yaml(bad), Err(GateError::PolicyInvalid { .. })),
@@ -326,6 +329,7 @@ assets:
             AssetPolicy {
                 path,
                 endpoint: EndpointUri::parse("sim://p1").unwrap(),
+                connection: ot_mcp_gate_core::domain::policy::AssetConnectionPolicy::default(),
                 max_polls_per_second: 5,
                 burst: 5,
                 failure_threshold: 3,
@@ -402,5 +406,51 @@ assets:
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rejects_unconfigured_plaintext_and_inline_secrets_in_policy_yaml() {
+        for bad in [
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://plc:4840\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: mqtt://broker:1883\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: modbus://127.0.0.1:502/1\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: mqtts://broker:8883\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://plc:4840\n    connection_profile: p1\n    password: secret\n    max_polls_per_second: 1\n    tags: []\n",
+        ] {
+            assert!(
+                matches!(parse_policy_yaml(bad), Err(GateError::PolicyInvalid { .. })),
+                "expected PolicyInvalid for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_and_serialize_reject_scalar_float_and_enum_errors() {
+        for bad in [
+            "max_read_batch_size: -1\nassets: []\n",
+            "assets: \"not-a-list\"\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    burst: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    failure_threshold: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    cooldown_ms: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: decimal\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: exec\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: read\n        approval: dual\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: 123\n        node: true\n        data_type: bool\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: [1]\n        data_type: bool\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: not_a_num\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: .nan\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: 1e309\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: read\n        bounds:\n          allowed_values: [null]\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: int64\n        access: read\n        bounds:\n          allowed_values: [true]\n",
+        ] {
+            drop(parse_policy_yaml(bad).unwrap_err());
+        }
+
+        let mut pol = parse_policy_yaml(
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: int64\n        access: read\n",
+        )
+        .unwrap();
+        pol.max_read_batch_size = usize::MAX;
+        drop(serialize_policy_yaml(&pol).unwrap_err());
     }
 }

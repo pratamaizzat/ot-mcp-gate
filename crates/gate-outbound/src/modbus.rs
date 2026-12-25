@@ -1,7 +1,8 @@
-//! Pure-Rust Modbus TCP outbound connector adapter.
+//! Pure-Rust Modbus TCP and MBAPS TLS outbound connector adapter.
 
 pub mod address;
 pub mod codec;
+pub mod tls;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -11,31 +12,41 @@ use ot_mcp_gate_core::domain::policy::EndpointUri;
 use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
 use ot_mcp_gate_core::ports::future::BoxFuture;
 use ot_mcp_gate_core::ports::ot_connector::OtConnector;
-use tokio_modbus::client::{Reader, Writer, tcp};
+use tokio_modbus::client::{Context, Reader, Writer, tcp};
 use tokio_modbus::{ExceptionCode, Slave};
 
-use self::address::{ModbusNode, RegisterKind, parse_modbus_endpoint, parse_modbus_node};
+use self::address::{ModbusNode, RegisterKind, parse_modbus_endpoint_full, parse_modbus_node};
 use self::codec::{decode_registers, encode_registers};
+use self::tls::connect_modbus_tls;
+
+pub use address::{ParsedModbusEndpoint, parse_modbus_endpoint};
+pub use tls::ModbusTlsConfig;
 
 /// Default timeout applied to Modbus TCP connect, read, and write operations.
 pub const DEFAULT_MODBUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration parameters for [`ModbusConnector`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ModbusConfig {
-    /// End-to-end deadline covering DNS resolution, TCP connect, and PDU exchange.
+    /// End-to-end deadline covering DNS resolution, TCP/TLS connect, and PDU exchange.
     pub request_timeout: Duration,
+    /// Explicitly allow Modbus unit ID `0` (broadcast address). Defaults to `false`.
+    pub allow_broadcast_unit_id: bool,
+    /// Optional MBAPS TLS parameters required for `modbuss://` / `modbus+tls://`.
+    pub tls: Option<ModbusTlsConfig>,
 }
 
 impl Default for ModbusConfig {
     fn default() -> Self {
         Self {
             request_timeout: DEFAULT_MODBUS_TIMEOUT,
+            allow_broadcast_unit_id: false,
+            tls: None,
         }
     }
 }
 
-/// Fail-closed Modbus TCP implementation of [`OtConnector`].
+/// Fail-closed Modbus TCP / MBAPS TLS implementation of [`OtConnector`].
 #[derive(Debug, Clone)]
 pub struct ModbusConnector {
     config: ModbusConfig,
@@ -48,13 +59,45 @@ impl ModbusConnector {
         Self { config }
     }
 
+    /// Returns the active Modbus connector configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ModbusConfig {
+        &self.config
+    }
+
+    fn validate_target(&self, endpoint: &EndpointUri) -> Result<ParsedModbusEndpoint, GateError> {
+        let parsed = parse_modbus_endpoint_full(endpoint)?;
+        if parsed.unit_id == 0 && !self.config.allow_broadcast_unit_id {
+            return Err(GateError::ConnectorError {
+                reason: format!(
+                    "refusing Modbus broadcast unit ID 0 on `{endpoint}` unless allow_broadcast_unit_id is enabled"
+                ),
+            });
+        }
+        if parsed.is_tls {
+            let Some(tls) = &self.config.tls else {
+                return Err(GateError::ConnectorError {
+                    reason: format!("MBAPS endpoint `{endpoint}` requires TLS configuration"),
+                });
+            };
+            tls.validate()?;
+        } else if self.config.tls.is_some() {
+            return Err(GateError::ConnectorError {
+                reason: format!(
+                    "plaintext Modbus endpoint `{endpoint}` cannot use MBAPS TLS configuration"
+                ),
+            });
+        }
+        Ok(parsed)
+    }
+
     async fn read_inner(
         &self,
         endpoint: &EndpointUri,
         node: &str,
         expected_type: DataType,
     ) -> Result<TagValue, GateError> {
-        let (host, port, unit_id) = parse_modbus_endpoint(endpoint)?;
+        let parsed = self.validate_target(endpoint)?;
         let parsed_node = parse_modbus_node(node)?;
         let actual_type = parsed_node.expected_data_type();
         if actual_type != expected_type {
@@ -64,8 +107,11 @@ impl ModbusConnector {
             });
         }
         let timeout = self.config.request_timeout;
-        let result =
-            tokio::time::timeout(timeout, execute_read(&host, port, unit_id, parsed_node)).await;
+        let result = tokio::time::timeout(
+            timeout,
+            execute_read(&parsed, self.config.tls.as_ref(), parsed_node),
+        )
+        .await;
         match result {
             Ok(inner) => inner,
             Err(_) => Err(GateError::ConnectorError {
@@ -80,7 +126,7 @@ impl ModbusConnector {
         node: &str,
         value: &TagValue,
     ) -> Result<(), GateError> {
-        let (host, port, unit_id) = parse_modbus_endpoint(endpoint)?;
+        let parsed = self.validate_target(endpoint)?;
         let parsed_node = parse_modbus_node(node)?;
         if !parsed_node.is_writable() {
             return Err(GateError::ConnectorError {
@@ -98,7 +144,12 @@ impl ModbusConnector {
         let timeout = self.config.request_timeout;
         let result = tokio::time::timeout(
             timeout,
-            execute_write(&host, port, unit_id, parsed_node.address, payload),
+            execute_write(
+                &parsed,
+                self.config.tls.as_ref(),
+                parsed_node.address,
+                payload,
+            ),
         )
         .await;
         match result {
@@ -182,18 +233,33 @@ async fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, GateEr
     })
 }
 
+async fn connect_context(
+    parsed: &ParsedModbusEndpoint,
+    tls: Option<&ModbusTlsConfig>,
+) -> Result<Context, GateError> {
+    let addr = resolve_socket_addr(&parsed.host, parsed.port).await?;
+    let slave = Slave(parsed.unit_id);
+    if parsed.is_tls {
+        let tls_cfg = tls.ok_or_else(|| GateError::ConnectorError {
+            reason: "MBAPS connection requires TLS configuration".to_owned(),
+        })?;
+        let tls_stream = connect_modbus_tls(addr, &parsed.host, tls_cfg).await?;
+        Ok(tcp::attach_slave(tls_stream, slave))
+    } else {
+        tcp::connect_slave(addr, slave)
+            .await
+            .map_err(|err| GateError::ConnectorError {
+                reason: format!("Modbus TCP connect to `{addr}` failed: {err}"),
+            })
+    }
+}
+
 async fn execute_read(
-    host: &str,
-    port: u16,
-    unit_id: u8,
+    parsed: &ParsedModbusEndpoint,
+    tls: Option<&ModbusTlsConfig>,
     node: ModbusNode,
 ) -> Result<TagValue, GateError> {
-    let addr = resolve_socket_addr(host, port).await?;
-    let mut ctx = tcp::connect_slave(addr, Slave(unit_id))
-        .await
-        .map_err(|err| GateError::ConnectorError {
-            reason: format!("Modbus TCP connect to `{addr}` failed: {err}"),
-        })?;
+    let mut ctx = connect_context(parsed, tls).await?;
     let outcome = match node.kind {
         RegisterKind::Coil => decode_single_bit(ctx.read_coils(node.address, 1).await),
         RegisterKind::DiscreteInput => {
@@ -219,18 +285,12 @@ async fn execute_read(
 }
 
 async fn execute_write(
-    host: &str,
-    port: u16,
-    unit_id: u8,
+    parsed: &ParsedModbusEndpoint,
+    tls: Option<&ModbusTlsConfig>,
     address: u16,
     payload: WritePayload,
 ) -> Result<(), GateError> {
-    let addr = resolve_socket_addr(host, port).await?;
-    let mut ctx = tcp::connect_slave(addr, Slave(unit_id))
-        .await
-        .map_err(|err| GateError::ConnectorError {
-            reason: format!("Modbus TCP connect to `{addr}` failed: {err}"),
-        })?;
+    let mut ctx = connect_context(parsed, tls).await?;
     let outcome = match payload {
         WritePayload::Coil(bit) => map_modbus_result(ctx.write_single_coil(address, bit).await),
         WritePayload::Holding(regs) => match regs.as_slice() {
@@ -349,6 +409,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validates_broadcast_and_tls_scheme_mismatches_fail_closed() {
+        let connector = ModbusConnector::new(ModbusConfig::default());
+        let broadcast_ep = EndpointUri::parse("modbus://127.0.0.1:502/0").unwrap();
+        let broadcast_err = connector
+            .read(&broadcast_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(broadcast_err.to_string().contains("broadcast unit ID 0"));
+
+        let missing_tls_ep = EndpointUri::parse("modbuss://127.0.0.1:802/1").unwrap();
+        let missing_tls_err = connector
+            .read(&missing_tls_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(
+            missing_tls_err
+                .to_string()
+                .contains("requires TLS configuration")
+        );
+
+        let mismatched_tls = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(1),
+            allow_broadcast_unit_id: false,
+            tls: Some(super::ModbusTlsConfig {
+                ca_cert_pem: b"dummy".to_vec(),
+                client_cert_pem: None,
+                client_key_pem: None,
+                server_name: None,
+            }),
+        });
+        let plain_ep = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
+        let mismatch_err = mismatched_tls
+            .read(&plain_ep, "holding:0:u16", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(mismatch_err.to_string().contains("cannot use MBAPS TLS"));
+    }
+
+    #[tokio::test]
     async fn resolve_write_mismatch_timeout_and_connect_errors_fail_closed() {
         let ip_resolved = resolve_socket_addr("127.0.0.1", 502).await.unwrap();
         assert_eq!(ip_resolved.port(), 502);
@@ -357,6 +456,8 @@ mod tests {
 
         let connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_millis(150),
+            allow_broadcast_unit_id: false,
+            tls: None,
         });
         let ep_bad = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
         assert!(matches!(
@@ -374,6 +475,8 @@ mod tests {
 
         let closed_connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(5),
+            allow_broadcast_unit_id: false,
+            tls: None,
         });
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = unused.local_addr().unwrap();
@@ -425,9 +528,13 @@ mod tests {
             let _done = live_done_rx.await;
         });
         let empty_err = execute_write(
-            "127.0.0.1",
-            live_addr.port(),
-            1,
+            &super::ParsedModbusEndpoint {
+                is_tls: false,
+                host: "127.0.0.1".to_owned(),
+                port: live_addr.port(),
+                unit_id: 1,
+            },
+            None,
             0,
             WritePayload::Holding(Vec::new()),
         )
