@@ -18,7 +18,7 @@ use x509_cert::Certificate;
 use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// OPC-UA `SecurityPolicy#None` URI.
 pub const POLICY_URI_NONE: &str = "http://opcfoundation.org/UA/SecurityPolicy#None";
@@ -463,19 +463,11 @@ impl LoadedPki {
 #[derive(Clone)]
 pub struct SymmetricKeys {
     /// HMAC signing key.
-    pub signing_key: Vec<u8>,
+    pub signing_key: Zeroizing<Vec<u8>>,
     /// AES-CBC encryption key.
-    pub encrypting_key: Vec<u8>,
+    pub encrypting_key: Zeroizing<Vec<u8>>,
     /// Static AES-CBC IV derived during channel negotiation.
-    pub iv: [u8; AES_BLOCK_SIZE],
-}
-
-impl Drop for SymmetricKeys {
-    fn drop(&mut self) {
-        self.signing_key.zeroize();
-        self.encrypting_key.zeroize();
-        self.iv.zeroize();
-    }
+    pub iv: Zeroizing<[u8; AES_BLOCK_SIZE]>,
 }
 
 impl ZeroizeOnDrop for SymmetricKeys {}
@@ -531,7 +523,8 @@ pub fn p_sha256(secret: &[u8], seed: &[u8], length: usize) -> Result<Vec<u8>, Ga
     }
     let mut out = Vec::with_capacity(length);
     let mut a = Zeroizing::new(hmac_sha256_single(secret, seed)?);
-    while out.len() < length {
+    let blocks = length.div_ceil(HMAC_SHA256_LEN);
+    for _ in 0..blocks {
         let mut combined = Zeroizing::new(Vec::with_capacity(a.len().saturating_add(seed.len())));
         combined.extend_from_slice(&a);
         combined.extend_from_slice(seed);
@@ -542,9 +535,7 @@ pub fn p_sha256(secret: &[u8], seed: &[u8], length: usize) -> Result<Vec<u8>, Ga
             reason: "P_SHA256 block slice overflow".to_owned(),
         })?;
         out.extend_from_slice(slice);
-        if out.len() < length {
-            a = Zeroizing::new(hmac_sha256_single(secret, &a)?);
-        }
+        a = Zeroizing::new(hmac_sha256_single(secret, &a)?);
     }
     Ok(out)
 }
@@ -644,12 +635,17 @@ pub fn asymmetric_encrypt(
 ) -> Result<Vec<u8>, GateError> {
     let block_size = public_key.size();
     let overhead = policy.oaep_overhead_bytes();
-    let plain_block = block_size
-        .checked_sub(overhead)
-        .filter(|val| *val > 0)
-        .ok_or_else(|| GateError::ConnectorError {
-            reason: "RSA public key too small for OAEP".to_owned(),
-        })?;
+    let plain_block =
+        block_size
+            .checked_sub(overhead)
+            .ok_or_else(|| GateError::ConnectorError {
+                reason: "RSA public key too small for OAEP".to_owned(),
+            })?;
+    if plain_block == 0 {
+        return Err(GateError::ConnectorError {
+            reason: "RSA public key has zero OAEP plaintext capacity".to_owned(),
+        });
+    }
     let mut out = Vec::new();
     for chunk in plaintext.chunks(plain_block) {
         let encrypted = match policy {
@@ -752,10 +748,14 @@ pub fn protect_opn_frame(
     let cipher_block_size = receiver_public_key.size();
     let plain_block_size = cipher_block_size
         .checked_sub(policy.oaep_overhead_bytes())
-        .filter(|val| *val > 0)
         .ok_or_else(|| GateError::ConnectorError {
             reason: "receiver RSA key too small for OAEP".to_owned(),
         })?;
+    if plain_block_size == 0 {
+        return Err(GateError::ConnectorError {
+            reason: "receiver RSA key has zero OAEP plaintext capacity".to_owned(),
+        });
+    }
     let mut plaintext = Vec::from(seq_and_body);
     let wire_payload_len =
         match mode {
@@ -1142,7 +1142,7 @@ pub fn verify_session_signature(
 /// # Errors
 /// Returns [`GateError::ConnectorError`] if PEM parsing or base64 decoding fails.
 pub fn parse_x509_der_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, GateError> {
-    let trimmed = trim_ascii_whitespace(bytes);
+    let trimmed = bytes.trim_ascii();
     if trimmed.starts_with(b"-----BEGIN ") {
         let (_, der) = decode_pem_block(trimmed, &["CERTIFICATE"])?;
         Ok(der)
@@ -1156,7 +1156,7 @@ pub fn parse_x509_der_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, GateError> {
 /// # Errors
 /// Returns [`GateError::ConnectorError`] if the private key cannot be decoded.
 pub fn parse_pkcs8_or_pkcs1_private_key(bytes: &[u8]) -> Result<PrivateKey, GateError> {
-    let trimmed = trim_ascii_whitespace(bytes);
+    let trimmed = bytes.trim_ascii();
     if trimmed.starts_with(b"-----BEGIN ") {
         let (label, der) = decode_pem_block(trimmed, &["PRIVATE KEY", "RSA PRIVATE KEY"])?;
         let der: Zeroizing<Vec<u8>> = Zeroizing::new(der);
@@ -1189,11 +1189,19 @@ fn parse_and_validate_x509(
     role: &str,
     expected_app_uri: Option<&str>,
 ) -> Result<Certificate, GateError> {
+    parse_and_validate_x509_at(cert_der, role, expected_app_uri, SystemTime::now())
+}
+
+fn parse_and_validate_x509_at(
+    cert_der: &[u8],
+    role: &str,
+    expected_app_uri: Option<&str>,
+    now: SystemTime,
+) -> Result<Certificate, GateError> {
     let cert = Certificate::from_der(cert_der).map_err(|err| GateError::ConnectorError {
         reason: format!("invalid {role} X.509 DER certificate: {err}"),
     })?;
     let validity = cert.tbs_certificate().validity();
-    let now = SystemTime::now();
     if now < validity.not_before.to_system_time() {
         return Err(GateError::ConnectorError {
             reason: format!("{role} X.509 certificate is not yet valid"),
@@ -1310,24 +1318,28 @@ fn derive_directional_keys(
         .ok_or_else(|| GateError::ConnectorError {
             reason: "encryption key offset overflow".to_owned(),
         })?;
-    let signing_key = material
-        .get(..sig_end)
-        .ok_or_else(|| GateError::ConnectorError {
-            reason: "derived signing key slice invalid".to_owned(),
-        })?
-        .to_vec();
-    let encrypting_key = material
-        .get(sig_end..enc_end)
-        .ok_or_else(|| GateError::ConnectorError {
-            reason: "derived encrypting key slice invalid".to_owned(),
-        })?
-        .to_vec();
+    let signing_key = Zeroizing::new(
+        material
+            .get(..sig_end)
+            .ok_or_else(|| GateError::ConnectorError {
+                reason: "derived signing key slice invalid".to_owned(),
+            })?
+            .to_vec(),
+    );
+    let encrypting_key = Zeroizing::new(
+        material
+            .get(sig_end..enc_end)
+            .ok_or_else(|| GateError::ConnectorError {
+                reason: "derived encrypting key slice invalid".to_owned(),
+            })?
+            .to_vec(),
+    );
     let iv_slice = material
         .get(enc_end..total)
         .ok_or_else(|| GateError::ConnectorError {
             reason: "derived IV slice invalid".to_owned(),
         })?;
-    let mut iv = [0_u8; AES_BLOCK_SIZE];
+    let mut iv = Zeroizing::new([0_u8; AES_BLOCK_SIZE]);
     if iv_slice.len() != AES_BLOCK_SIZE {
         return Err(GateError::ConnectorError {
             reason: "derived IV slice length mismatch".to_owned(),
@@ -1485,7 +1497,9 @@ fn strip_opcua_padding(buf: &[u8], cipher_block_size: usize) -> Result<Vec<u8>, 
         let low = *buf.get(low_idx).ok_or_else(|| GateError::ConnectorError {
             reason: "missing PaddingSize byte".to_owned(),
         })?;
-        let count = usize::from(low) | (usize::from(high) << 8);
+        let count = usize::from(high)
+            .saturating_mul(256)
+            .saturating_add(usize::from(low));
         (count, 2_usize)
     } else {
         let low = *buf.last().ok_or_else(|| GateError::ConnectorError {
@@ -1533,119 +1547,23 @@ fn strip_opcua_padding(buf: &[u8], cipher_block_size: usize) -> Result<Vec<u8>, 
     Ok(body.to_vec())
 }
 
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
 fn decode_pem_block(
     bytes: &[u8],
     expected_labels: &[&str],
 ) -> Result<(String, Vec<u8>), GateError> {
-    let text = std::str::from_utf8(bytes).map_err(|_err| GateError::ConnectorError {
-        reason: "PEM input is not valid UTF-8".to_owned(),
-    })?;
-    let mut active_label: Option<&str> = None;
-    let mut b64_buf = Zeroizing::new(String::new());
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("-----BEGIN ")
-            && let Some(label) = rest.strip_suffix("-----")
-            && active_label.is_none()
-        {
-            if expected_labels.contains(&label) {
-                active_label = Some(label);
-            }
-            continue;
-        }
-        if let Some(label) = active_label {
-            let expected_end = format!("-----END {label}-----");
-            if line == expected_end {
-                let der = decode_base64(&b64_buf)?;
-                return Ok((label.to_owned(), der));
-            }
-            b64_buf.push_str(line);
-        }
-    }
-    Err(GateError::ConnectorError {
-        reason: format!(
-            "PEM block matching one of [{}] not found",
-            expected_labels.join(", ")
-        ),
-    })
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, GateError> {
-    let mut vals = Zeroizing::new(Vec::with_capacity(input.len()));
-    let mut padding_seen = false;
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' {
-            padding_seen = true;
-            vals.push(0xFF);
-            continue;
-        }
-        if padding_seen {
-            return Err(GateError::ConnectorError {
-                reason: "invalid base64 padding in PEM".to_owned(),
-            });
-        }
-        let val = match byte {
-            b'A'..=b'Z' => byte.saturating_sub(b'A'),
-            b'a'..=b'z' => byte.saturating_sub(b'a').saturating_add(26),
-            b'0'..=b'9' => byte.saturating_sub(b'0').saturating_add(52),
-            b'+' => 62,
-            b'/' => 63,
-            _ => {
-                return Err(GateError::ConnectorError {
-                    reason: "invalid base64 character in PEM".to_owned(),
-                });
-            }
-        };
-        vals.push(val);
-    }
-    if !vals.len().is_multiple_of(4) {
+    let (label, der) =
+        x509_cert::der::pem::decode_vec(bytes).map_err(|err| GateError::ConnectorError {
+            reason: format!("invalid PEM encoding: {err}"),
+        })?;
+    if !expected_labels.contains(&label) {
         return Err(GateError::ConnectorError {
-            reason: "PEM base64 length is not a multiple of 4".to_owned(),
+            reason: format!(
+                "PEM block matching one of [{}] not found (found `{label}`)",
+                expected_labels.join(", ")
+            ),
         });
     }
-    let (chunks, _) = vals.as_chunks::<4>();
-    let mut out = Vec::with_capacity(chunks.len().saturating_mul(3));
-    for chunk in chunks {
-        let [a, b, c, d] = *chunk;
-        if a == 0xFF || b == 0xFF {
-            return Err(GateError::ConnectorError {
-                reason: "invalid leading base64 padding".to_owned(),
-            });
-        }
-        out.push((a << 2) | (b >> 4));
-        if c != 0xFF {
-            out.push((b << 4) | (c >> 2));
-            if d != 0xFF {
-                out.push((c << 6) | d);
-            }
-        } else if d != 0xFF {
-            return Err(GateError::ConnectorError {
-                reason: "malformed base64 '=' padding".to_owned(),
-            });
-        }
-    }
-    Ok(out)
+    Ok((label.to_owned(), der))
 }
 
 #[cfg(test)]
@@ -1739,14 +1657,17 @@ mod tests {
         let stripped_1 = strip_opcua_padding(&buf_1, 16).unwrap();
         assert_eq!(stripped_1, b"12345");
 
-        let mut buf_2 = vec![0xAA; 300];
+        let mut buf_2 = vec![0xAA; 10];
         append_opcua_padding(&mut buf_2, 512, 470, 512).unwrap();
         assert_eq!((buf_2.len() + 512) % 470, 0);
+        assert_eq!(buf_2[buf_2.len() - 1], 1);
         let stripped_2 = strip_opcua_padding(&buf_2, 512).unwrap();
-        assert_eq!(stripped_2, vec![0xAA; 300]);
+        assert_eq!(stripped_2, vec![0xAA; 10]);
 
         buf_1[5] ^= 0xFF;
         drop(strip_opcua_padding(&buf_1, 16).unwrap_err());
+        drop(strip_opcua_padding(&[], 512).unwrap_err());
+        drop(strip_opcua_padding(&[0_u8], 512).unwrap_err());
     }
 
     #[test]
@@ -1869,5 +1790,665 @@ mod tests {
             .unwrap();
         }
         let _ignored = OctetString::new(b"ok".to_vec()).unwrap();
+    }
+
+    #[test]
+    fn policy_and_mode_metadata_and_config_validation() {
+        assert!(OpcuaSecurityPolicy::None.is_none());
+        assert_eq!(OpcuaSecurityPolicy::None.label(), "None");
+        assert_eq!(
+            OpcuaSecurityPolicy::Basic256Sha256.label(),
+            "Basic256Sha256"
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Aes128Sha256RsaOaep.label(),
+            "Aes128_Sha256_RsaOaep"
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Aes256Sha256RsaPss.label(),
+            "Aes256_Sha256_RsaPss"
+        );
+        for policy in [
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityPolicy::Aes128Sha256RsaOaep,
+            OpcuaSecurityPolicy::Aes256Sha256RsaPss,
+        ] {
+            assert!(!policy.is_none());
+            assert_eq!(policy.nonce_len(), 32);
+            assert_eq!(policy.symmetric_signing_key_len(), 32);
+            assert_eq!(policy.symmetric_signature_len(), 32);
+        }
+        assert_eq!(OpcuaSecurityPolicy::None.nonce_len(), 0);
+        assert_eq!(OpcuaSecurityPolicy::None.symmetric_key_len(), 0);
+        assert_eq!(OpcuaSecurityPolicy::None.symmetric_signing_key_len(), 0);
+        assert_eq!(OpcuaSecurityPolicy::None.symmetric_signature_len(), 0);
+        assert_eq!(
+            OpcuaSecurityPolicy::Basic256Sha256.asymmetric_signature_uri(),
+            SIG_URI_RSA_SHA256
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Aes128Sha256RsaOaep.asymmetric_signature_uri(),
+            SIG_URI_RSA_SHA256
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Aes256Sha256RsaPss.asymmetric_signature_uri(),
+            SIG_URI_RSA_PSS_SHA256
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Basic256Sha256.password_encryption_uri(),
+            ENC_URI_RSA_OAEP_SHA1
+        );
+        assert_eq!(
+            OpcuaSecurityPolicy::Aes256Sha256RsaPss.password_encryption_uri(),
+            ENC_URI_RSA_OAEP_SHA256
+        );
+
+        assert_eq!(OpcuaSecurityMode::None.wire_value(), 1);
+        assert_eq!(OpcuaSecurityMode::Sign.wire_value(), 2);
+        assert_eq!(OpcuaSecurityMode::SignAndEncrypt.wire_value(), 3);
+        assert_eq!(OpcuaSecurityMode::None.label(), "None");
+        assert_eq!(OpcuaSecurityMode::Sign.label(), "Sign");
+        assert_eq!(OpcuaSecurityMode::SignAndEncrypt.label(), "SignAndEncrypt");
+        for mode in [
+            OpcuaSecurityMode::None,
+            OpcuaSecurityMode::Sign,
+            OpcuaSecurityMode::SignAndEncrypt,
+        ] {
+            assert_eq!(
+                OpcuaSecurityMode::from_wire_value(mode.wire_value()).unwrap(),
+                mode
+            );
+        }
+        drop(OpcuaSecurityMode::from_wire_value(0).unwrap_err());
+        drop(OpcuaSecurityMode::from_wire_value(4).unwrap_err());
+
+        let cfg = OpcuaSecurityConfig::default();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.audit_label(), "opcua/None/None");
+        assert!(format!("{cfg:?}").contains("OpcuaSecurityConfig"));
+    }
+
+    #[test]
+    fn config_validation_rejects_missing_and_mismatched_materials() {
+        let mut bad_none = OpcuaSecurityConfig {
+            policy: OpcuaSecurityPolicy::None,
+            mode: OpcuaSecurityMode::Sign,
+            ..OpcuaSecurityConfig::default()
+        };
+        drop(bad_none.validate().unwrap_err());
+        bad_none.policy = OpcuaSecurityPolicy::Basic256Sha256;
+        bad_none.mode = OpcuaSecurityMode::None;
+        drop(bad_none.validate().unwrap_err());
+        bad_none.mode = OpcuaSecurityMode::Sign;
+        drop(bad_none.validate().unwrap_err());
+        bad_none.client_cert_bytes = Some(vec![1]);
+        drop(bad_none.validate().unwrap_err());
+        bad_none.client_key_bytes = Some(Zeroizing::new(vec![2]));
+        drop(bad_none.validate().unwrap_err());
+
+        let missing_cert = OpcuaSecurityConfig {
+            policy: OpcuaSecurityPolicy::Basic256Sha256,
+            mode: OpcuaSecurityMode::Sign,
+            client_cert_bytes: None,
+            client_key_bytes: Some(Zeroizing::new(vec![2])),
+            server_trust_cert_bytes: Some(vec![3]),
+            expected_server_app_uri: None,
+        };
+        drop(missing_cert.validate().unwrap_err());
+        let missing_key = OpcuaSecurityConfig {
+            client_cert_bytes: Some(vec![1]),
+            client_key_bytes: None,
+            ..missing_cert
+        };
+        drop(missing_key.validate().unwrap_err());
+        assert_eq!(bad_none.audit_label(), "opcua/Basic256Sha256/Sign");
+    }
+
+    #[test]
+    fn loaded_pki_pem_pkcs1_debug_and_boundary_errors() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use x509_cert::der::pem::{LineEnding, encode_string};
+
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let cert_pem = format!(
+            "  \n{}\n  ",
+            encode_string("CERTIFICATE", LineEnding::LF, &client.cert_der).unwrap()
+        );
+        let pkcs1_der = client
+            .private_key
+            .to_pkcs1_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let pkcs1_pem = encode_string("RSA PRIVATE KEY", LineEnding::LF, &pkcs1_der).unwrap();
+        let pkcs8_pem =
+            encode_string("PRIVATE KEY", LineEnding::LF, &client.key_pkcs8_der).unwrap();
+
+        let cfg_pem = OpcuaSecurityConfig {
+            policy: OpcuaSecurityPolicy::Basic256Sha256,
+            mode: OpcuaSecurityMode::SignAndEncrypt,
+            client_cert_bytes: Some(cert_pem.into_bytes()),
+            client_key_bytes: Some(Zeroizing::new(pkcs1_pem.into_bytes())),
+            server_trust_cert_bytes: Some(server.cert_der.clone()),
+            expected_server_app_uri: Some("urn:ot-mcp-gate:server".to_owned()),
+        };
+        let pki = LoadedPki::load(&cfg_pem).unwrap();
+        assert_eq!(pki.client_cert_der(), client.cert_der.as_slice());
+        assert_eq!(pki.server_cert_der(), server.cert_der.as_slice());
+        assert_eq!(pki.client_key_size_bytes(), 256);
+        assert_eq!(pki.server_key_size_bytes(), 256);
+        assert_eq!(pki.server_thumbprint(), &sha1_thumbprint(&server.cert_der));
+        let dbg_pki = format!("{pki:?}");
+        assert!(dbg_pki.contains("client_cert_len"));
+        assert!(dbg_pki.contains("server_cert_len"));
+
+        drop(parse_pkcs8_or_pkcs1_private_key(pkcs8_pem.as_bytes()).unwrap());
+        drop(parse_pkcs8_or_pkcs1_private_key(&pkcs1_der).unwrap());
+        let bad_label = encode_string("PRIVATE KEY", LineEnding::LF, &server.cert_der).unwrap();
+        drop(parse_x509_der_from_bytes(bad_label.as_bytes()).unwrap_err());
+        drop(
+            parse_x509_der_from_bytes(
+                b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----",
+            )
+            .unwrap_err(),
+        );
+        drop(
+            parse_pkcs8_or_pkcs1_private_key(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            )
+            .unwrap_err(),
+        );
+        drop(parse_pkcs8_or_pkcs1_private_key(b"not-a-der-key").unwrap_err());
+        drop(pki.verify_server_cert_matches(&[], None).unwrap_err());
+        drop(validate_rsa_bits(1024, "test key").unwrap_err());
+
+        let parsed = Certificate::from_der(&server.cert_der).unwrap();
+        let validity = parsed.tbs_certificate().validity();
+        let nb = validity.not_before.to_system_time();
+        let na = validity.not_after.to_system_time();
+        let one_sec = std::time::Duration::from_secs(1);
+        drop(parse_and_validate_x509_at(&server.cert_der, "s", None, nb).unwrap());
+        drop(parse_and_validate_x509_at(&server.cert_der, "s", None, na).unwrap());
+        drop(parse_and_validate_x509_at(&server.cert_der, "s", None, nb - one_sec).unwrap_err());
+        drop(parse_and_validate_x509_at(&server.cert_der, "s", None, na + one_sec).unwrap_err());
+    }
+
+    #[test]
+    fn crypto_error_paths_and_aes128_and_debug_redaction() {
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let weak = build_self_signed_test_cert(1024, "urn:ot-mcp-gate:weak");
+        drop(
+            LoadedPki::from_raw(&weak.cert_der, &weak.key_pkcs8_der, &server.cert_der, None)
+                .unwrap_err(),
+        );
+        drop(
+            LoadedPki::from_raw(
+                &client.cert_der,
+                &server.key_pkcs8_der,
+                &server.cert_der,
+                None,
+            )
+            .unwrap_err(),
+        );
+
+        drop(p_sha256(b"", b"seed", 32).unwrap_err());
+        drop(p_sha256(b"secret", b"", 32).unwrap_err());
+        assert_eq!(p_sha256(b"secret", b"seed", 64).unwrap().len(), 64);
+
+        let n16 = [1_u8; 16];
+        let n32 = [2_u8; 32];
+        drop(derive_symmetric_keys(OpcuaSecurityPolicy::None, &n32, &n32).unwrap_err());
+        drop(derive_symmetric_keys(OpcuaSecurityPolicy::Basic256Sha256, &n16, &n32).unwrap_err());
+        drop(derive_symmetric_keys(OpcuaSecurityPolicy::Basic256Sha256, &n32, &n16).unwrap_err());
+
+        let pair_128 =
+            derive_symmetric_keys(OpcuaSecurityPolicy::Aes128Sha256RsaOaep, &n32, &n32).unwrap();
+        assert_eq!(pair_128.client.encrypting_key.len(), 16);
+        let keys_dbg = format!("{:?}", pair_128.client);
+        assert!(keys_dbg.contains("signing_key_len"));
+        assert!(keys_dbg.contains("encrypting_key_len"));
+
+        drop(asymmetric_sign(OpcuaSecurityPolicy::None, &client.private_key, b"x").unwrap_err());
+        drop(
+            asymmetric_verify(
+                OpcuaSecurityPolicy::None,
+                &client.private_key.to_public_key(),
+                b"x",
+                b"y",
+            )
+            .unwrap_err(),
+        );
+        drop(
+            asymmetric_encrypt(
+                OpcuaSecurityPolicy::None,
+                &client.private_key.to_public_key(),
+                b"x",
+            )
+            .unwrap_err(),
+        );
+        drop(asymmetric_decrypt(OpcuaSecurityPolicy::None, &client.private_key, b"x").unwrap_err());
+        assert_eq!(
+            sha1_thumbprint(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+        drop(
+            asymmetric_decrypt(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &client.private_key,
+                b"short",
+            )
+            .unwrap_err(),
+        );
+        drop(
+            asymmetric_decrypt(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &client.private_key,
+                b"",
+            )
+            .unwrap_err(),
+        );
+    }
+
+    #[test]
+    fn frame_session_padding_and_aes_error_paths() {
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let n32 = [2_u8; 32];
+        let pair_128 =
+            derive_symmetric_keys(OpcuaSecurityPolicy::Aes128Sha256RsaOaep, &n32, &n32).unwrap();
+        drop(
+            protect_opn_frame(
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::Sign,
+                b"h",
+                b"b",
+                &client.private_key,
+                &server.private_key.to_public_key(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            protect_opn_frame(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::None,
+                b"h",
+                b"b",
+                &client.private_key,
+                &server.private_key.to_public_key(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            unprotect_opn_frame(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::None,
+                OpnFrameSlices {
+                    header_prefix_8: b"OPNF1234",
+                    asym_header: b"h",
+                    protected_payload: b"p",
+                },
+                &client.private_key.to_public_key(),
+                &server.private_key,
+            )
+            .unwrap_err(),
+        );
+        let unprot_opn_err = unprotect_opn_frame(
+            OpcuaSecurityPolicy::None,
+            OpcuaSecurityMode::Sign,
+            OpnFrameSlices {
+                header_prefix_8: b"OPNF1234",
+                asym_header: b"h",
+                protected_payload: b"p",
+            },
+            &client.private_key.to_public_key(),
+            &server.private_key,
+        )
+        .unwrap_err();
+        assert!(
+            unprot_opn_err
+                .to_string()
+                .contains("without active security")
+        );
+        drop(
+            protect_symmetric_chunk(
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::Sign,
+                SymmetricChunkHeader {
+                    msg_type: *b"MSG",
+                    chunk_type: b'F',
+                    channel_id: 1,
+                    token_id: 1,
+                },
+                b"body",
+                &pair_128.client,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            unprotect_symmetric_chunk(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::None,
+                b"too-short",
+                &pair_128.client,
+            )
+            .unwrap_err(),
+        );
+        let unprot_sym_err = unprotect_symmetric_chunk(
+            OpcuaSecurityPolicy::None,
+            OpcuaSecurityMode::Sign,
+            b"too-short",
+            &pair_128.client,
+        )
+        .unwrap_err();
+        assert!(
+            unprot_sym_err
+                .to_string()
+                .contains("without active security")
+        );
+    }
+
+    #[test]
+    fn session_sig_password_aes_and_padding_errors() {
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let n32 = [2_u8; 32];
+        let pair_128 =
+            derive_symmetric_keys(OpcuaSecurityPolicy::Aes128Sha256RsaOaep, &n32, &n32).unwrap();
+
+        let wrong_sig = vec![0_u8; 256];
+        drop(
+            verify_session_signature(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &client.private_key.to_public_key(),
+                &server.cert_der,
+                &n32,
+                SIG_URI_RSA_PSS_SHA256,
+                &wrong_sig,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            verify_session_signature(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &client.private_key.to_public_key(),
+                &server.cert_der,
+                &n32,
+                SIG_URI_RSA_SHA256,
+                &wrong_sig,
+            )
+            .unwrap_err(),
+        );
+
+        let bad_pw = encrypt_username_password(
+            OpcuaSecurityPolicy::Basic256Sha256,
+            &server.private_key.to_public_key(),
+            "pw",
+            &n32,
+        )
+        .unwrap();
+        drop(
+            decrypt_username_password(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &server.private_key,
+                &bad_pw,
+                &[9_u8; 32],
+            )
+            .unwrap_err(),
+        );
+
+        let mut unaligned = vec![0_u8; 15];
+        drop(
+            aes_cbc_encrypt_in_place(
+                OpcuaSecurityPolicy::Aes128Sha256RsaOaep,
+                &pair_128.client.encrypting_key,
+                &pair_128.client.iv,
+                &mut unaligned,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            aes_cbc_decrypt_in_place(
+                OpcuaSecurityPolicy::Aes128Sha256RsaOaep,
+                &pair_128.client.encrypting_key,
+                &pair_128.client.iv,
+                &mut unaligned,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            aes_cbc_encrypt_in_place(
+                OpcuaSecurityPolicy::Aes128Sha256RsaOaep,
+                &pair_128.client.encrypting_key,
+                &pair_128.client.iv,
+                &mut [],
+            )
+            .unwrap_err(),
+        );
+        drop(
+            aes_cbc_decrypt_in_place(
+                OpcuaSecurityPolicy::Aes128Sha256RsaOaep,
+                &pair_128.client.encrypting_key,
+                &pair_128.client.iv,
+                &mut [],
+            )
+            .unwrap_err(),
+        );
+        drop(strip_opcua_padding(&[], 16).unwrap_err());
+        drop(strip_opcua_padding(&[200_u8; 4], 16).unwrap_err());
+    }
+
+    #[test]
+    fn error_branches_for_none_policy_decrypt_pem_and_san() {
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let n32 = [3_u8; 32];
+        let keys = derive_symmetric_keys(OpcuaSecurityPolicy::Basic256Sha256, &n32, &n32).unwrap();
+
+        let bad_sig = vec![0_u8; 256];
+        drop(
+            asymmetric_verify(
+                OpcuaSecurityPolicy::Aes256Sha256RsaPss,
+                &client.private_key.to_public_key(),
+                b"m",
+                &bad_sig,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            asymmetric_decrypt(OpcuaSecurityPolicy::None, &client.private_key, &[0_u8; 256])
+                .unwrap_err(),
+        );
+
+        let opn_short = OpnFrameSlices {
+            header_prefix_8: &[0_u8; 8],
+            asym_header: &[],
+            protected_payload: &[0_u8; 10],
+        };
+        drop(
+            unprotect_opn_frame(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::Sign,
+                opn_short,
+                &client.private_key.to_public_key(),
+                &server.private_key,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            unprotect_symmetric_chunk(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::Sign,
+                &[0_u8; 8],
+                &keys.client,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            unprotect_symmetric_chunk(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::Sign,
+                &[0_u8; 20],
+                &keys.client,
+            )
+            .unwrap_err(),
+        );
+
+        for raw_secret in [
+            vec![1_u8; 2],
+            {
+                let mut v = 99_u32.to_le_bytes().to_vec();
+                v.extend_from_slice(b"short");
+                v
+            },
+            {
+                let mut v = 4_u32.to_le_bytes().to_vec();
+                v.extend_from_slice(b"tiny");
+                v
+            },
+            {
+                let mut v = (2_u32.saturating_add(32)).to_le_bytes().to_vec();
+                v.extend_from_slice(&[0xff, 0xfe]);
+                v.extend_from_slice(&n32);
+                v
+            },
+        ] {
+            let enc = asymmetric_encrypt(
+                OpcuaSecurityPolicy::Basic256Sha256,
+                &server.private_key.to_public_key(),
+                &raw_secret,
+            )
+            .unwrap();
+            drop(
+                decrypt_username_password(
+                    OpcuaSecurityPolicy::Basic256Sha256,
+                    &server.private_key,
+                    &enc,
+                    &n32,
+                )
+                .unwrap_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn error_branches_for_loaded_pki_and_aes_none_policies() {
+        let bad_pkcs8 = x509_cert::der::pem::encode_string(
+            "PRIVATE KEY",
+            x509_cert::der::pem::LineEnding::LF,
+            b"bad",
+        )
+        .unwrap();
+        let bad_pkcs1 = x509_cert::der::pem::encode_string(
+            "RSA PRIVATE KEY",
+            x509_cert::der::pem::LineEnding::LF,
+            b"bad",
+        )
+        .unwrap();
+        let ec_pem = x509_cert::der::pem::encode_string(
+            "EC PRIVATE KEY",
+            x509_cert::der::pem::LineEnding::LF,
+            b"bad",
+        )
+        .unwrap();
+        drop(parse_pkcs8_or_pkcs1_private_key(bad_pkcs8.as_bytes()).unwrap_err());
+        drop(parse_pkcs8_or_pkcs1_private_key(bad_pkcs1.as_bytes()).unwrap_err());
+        drop(parse_pkcs8_or_pkcs1_private_key(ec_pem.as_bytes()).unwrap_err());
+
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+
+        let mut cfg = OpcuaSecurityConfig::default();
+        drop(LoadedPki::load(&cfg).unwrap_err());
+        cfg.policy = OpcuaSecurityPolicy::Basic256Sha256;
+        cfg.mode = OpcuaSecurityMode::Sign;
+        cfg.client_cert_bytes = Some(client.cert_der.clone());
+        cfg.client_key_bytes = Some(Zeroizing::new(client.key_pkcs8_der.clone()));
+        cfg.server_trust_cert_bytes = Some(server.cert_der.clone());
+        cfg.expected_server_app_uri = Some("urn:wrong:uri".to_owned());
+        drop(LoadedPki::load(&cfg).unwrap_err());
+
+        drop(
+            LoadedPki::from_raw(b"not-der", &client.key_pkcs8_der, &server.cert_der, None)
+                .unwrap_err(),
+        );
+        drop(
+            LoadedPki::from_raw(
+                &client.cert_der,
+                &server.key_pkcs8_der,
+                &server.cert_der,
+                None,
+            )
+            .unwrap_err(),
+        );
+
+        cfg.expected_server_app_uri = None;
+        cfg.client_key_bytes = None;
+        drop(LoadedPki::load(&cfg).unwrap_err());
+        cfg.client_key_bytes = Some(Zeroizing::new(client.key_pkcs8_der.clone()));
+        cfg.server_trust_cert_bytes = None;
+        drop(LoadedPki::load(&cfg).unwrap_err());
+    }
+
+    #[test]
+    fn error_branches_for_aes_key_sizes_and_opn_none_policies() {
+        let client = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:client");
+        let server = build_self_signed_test_cert(2048, "urn:ot-mcp-gate:server");
+        let opn_short = OpnFrameSlices {
+            header_prefix_8: &[0_u8; 8],
+            asym_header: &[],
+            protected_payload: &[0_u8; 10],
+        };
+        let mut buf = [0_u8; 16];
+        let iv = [0_u8; 16];
+        drop(
+            aes_cbc_encrypt_in_place(OpcuaSecurityPolicy::None, &[0_u8; 16], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            aes_cbc_decrypt_in_place(OpcuaSecurityPolicy::None, &[0_u8; 16], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            aes_cbc_encrypt_in_place(OpcuaSecurityPolicy::Aes128Sha256RsaOaep, &[], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            aes_cbc_decrypt_in_place(OpcuaSecurityPolicy::Aes128Sha256RsaOaep, &[], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            aes_cbc_encrypt_in_place(OpcuaSecurityPolicy::Basic256Sha256, &[], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            aes_cbc_decrypt_in_place(OpcuaSecurityPolicy::Basic256Sha256, &[], &iv, &mut buf)
+                .unwrap_err(),
+        );
+        drop(
+            protect_opn_frame(
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::None,
+                &[],
+                &[],
+                &client.private_key,
+                &server.private_key.to_public_key(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            unprotect_opn_frame(
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::None,
+                opn_short,
+                &client.private_key.to_public_key(),
+                &server.private_key,
+            )
+            .unwrap_err(),
+        );
     }
 }

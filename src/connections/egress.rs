@@ -17,7 +17,7 @@ impl IpNet {
         let Some((addr_str, prefix_str)) = raw.split_once('/') else {
             return Err(format!("CIDR `{raw}` is missing `/prefix`"));
         };
-        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        if !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("CIDR `{raw}` has invalid prefix `{prefix_str}`"));
         }
         let prefix = prefix_str
@@ -222,6 +222,10 @@ mod tests {
 
         let all_v4 = IpNet::parse("0.0.0.0/0").unwrap();
         assert!(all_v4.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        let host_v4 = IpNet::parse("10.20.1.5/32").unwrap();
+        assert!(host_v4.contains(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 5))));
+        let host_v6 = IpNet::parse("fd00::1/128").unwrap();
+        assert!(host_v6.contains("fd00::1".parse().unwrap()));
 
         for bad in [
             "10.0.0.1",
@@ -300,5 +304,62 @@ mod tests {
         };
         loopback_ok.validate_literal_host("127.0.0.1").unwrap();
         loopback_ok.validate_literal_host("localhost").unwrap();
+        loopback_ok.validate_literal_host("plc.ot.local").unwrap();
+
+        assert!(super::is_ipv6_link_local("fe80::1".parse().unwrap()));
+        assert!(!super::is_ipv6_link_local("2001:db8::1".parse().unwrap()));
+        assert!(!super::is_ipv6_link_local("fe00::1".parse().unwrap()));
+
+        default_policy
+            .check_ip("2001:db8::1".parse().unwrap())
+            .unwrap();
+        drop(
+            default_policy
+                .check_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)))
+                .unwrap_err(),
+        );
+        drop(
+            default_policy
+                .check_ip(IpAddr::V4(Ipv4Addr::BROADCAST))
+                .unwrap_err(),
+        );
+        drop(
+            default_policy
+                .check_ip("ff02::1".parse().unwrap())
+                .unwrap_err(),
+        );
+        let cidr_loopback_v6 = EgressPolicy {
+            allow_loopback: false,
+            allowed_cidrs: vec![IpNet::parse("::1/128").unwrap()],
+        };
+        cidr_loopback_v6
+            .check_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            .unwrap();
+        loopback_ok
+            .check_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_host_port_checks_literals_and_dns_resolution() {
+        let deny = EgressPolicy::default();
+        deny.validate_host_port("10.20.1.5", 4840).await.unwrap();
+        drop(
+            deny.validate_host_port("127.0.0.1", 4840)
+                .await
+                .unwrap_err(),
+        );
+        drop(
+            deny.validate_host_port("localhost", 4840)
+                .await
+                .unwrap_err(),
+        );
+
+        let allow = EgressPolicy {
+            allow_loopback: true,
+            allowed_cidrs: Vec::new(),
+        };
+        allow.validate_host_port("localhost", 4840).await.unwrap();
+        allow.validate_host_port("::1", 4840).await.unwrap();
     }
 }

@@ -59,6 +59,12 @@ impl ModbusConnector {
         Self { config }
     }
 
+    /// Returns the active Modbus connector configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ModbusConfig {
+        &self.config
+    }
+
     fn validate_target(&self, endpoint: &EndpointUri) -> Result<ParsedModbusEndpoint, GateError> {
         let parsed = parse_modbus_endpoint_full(endpoint)?;
         if parsed.unit_id == 0 && !self.config.allow_broadcast_unit_id {

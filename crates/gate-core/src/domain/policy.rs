@@ -956,6 +956,7 @@ mod tests {
         assert_eq!(ProtocolScheme::Modbuss.as_str(), "modbuss");
 
         let _valid_prof = ConnectionProfileName::parse("line1_opcua-01").unwrap();
+        let _exact_64 = ConnectionProfileName::parse(&"a".repeat(64)).unwrap();
         for bad in ["", "-bad", "bad-", "Bad", "a b", &"x".repeat(65)] {
             assert!(matches!(
                 ConnectionProfileName::parse(bad),
@@ -964,8 +965,14 @@ mod tests {
         }
 
         let prof = ConnectionProfileName::parse("secure-prof").unwrap();
+        assert_eq!(prof.as_str(), "secure-prof");
         assert_eq!(prof.to_string(), "secure-prof");
         let path = Isa95Path::parse("acme/p1").unwrap();
+
+        for modbuss_ep in ["modbuss://plc:802/1", "modbus+tls://plc:802/1"] {
+            let ep = EndpointUri::parse(modbuss_ep).unwrap();
+            assert_eq!(ep.scheme(), ProtocolScheme::Modbuss);
+        }
 
         for uri in [
             "opc.tcp://plc:4840",
@@ -987,6 +994,24 @@ mod tests {
             ));
         }
 
+        for plaintext_ok in [
+            "opc.tcp://plc:4840",
+            "mqtt://broker:1883",
+            "modbus://plc:502/1",
+        ] {
+            let asset = AssetPolicy::from_tags_with_connection(
+                path.clone(),
+                EndpointUri::parse(plaintext_ok).unwrap(),
+                AssetConnectionPolicy::insecure_plaintext(),
+                2,
+                None,
+                0,
+                vec![],
+            )
+            .unwrap();
+            assert!(asset.connection.allow_insecure_plaintext);
+        }
+
         for tls_uri in ["mqtts://broker:8883", "modbuss://plc:802/1"] {
             assert!(matches!(
                 AssetPolicy::from_tags_with_connection(
@@ -1001,6 +1026,12 @@ mod tests {
                 Err(GateError::PolicyInvalid { .. })
             ));
         }
+    }
+
+    #[test]
+    fn connection_profile_rejects_conflicting_and_sim_profiles() {
+        let prof = ConnectionProfileName::parse("secure-prof").unwrap();
+        let path = Isa95Path::parse("acme/p1").unwrap();
 
         assert!(matches!(
             AssetPolicy::from_tags_with_connection(

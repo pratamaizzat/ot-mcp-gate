@@ -429,12 +429,9 @@ pub struct RequestHeader {
     pub timeout_hint: u32,
 }
 
-/// Returns the current UTC time in Windows FILETIME 100-nanosecond ticks since `1601-01-01T00:00:00Z`.
+/// Converts a duration since [`UNIX_EPOCH`] into Windows FILETIME 100-nanosecond ticks.
 #[must_use]
-pub fn opcua_utc_now_filetime() -> i64 {
-    let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return 0;
-    };
+pub fn duration_to_opcua_filetime(duration: std::time::Duration) -> i64 {
     let unix_secs = duration.as_secs();
     let subsec_ticks = u64::from(duration.subsec_nanos()) / NANOS_PER_TICK;
     let total_ticks = unix_secs
@@ -442,6 +439,15 @@ pub fn opcua_utc_now_filetime() -> i64 {
         .saturating_mul(TICKS_PER_SEC)
         .saturating_add(subsec_ticks);
     i64::try_from(total_ticks).unwrap_or(i64::MAX)
+}
+
+/// Returns the current UTC time in Windows FILETIME 100-nanosecond ticks since `1601-01-01T00:00:00Z`.
+#[must_use]
+pub fn opcua_utc_now_filetime() -> i64 {
+    let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return 0;
+    };
+    duration_to_opcua_filetime(duration)
 }
 
 impl RequestHeader {
@@ -2723,6 +2729,41 @@ mod tests {
             a_tok.type_id,
             UaNodeId::numeric(0, super::NODE_X509_IDENTITY_TOKEN)
         );
+        let mut xc = ByteCursor::new(a_tok.body.as_deref().unwrap());
+        assert_eq!(
+            xc.read_ua_string(64).unwrap().as_deref(),
+            Some("Siemens_X509")
+        );
+        assert_eq!(
+            xc.read_ua_byte_string(64).unwrap().as_deref(),
+            Some(b"x509der".as_slice())
+        );
         assert_eq!(token_sig, tsig);
+
+        let mut min_cs = super::CreateSessionResponse::minimal(
+            ResponseHeader::ok(44),
+            UaNodeId::numeric(1, 7),
+            UaNodeId::numeric(1, 8),
+            12_000.0,
+        );
+        min_cs.server_endpoints = Vec::new();
+        let min_bytes = min_cs.encode().unwrap();
+        let mut min_cur = ByteCursor::new(&min_bytes);
+        let min_dec = super::CreateSessionResponse::decode(&mut min_cur).unwrap();
+        assert!(min_dec.server_signature.is_none());
+        assert_eq!(min_dec.authentication_token, UaNodeId::numeric(1, 8));
+        assert_eq!(min_cur.remaining(), 0);
+
+        min_cs.server_signature = Some(SignatureData {
+            algorithm: Some("alg-only".to_owned()),
+            signature: None,
+        });
+        let half_sig_bytes = min_cs.encode().unwrap();
+        let half_sig_dec =
+            super::CreateSessionResponse::decode(&mut ByteCursor::new(&half_sig_bytes)).unwrap();
+        assert!(half_sig_dec.server_signature.is_some());
+
+        let exact_ft = super::duration_to_opcua_filetime(std::time::Duration::new(1, 500));
+        assert_eq!(exact_ft, 116_444_736_010_000_005);
     }
 }

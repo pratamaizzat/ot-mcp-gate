@@ -329,7 +329,8 @@ impl MqttFramed {
                 connect.keep_alive = keep_alive_secs;
                 connect.clean_session = true;
                 if let MqttAuth::UsernamePassword { username, password } = auth {
-                    let _updated = connect.set_login(username.clone(), password.clone());
+                    let _updated =
+                        connect.set_login(username.clone(), password.as_str().to_owned());
                 }
                 self.write_v4(&v4::Packet::Connect(connect)).await
             }
@@ -342,9 +343,10 @@ impl MqttFramed {
                 };
                 let login = match auth {
                     MqttAuth::Anonymous => None,
-                    MqttAuth::UsernamePassword { username, password } => {
-                        Some(v5::Login::new(username.clone(), password.clone()))
-                    }
+                    MqttAuth::UsernamePassword { username, password } => Some(v5::Login::new(
+                        username.clone(),
+                        password.as_str().to_owned(),
+                    )),
                 };
                 self.write_v5(&v5::Packet::Connect(connect, None, login))
                     .await
@@ -1190,6 +1192,89 @@ mod tests {
         assert!(
             matches!(&err_conn, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
             "unexpected connect error: {err_conn:?}"
+        );
+    }
+
+    #[test]
+    fn build_tls_config_validates_ca_and_mtls_materials() {
+        use rsa::pkcs8::EncodePrivateKey;
+        use sha2::Sha256;
+        use std::str::FromStr;
+        use x509_cert::builder::{Builder, CertificateBuilder, profile};
+        use x509_cert::der::EncodePem;
+        use x509_cert::der::pem::{LineEnding, encode_string};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::time::Validity;
+
+        drop(
+            build_tls_config(MqttTlsParams {
+                ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                min_version: MqttMinTlsVersion::Tls12,
+            })
+            .unwrap_err(),
+        );
+        drop(
+            build_tls_config(MqttTlsParams {
+                ca_pem: Some(b"not-a-pem"),
+                client_cert_pem: None,
+                client_key_pem: None,
+                min_version: MqttMinTlsVersion::Tls12,
+            })
+            .unwrap_err(),
+        );
+
+        let mut rng = getrandom::SysRng;
+        let priv_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let sign_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(priv_key.clone());
+        let spki = x509_cert::SubjectPublicKeyInfo::from_key(&priv_key.to_public_key()).unwrap();
+        let subject = Name::from_str("CN=mqtt-test,O=OT-MCP-Gate,C=US").unwrap();
+        let builder = CertificateBuilder::new(
+            profile::cabf::Root::new(false, subject).unwrap(),
+            SerialNumber::from(12_u32),
+            Validity::from_now(Duration::from_secs(3600)).unwrap(),
+            spki,
+        )
+        .unwrap();
+        let cert_pem = builder
+            .build(&sign_key)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap()
+            .into_bytes();
+        let key_der = priv_key.to_pkcs8_der().unwrap();
+        let key_pem = encode_string("PRIVATE KEY", LineEnding::LF, key_der.as_bytes())
+            .unwrap()
+            .into_bytes();
+
+        drop(
+            build_tls_config(MqttTlsParams {
+                ca_pem: Some(&cert_pem),
+                client_cert_pem: Some(&cert_pem),
+                client_key_pem: Some(&key_pem),
+                min_version: MqttMinTlsVersion::Tls13,
+            })
+            .unwrap(),
+        );
+        drop(
+            build_tls_config(MqttTlsParams {
+                ca_pem: Some(&cert_pem),
+                client_cert_pem: Some(b"no cert"),
+                client_key_pem: Some(&key_pem),
+                min_version: MqttMinTlsVersion::Tls12,
+            })
+            .unwrap_err(),
+        );
+        drop(
+            build_tls_config(MqttTlsParams {
+                ca_pem: Some(&cert_pem),
+                client_cert_pem: Some(&cert_pem),
+                client_key_pem: Some(b"bad key"),
+                min_version: MqttMinTlsVersion::Tls12,
+            })
+            .unwrap_err(),
         );
     }
 }

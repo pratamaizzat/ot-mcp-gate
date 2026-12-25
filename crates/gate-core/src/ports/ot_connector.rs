@@ -72,3 +72,88 @@ pub trait OtConnector: Send + Sync {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::{AssetTarget, OtConnector};
+    use crate::domain::error::GateError;
+    use crate::domain::isa95::Isa95Path;
+    use crate::domain::policy::{AssetConnectionPolicy, EndpointUri};
+    use crate::domain::tag::{DataType, TagValue};
+    use crate::ports::future::BoxFuture;
+
+    struct DummyConnector;
+
+    impl OtConnector for DummyConnector {
+        fn read<'a>(
+            &'a self,
+            endpoint: &'a EndpointUri,
+            node: &'a str,
+            expected_type: DataType,
+        ) -> BoxFuture<'a, Result<TagValue, GateError>> {
+            let msg = format!("{}:{node}:{expected_type}", endpoint.as_str());
+            Box::pin(async move { Ok(TagValue::String(msg)) })
+        }
+
+        fn write<'a>(
+            &'a self,
+            endpoint: &'a EndpointUri,
+            node: &'a str,
+            value: &'a TagValue,
+        ) -> BoxFuture<'a, Result<(), GateError>> {
+            if endpoint.as_str() == "sim://err" && node == "fail" {
+                return Box::pin(async move {
+                    Err(GateError::ConnectorError {
+                        reason: format!("rejected {value:?}"),
+                    })
+                });
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn poll_ready<T>(fut: &mut BoxFuture<'_, T>) -> Option<T> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => Some(val),
+            Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn default_asset_methods_delegate_to_endpoint_methods() {
+        let conn = DummyConnector;
+        let path = Isa95Path::parse("acme/site/line1").unwrap();
+        let endpoint = EndpointUri::parse("sim://demo").unwrap();
+        let connection = AssetConnectionPolicy::default();
+        let target = AssetTarget {
+            asset_path: &path,
+            endpoint: &endpoint,
+            connection: &connection,
+        };
+        assert_eq!(conn.transport_security_label(&target), None);
+
+        let mut read_fut = conn.read_asset(&target, "tag1", DataType::String);
+        let read_val = poll_ready(&mut read_fut).unwrap().unwrap();
+        assert_eq!(
+            read_val,
+            TagValue::String("sim://demo:tag1:string".to_owned())
+        );
+
+        let write_val = TagValue::Int64(7);
+        let mut write_fut = conn.write_asset(&target, "tag1", &write_val);
+        poll_ready(&mut write_fut).unwrap().unwrap();
+
+        let err_endpoint = EndpointUri::parse("sim://err").unwrap();
+        let err_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &err_endpoint,
+            connection: &connection,
+        };
+        let mut err_fut = conn.write_asset(&err_target, "fail", &write_val);
+        let err = poll_ready(&mut err_fut).unwrap().unwrap_err();
+        assert!(matches!(err, GateError::ConnectorError { .. }));
+    }
+}

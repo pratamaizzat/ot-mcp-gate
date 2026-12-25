@@ -711,6 +711,8 @@ mod tests {
         assert!(!dbg.contains("ui-secret"));
         assert!(!dbg.contains("mcp-secret"));
         assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("connections"));
+        assert!(dbg.contains("certs_dir"));
     }
 
     #[test]

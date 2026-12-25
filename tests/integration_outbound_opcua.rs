@@ -479,7 +479,7 @@ mod tests {
             request_timeout: Duration::from_secs(2),
             auth: OpcuaAuth::UsernamePassword {
                 username: "operator".to_owned(),
-                password: "s3cr3t!".to_owned(),
+                password: zeroize::Zeroizing::new("s3cr3t!".to_owned()),
             },
             security: OpcuaSecurityConfig::default(),
         });
@@ -493,7 +493,7 @@ mod tests {
             request_timeout: Duration::from_secs(2),
             auth: OpcuaAuth::UsernamePassword {
                 username: "operator".to_owned(),
-                password: "wrong".to_owned(),
+                password: zeroize::Zeroizing::new("wrong".to_owned()),
             },
             security: OpcuaSecurityConfig::default(),
         });
@@ -1482,7 +1482,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             auth: OpcuaAuth::UsernamePassword {
                 username: "ot-op".to_owned(),
-                password: "plant-password".to_owned(),
+                password: zeroize::Zeroizing::new("plant-password".to_owned()),
             },
             security: OpcuaSecurityConfig {
                 policy: OpcuaSecurityPolicy::Aes256Sha256RsaPss,

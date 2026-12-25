@@ -171,7 +171,46 @@ pub(crate) async fn connect_modbus_tls(
 
 #[cfg(test)]
 mod tests {
-    use super::{ModbusTlsConfig, build_modbus_tls_config};
+    use super::{ModbusTlsConfig, build_modbus_tls_config, connect_modbus_tls};
+
+    fn test_pem_pair() -> (Vec<u8>, Vec<u8>) {
+        use rsa::pkcs8::EncodePrivateKey;
+        use sha2::Sha256;
+        use std::str::FromStr;
+        use std::time::Duration;
+        use x509_cert::builder::{Builder, CertificateBuilder, profile};
+        use x509_cert::der::EncodePem;
+        use x509_cert::der::pem::{LineEnding, encode_string};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::time::Validity;
+
+        let mut rng = getrandom::SysRng;
+        let priv_key = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+        let sign_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(priv_key.clone());
+        let spki = x509_cert::SubjectPublicKeyInfo::from_key(&priv_key.to_public_key()).unwrap();
+        let subject = Name::from_str("CN=mbaps-test,O=OT-MCP-Gate,C=US").unwrap();
+        let serial = SerialNumber::from(11_u32);
+        let validity = Validity::from_now(Duration::from_secs(3600)).unwrap();
+        let builder = CertificateBuilder::new(
+            profile::cabf::Root::new(false, subject).unwrap(),
+            serial,
+            validity,
+            spki,
+        )
+        .unwrap();
+        let cert_pem = builder
+            .build(&sign_key)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap()
+            .into_bytes();
+        let key_der = priv_key.to_pkcs8_der().unwrap();
+        let key_pem = encode_string("PRIVATE KEY", LineEnding::LF, key_der.as_bytes())
+            .unwrap()
+            .into_bytes();
+        (cert_pem, key_pem)
+    }
 
     #[test]
     fn tls_config_validation_redacts_secrets_and_fails_closed() {
@@ -184,6 +223,7 @@ mod tests {
         let rendered = format!("{missing_pair:?}");
         assert!(rendered.contains("has_client_cert: true"));
         assert!(rendered.contains("has_client_key: false"));
+        drop(missing_pair.validate().unwrap_err());
         drop(build_modbus_tls_config(&missing_pair).unwrap_err());
 
         let empty_ca = ModbusTlsConfig {
@@ -192,14 +232,118 @@ mod tests {
             client_key_pem: None,
             server_name: None,
         };
-        drop(build_modbus_tls_config(&empty_ca).unwrap_err());
+        drop(empty_ca.validate().unwrap_err());
 
-        let bad_pem = ModbusTlsConfig {
-            ca_cert_pem: b"not a pem".to_vec(),
+        let empty_sni = ModbusTlsConfig {
+            ca_cert_pem: b"ca".to_vec(),
+            client_cert_pem: None,
+            client_key_pem: None,
+            server_name: Some("   ".to_owned()),
+        };
+        drop(empty_sni.validate().unwrap_err());
+
+        let (cert_pem, key_pem) = test_pem_pair();
+        let valid_mtls = ModbusTlsConfig {
+            ca_cert_pem: cert_pem.clone(),
+            client_cert_pem: Some(cert_pem.clone()),
+            client_key_pem: Some(zeroize::Zeroizing::new(key_pem.clone())),
+            server_name: Some("plc.ot.local".to_owned()),
+        };
+        valid_mtls.validate().unwrap();
+        drop(build_modbus_tls_config(&valid_mtls).unwrap());
+
+        let no_certs_in_ca = ModbusTlsConfig {
+            ca_cert_pem: b"plain text without pem blocks".to_vec(),
             client_cert_pem: None,
             client_key_pem: None,
             server_name: None,
         };
-        drop(build_modbus_tls_config(&bad_pem).unwrap_err());
+        drop(build_modbus_tls_config(&no_certs_in_ca).unwrap_err());
+
+        let empty_client_cert = ModbusTlsConfig {
+            ca_cert_pem: cert_pem.clone(),
+            client_cert_pem: Some(b"no pem here".to_vec()),
+            client_key_pem: Some(zeroize::Zeroizing::new(key_pem)),
+            server_name: None,
+        };
+        drop(build_modbus_tls_config(&empty_client_cert).unwrap_err());
+
+        let bad_client_key = ModbusTlsConfig {
+            ca_cert_pem: cert_pem.clone(),
+            client_cert_pem: Some(cert_pem),
+            client_key_pem: Some(zeroize::Zeroizing::new(b"bad key".to_vec())),
+            server_name: None,
+        };
+        drop(build_modbus_tls_config(&bad_client_key).unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn connect_modbus_tls_rejects_bad_sni_and_unreachable_peer() {
+        let (cert_pem, _) = test_pem_pair();
+        let cfg = ModbusTlsConfig {
+            ca_cert_pem: cert_pem,
+            client_cert_pem: None,
+            client_key_pem: None,
+            server_name: Some("invalid host name".to_owned()),
+        };
+        let addr: std::net::SocketAddr = "127.0.0.1:802".parse().unwrap();
+        let sni_err = connect_modbus_tls(addr, "127.0.0.1", &cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            sni_err
+                .to_string()
+                .contains("invalid MBAPS TLS server name")
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let plain_cfg = ModbusTlsConfig {
+            server_name: Some("localhost".to_owned()),
+            ..cfg
+        };
+        let conn_err = connect_modbus_tls(closed_addr, "127.0.0.1", &plain_cfg)
+            .await
+            .unwrap_err();
+        assert!(conn_err.to_string().contains("MBAPS TCP connect"));
+    }
+
+    #[test]
+    fn tls_builder_rejects_corrupt_pem_mismatched_key_and_unpaired_key() {
+        let (cert_a, _key_a) = test_pem_pair();
+        let (_cert_b, key_b) = test_pem_pair();
+
+        for bad_cfg in [
+            ModbusTlsConfig {
+                ca_cert_pem: b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"
+                    .to_vec(),
+                client_cert_pem: None,
+                client_key_pem: None,
+                server_name: None,
+            },
+            ModbusTlsConfig {
+                ca_cert_pem: cert_a.clone(),
+                client_cert_pem: Some(
+                    b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n".to_vec(),
+                ),
+                client_key_pem: Some(zeroize::Zeroizing::new(key_b.clone())),
+                server_name: None,
+            },
+            ModbusTlsConfig {
+                ca_cert_pem: cert_a.clone(),
+                client_cert_pem: Some(cert_a.clone()),
+                client_key_pem: Some(zeroize::Zeroizing::new(key_b.clone())),
+                server_name: None,
+            },
+            ModbusTlsConfig {
+                ca_cert_pem: cert_a,
+                client_cert_pem: None,
+                client_key_pem: Some(zeroize::Zeroizing::new(key_b)),
+                server_name: None,
+            },
+        ] {
+            drop(build_modbus_tls_config(&bad_cfg).unwrap_err());
+        }
     }
 }

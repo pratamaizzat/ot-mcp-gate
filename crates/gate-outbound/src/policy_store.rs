@@ -291,6 +291,8 @@ assets:
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: -1\n    tags: []\n",
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    coalesce_window_ms: -5\n    tags: []\n",
             "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: string\n        access: read\n        bounds:\n          max_string_len: -1\n",
+            "assets:\n  - path: acme/p1\n    endpoint: opc.tcp://10.0.0.1:4840\n    max_polls_per_second: 1\n    allow_insecure_plaintext: false\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    allow_insecure_plaintext: \"yes\"\n    tags: []\n",
         ] {
             assert!(
                 matches!(parse_policy_yaml(bad), Err(GateError::PolicyInvalid { .. })),
@@ -420,5 +422,35 @@ assets:
                 "expected PolicyInvalid for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_and_serialize_reject_scalar_float_and_enum_errors() {
+        for bad in [
+            "max_read_batch_size: -1\nassets: []\n",
+            "assets: \"not-a-list\"\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    burst: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    failure_threshold: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    cooldown_ms: -1\n    tags: []\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: decimal\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: exec\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: read\n        approval: dual\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: 123\n        node: true\n        data_type: bool\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: [1]\n        data_type: bool\n        access: read\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: not_a_num\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: .nan\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: float64\n        access: read\n        bounds:\n          min: 1e309\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: bool\n        access: read\n        bounds:\n          allowed_values: [null]\n",
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: int64\n        access: read\n        bounds:\n          allowed_values: [true]\n",
+        ] {
+            drop(parse_policy_yaml(bad).unwrap_err());
+        }
+
+        let mut pol = parse_policy_yaml(
+            "assets:\n  - path: acme/p1\n    endpoint: sim://p1\n    max_polls_per_second: 1\n    tags:\n      - name: t1\n        node: n1\n        data_type: int64\n        access: read\n",
+        )
+        .unwrap();
+        pol.max_read_batch_size = usize::MAX;
+        drop(serialize_policy_yaml(&pol).unwrap_err());
     }
 }

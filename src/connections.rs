@@ -173,7 +173,7 @@ impl ResolvedOpcuaAuth {
             Self::Anonymous => OpcuaAuth::Anonymous,
             Self::UsernamePassword { username, password } => OpcuaAuth::UsernamePassword {
                 username: username.clone(),
-                password: password.as_str().to_owned(),
+                password: password.clone(),
             },
             Self::X509Certificate => OpcuaAuth::X509Certificate,
         }
@@ -217,7 +217,7 @@ impl ResolvedMqttAuth {
             Self::Anonymous => MqttAuth::Anonymous,
             Self::UsernamePassword { username, password } => MqttAuth::UsernamePassword {
                 username: username.clone(),
-                password: password.as_str().to_owned(),
+                password: password.clone(),
             },
         }
     }
@@ -874,14 +874,6 @@ fn parse_opcua_profile(
         Some(node) => parse_opcua_auth(node, ctx, resolver)?,
         None => ResolvedOpcuaAuth::Anonymous,
     };
-    if matches!(auth, ResolvedOpcuaAuth::UsernamePassword { .. })
-        && security_policy == OpcuaSecurityPolicyKind::None
-        && !allow_insecure_plaintext
-    {
-        return Err(format!(
-            "{ctx}: username_password over security_policy=none requires allow_insecure_plaintext: true"
-        ));
-    }
     if matches!(auth, ResolvedOpcuaAuth::X509Certificate) && client_cert_bytes.is_none() {
         return Err(format!(
             "{ctx}: x509 auth requires client_cert_path and client_key_path"
@@ -1003,14 +995,6 @@ fn parse_mqtt_profile(
         Some(node) => parse_mqtt_auth(node, ctx, resolver)?,
         None => ResolvedMqttAuth::Anonymous,
     };
-    if !is_tls
-        && matches!(auth, ResolvedMqttAuth::UsernamePassword { .. })
-        && !allow_insecure_plaintext
-    {
-        return Err(format!(
-            "{ctx}: MQTT username_password requires mqtts or allow_insecure_plaintext: true"
-        ));
-    }
 
     Ok(MqttProfileSettings {
         is_tls,
@@ -1386,6 +1370,7 @@ profiles:
                 .security_label(),
             "mqtts:tls1.3:tls:anonymous"
         );
+        assert_eq!(cfg.egress.allowed_cidrs.len(), 1);
     }
 
     #[test]
@@ -1477,5 +1462,455 @@ assets:
         .unwrap();
         let err = cfg.validate_against_policy(&hijacked_policy).unwrap_err();
         assert!(err.to_string().contains("allowed_endpoints"));
+    }
+
+    #[test]
+    fn covers_all_protocols_connector_conversions_debug_and_labels() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY_SECRET").unwrap();
+
+        let yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  opc-x509:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4840"]
+    security_policy: basic256sha256
+    security_mode: sign
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+    auth:
+      type: x509
+  opc-128:
+    protocol: opcua
+    allowed_endpoints: ["opcua://127.0.0.1:4840"]
+    security_policy: aes128_sha256_rsaoaep
+    security_mode: sign_and_encrypt
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+  opc-plain:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4841"]
+    allow_insecure_plaintext: true
+    security_policy: none
+    security_mode: none
+  mq-plain:
+    protocol: mqtt
+    allowed_endpoints: ["mqtt://127.0.0.1:1883"]
+    allow_insecure_plaintext: true
+    protocol_version: v311
+    client_id: "gate-v3"
+    max_payload_age_ms: 5000
+    request_timeout_ms: 2500
+    auth:
+      type: username_password
+      username: "mq"
+      password_env: "OT_MCP_GATE_OT_MQ"
+  mq-mtls:
+    protocol: mqtts
+    allowed_endpoints: ["mqtts://127.0.0.1:8883"]
+    tls:
+      ca_cert_path: "ca.pem"
+      client_cert_path: "client.pem"
+      client_key_path: "client.key"
+      server_name: "broker.local"
+      min_tls_version: "1.2"
+  mb-plain:
+    protocol: modbus
+    allowed_endpoints: ["modbus://127.0.0.1:502/1"]
+    allow_insecure_plaintext: true
+    allow_broadcast_unit_id: true
+  mb-mtls:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:802/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+      client_cert_path: "client.pem"
+      client_key_path: "client.key"
+  mb-tls:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:803/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+"#;
+        let conn_path = dir.path().join("connections.yaml");
+        fs::write(&conn_path, yaml).unwrap();
+
+        let mut envs = BTreeMap::new();
+        drop(envs.insert("OT_MCP_GATE_OT_MQ".to_owned(), "secret-mq".to_owned()));
+        let cfg = ConnectionsConfig::parse_for_test(yaml, Some(&certs_dir), envs).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-mq"));
+        assert!(!dbg.contains("KEY_SECRET"));
+        assert!(dbg.contains("OpcuaProfileSettings"));
+        assert!(dbg.contains("MqttProfileSettings"));
+        assert!(dbg.contains("ModbusProfileSettings"));
+        assert!(dbg.contains("has_client_key: true"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("X509Certificate"));
+        assert!(cfg.egress.allow_loopback);
+        assert_resolved_profiles(&cfg);
+        let err_load =
+            ConnectionsConfig::load_file(&dir.path().join("missing.yaml"), None).unwrap_err();
+        assert!(err_load.contains("failed to read"));
+    }
+
+    #[test]
+    fn resolved_auth_debug_formats_anonymous_variants() {
+        assert!(format!("{:?}", super::ResolvedOpcuaAuth::Anonymous).contains("Anonymous"));
+        assert!(format!("{:?}", super::ResolvedMqttAuth::Anonymous).contains("Anonymous"));
+    }
+
+    fn assert_resolved_profiles(cfg: &ConnectionsConfig) {
+        use ot_mcp_gate_outbound::modbus::ModbusConfig;
+        use ot_mcp_gate_outbound::mqtt::config::MqttAuth;
+        use ot_mcp_gate_outbound::opcua::client::OpcuaAuth;
+
+        let cases = [
+            (
+                "opc-x509",
+                "opc.tcp://127.0.0.1:4840",
+                "opcua:basic256sha256:sign:x509",
+            ),
+            (
+                "opc-128",
+                "opcua://127.0.0.1:4840",
+                "opcua:aes128_sha256_rsaoaep:sign_and_encrypt:anonymous",
+            ),
+            (
+                "opc-plain",
+                "opc.tcp://127.0.0.1:4841",
+                "opcua:none:none:anonymous",
+            ),
+            (
+                "mq-plain",
+                "mqtt://127.0.0.1:1883",
+                "mqtt:plaintext_opted_in:username_password",
+            ),
+            (
+                "mq-mtls",
+                "mqtts://127.0.0.1:8883",
+                "mqtts:tls1.2:mtls:anonymous",
+            ),
+            (
+                "mb-plain",
+                "modbus://127.0.0.1:502/1",
+                "modbus:plaintext_opted_in",
+            ),
+            ("mb-mtls", "modbuss://127.0.0.1:802/1", "modbuss:mtls"),
+            ("mb-tls", "modbuss://127.0.0.1:803/1", "modbuss:tls"),
+        ];
+        for (name, ep, expected_label) in cases {
+            let prof_name = ConnectionProfileName::parse(name).unwrap();
+            let ep_uri = EndpointUri::parse(ep).unwrap();
+            let resolved = cfg.resolve_profile(&prof_name, &ep_uri).unwrap();
+            assert_eq!(resolved.security_label(), expected_label);
+            match &resolved.settings {
+                super::ProtocolProfile::Opcua(o) => {
+                    let c = o.to_connector_config();
+                    if name == "opc-x509" {
+                        assert_eq!(c.auth, OpcuaAuth::X509Certificate);
+                    }
+                }
+                super::ProtocolProfile::Modbus(m) => {
+                    let mc: ModbusConfig = m.to_connector_config().unwrap();
+                    assert_eq!(mc.tls.is_some(), name != "mb-plain");
+                }
+                super::ProtocolProfile::Mqtt(q) => {
+                    let auth = q.auth.to_connector_auth();
+                    if name == "mq-plain" {
+                        assert!(matches!(auth, MqttAuth::UsernamePassword { .. }));
+                    } else {
+                        assert_eq!(auth, MqttAuth::Anonymous);
+                    }
+                    let _min = q.min_tls_version.to_mqtt_min_version();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_profiles_missing_certs_dir_symlinks_and_mismatches() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        for (label, bad_yaml) in [
+            (
+                "plain-mqtt-no-optin",
+                "profiles:\n  p:\n    protocol: mqtt\n    allowed_endpoints: [\"mqtt://10.0.0.1:1883\"]\n",
+            ),
+            (
+                "plain-mqtt-with-tls",
+                "profiles:\n  p:\n    protocol: mqtt\n    allowed_endpoints: [\"mqtt://10.0.0.1:1883\"]\n    allow_insecure_plaintext: true\n    tls:\n      ca_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "plain-modbus-no-optin",
+                "profiles:\n  p:\n    protocol: modbus\n    allowed_endpoints: [\"modbus://10.0.0.1:502/1\"]\n",
+            ),
+            (
+                "plain-modbus-with-tls",
+                "profiles:\n  p:\n    protocol: modbus\n    allowed_endpoints: [\"modbus://10.0.0.1:502/1\"]\n    allow_insecure_plaintext: true\n    tls:\n      ca_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "mqtt-zero-age",
+                "profiles:\n  p:\n    protocol: mqtt\n    allowed_endpoints: [\"mqtt://10.0.0.1:1883\"]\n    allow_insecure_plaintext: true\n    max_payload_age_ms: 0\n",
+            ),
+            (
+                "mqtt-bad-ver",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    protocol_version: v9\n    tls:\n      ca_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "opcua-missing-server-cert",
+                "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: sign\n    client_cert_path: \"client.pem\"\n    client_key_path: \"client.key\"\n",
+            ),
+            (
+                "opcua-secure-with-insecure-flag",
+                "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    allow_insecure_plaintext: true\n    security_policy: basic256sha256\n    security_mode: sign\n    client_cert_path: \"client.pem\"\n    client_key_path: \"client.key\"\n    server_trust_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "unknown-profile-key",
+                "profiles:\n  p:\n    protocol: modbus\n    allowed_endpoints: [\"modbus://10.0.0.1:502/1\"]\n    allow_insecure_plaintext: true\n    bogus_key: true\n",
+            ),
+            (
+                "opcua-empty-endpoints",
+                "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: []\n    allow_insecure_plaintext: true\n    security_policy: none\n    security_mode: none\n",
+            ),
+            (
+                "sim-profile",
+                "profiles:\n  p:\n    protocol: sim\n    allowed_endpoints: [\"sim://demo\"]\n",
+            ),
+            (
+                "abs-cert-path",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"/etc/ca.pem\"\n",
+            ),
+            (
+                "empty-env-secret",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n    auth:\n      type: username_password\n      username: \"u\"\n      password_env: \"OT_MCP_GATE_OT_EMPTY\"\n",
+            ),
+        ] {
+            let mut envs = BTreeMap::new();
+            drop(envs.insert("OT_MCP_GATE_OT_EMPTY".to_owned(), String::new()));
+            let err = ConnectionsConfig::parse_for_test(bad_yaml, Some(&certs_dir), envs)
+                .expect_err(label);
+            assert_ne!(err, "");
+        }
+
+        let no_certs_dir_yaml = "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n";
+        drop(
+            ConnectionsConfig::parse_for_test(no_certs_dir_yaml, None, BTreeMap::new())
+                .unwrap_err(),
+        );
+    }
+
+    #[test]
+    fn rejects_policy_mismatches_unknown_auth_and_yaml_type_errors() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        let file_not_dir = dir.path().join("plain.txt");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(&file_not_dir, b"x").unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        drop(ConnectionsConfig::load_file(&dir.path().join("missing.yaml"), None).unwrap_err());
+        drop(
+            ConnectionsConfig::parse_for_test(
+                "",
+                Some(&dir.path().join("no_dir")),
+                BTreeMap::new(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            ConnectionsConfig::parse_for_test("", Some(&file_not_dir), BTreeMap::new())
+                .unwrap_err(),
+        );
+
+        for bad_doc in [
+            "",
+            "[]",
+            "unknown_top: true\n",
+            "{1: 2}\n",
+            "egress: []\n",
+            "egress:\n  allowed_cidrs: \"nope\"\n",
+            "egress:\n  allowed_cidrs: [123]\n",
+            "egress:\n  allow_loopback: \"yes\"\n",
+            "profiles:\n  p:\n    protocol: \"\"\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    allow_insecure_plaintext: true\n    security_policy: none\n    security_mode: none\n    keep_alive_secs: -1\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    allow_insecure_plaintext: true\n    security_policy: none\n    security_mode: none\n    keep_alive_secs: \"ten\"\n",
+        ] {
+            drop(
+                ConnectionsConfig::parse_for_test(bad_doc, Some(&certs_dir), BTreeMap::new())
+                    .unwrap_err(),
+            );
+        }
+
+        let cfg = ConnectionsConfig::parse_for_test(
+            "egress:\n  allow_loopback: false\nprofiles:\n  opc:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: sign_and_encrypt\n    client_cert_path: \"client.pem\"\n    client_key_path: \"client.key\"\n    server_trust_cert_path: \"ca.pem\"\n",
+            Some(&certs_dir),
+            BTreeMap::new(),
+        ).unwrap();
+
+        let sim_pol = parse_policy_yaml("assets:\n  - path: acme/line1\n    endpoint: sim://demo\n    max_polls_per_second: 1\n    tags: []\n").unwrap();
+        cfg.validate_against_policy(&sim_pol).unwrap();
+
+        let unk_ep = EndpointUri::parse("opc.tcp://10.0.0.2:4840").unwrap();
+        drop(
+            cfg.resolve_profile(&ConnectionProfileName::parse("missing").unwrap(), &unk_ep)
+                .unwrap_err(),
+        );
+        drop(
+            cfg.resolve_profile(
+                &ConnectionProfileName::parse("opc").unwrap(),
+                &EndpointUri::parse("mqtt://10.0.0.1:1883").unwrap(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            cfg.resolve_profile(&ConnectionProfileName::parse("opc").unwrap(), &unk_ep)
+                .unwrap_err(),
+        );
+
+        for bad_policy_yaml in [
+            "assets:\n  - path: acme/line1\n    endpoint: opc.tcp://10.0.0.1:4840\n    connection_profile: missing\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/line1\n    endpoint: mqtt://10.0.0.1:1883\n    connection_profile: opc\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/line1\n    endpoint: opc.tcp://10.0.0.99:4840\n    connection_profile: opc\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/line1\n    endpoint: opc.tcp://127.0.0.1:4840\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+        ] {
+            let p = parse_policy_yaml(bad_policy_yaml).unwrap();
+            drop(cfg.validate_against_policy(&p).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn rejects_protocol_tls_and_auth_misconfigurations() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        for (label, bad_yaml) in [
+            (
+                "opc-incompat",
+                "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: none\n    security_mode: sign\n    allow_insecure_plaintext: true\n",
+            ),
+            (
+                "opc-bad-auth",
+                "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    allow_insecure_plaintext: true\n    security_policy: none\n    security_mode: none\n    auth:\n      type: bogus\n",
+            ),
+            (
+                "mqtts-insec",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    allow_insecure_plaintext: true\n    tls:\n      ca_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "mqtts-no-tls",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n",
+            ),
+            (
+                "mqtts-unpair",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n      client_cert_path: \"client.pem\"\n",
+            ),
+            (
+                "mqtts-bad-tls",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n      min_tls_version: \"1.0\"\n",
+            ),
+            (
+                "mqtts-bad-auth",
+                "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n    auth:\n      type: kerberos\n",
+            ),
+            (
+                "mbs-insec",
+                "profiles:\n  p:\n    protocol: modbuss\n    allowed_endpoints: [\"modbuss://10.0.0.1:802/1\"]\n    allow_insecure_plaintext: true\n    tls:\n      ca_cert_path: \"ca.pem\"\n",
+            ),
+            (
+                "mbs-no-tls",
+                "profiles:\n  p:\n    protocol: modbuss\n    allowed_endpoints: [\"modbuss://10.0.0.1:802/1\"]\n",
+            ),
+            (
+                "mbs-unpair",
+                "profiles:\n  p:\n    protocol: modbuss\n    allowed_endpoints: [\"modbuss://10.0.0.1:802/1\"]\n    tls:\n      ca_cert_path: \"ca.pem\"\n      client_key_path: \"client.key\"\n",
+            ),
+        ] {
+            let err =
+                ConnectionsConfig::parse_for_test(bad_yaml, Some(&certs_dir), BTreeMap::new())
+                    .expect_err(label);
+            assert_ne!(err, "");
+        }
+
+        let valid_v5 = ConnectionsConfig::parse_for_test(
+            "profiles:\n  opc_anon:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    allow_insecure_plaintext: true\n    security_policy: none\n    security_mode: none\n    auth:\n      type: anonymous\n  opc_256:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: aes256_sha256_rsapss\n    security_mode: sign\n    client_cert_path: \"client.pem\"\n    client_key_path: \"client.key\"\n    server_trust_cert_path: \"ca.pem\"\n    auth:\n      type: username_password\n      username: \"op\"\n      password_env: \"OT_MCP_GATE_OT_PASS\"\n  mq_v5:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    protocol_version: v5\n    tls:\n      ca_cert_path: \"ca.pem\"\n      min_tls_version: \"1.3\"\n    auth:\n      type: anonymous\n",
+            Some(&certs_dir),
+            BTreeMap::from([("OT_MCP_GATE_OT_PASS".to_owned(), "pw".to_owned())]),
+        ).unwrap();
+        assert_eq!(valid_v5.profiles.len(), 3);
+        if let Some(super::ProtocolProfile::Opcua(o)) = valid_v5
+            .profiles
+            .get(&ConnectionProfileName::parse("opc_256").unwrap())
+            .map(|p| &p.settings)
+        {
+            drop(o.to_connector_config());
+        }
+        if let Some(super::ProtocolProfile::Mqtt(m)) = valid_v5
+            .profiles
+            .get(&ConnectionProfileName::parse("mq_v5").unwrap())
+            .map(|p| &p.settings)
+        {
+            assert_eq!(
+                m.min_tls_version.to_mqtt_min_version(),
+                ot_mcp_gate_outbound::mqtt::config::MqttMinTlsVersion::Tls13
+            );
+        }
+
+        for extra_bad in [
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"mqtt://10.0.0.1:1883\"]\n    allow_insecure_plaintext: true\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic128rsa15\n    security_mode: sign\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: encrypt_only\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: sign\n    client_cert_path: \"client.pem\"\n    server_trust_cert_path: \"ca.pem\"\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: sign\n    server_trust_cert_path: \"ca.pem\"\n    auth:\n      type: x509\n",
+            "profiles:\n  p:\n    protocol: opcua\n    allowed_endpoints: [\"opc.tcp://10.0.0.1:4840\"]\n    security_policy: basic256sha256\n    security_mode: sign\n    client_cert_path: \"client.pem\"\n    client_key_path: \"client.key\"\n    server_trust_cert_path: \"ca.pem\"\n    auth:\n      type: username_password\n      username: \"u\"\n      password_env: \"OT_MCP_GATE_OT_UNSET\"\n",
+        ] {
+            drop(
+                ConnectionsConfig::parse_for_test(extra_bad, Some(&certs_dir), BTreeMap::new())
+                    .unwrap_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_cert_files_and_symlinks_escaping_certs_dir() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        let missing_yaml = "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"missing.pem\"\n";
+        let missing_err =
+            ConnectionsConfig::parse_for_test(missing_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap_err();
+        assert!(missing_err.contains("failed to access certificate"));
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.pem");
+            fs::write(&outside, b"OUTSIDE").unwrap();
+            std::os::unix::fs::symlink(&outside, certs_dir.join("escape.pem")).unwrap();
+            let sym_yaml = "profiles:\n  p:\n    protocol: mqtts\n    allowed_endpoints: [\"mqtts://10.0.0.1:8883\"]\n    tls:\n      ca_cert_path: \"escape.pem\"\n";
+            let sym_err =
+                ConnectionsConfig::parse_for_test(sym_yaml, Some(&certs_dir), BTreeMap::new())
+                    .unwrap_err();
+            assert!(sym_err.contains("escapes --certs-dir"));
+        }
     }
 }

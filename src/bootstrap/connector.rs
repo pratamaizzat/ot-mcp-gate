@@ -755,4 +755,173 @@ profiles:
             .unwrap_err();
         assert!(err.to_string().contains("loopback"));
     }
+
+    #[tokio::test]
+    async fn direct_read_write_builder_helpers_and_security_labels() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  opc-p:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4840"]
+    security_policy: basic256sha256
+    security_mode: sign_and_encrypt
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+  mb-p:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:802/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+  mq-p:
+    protocol: mqtts
+    allowed_endpoints: ["mqtts://127.0.0.1:8883"]
+    client_id: "custom-mq"
+    max_payload_age_ms: 9000
+    tls:
+      ca_cert_path: "ca.pem"
+      min_tls_version: "1.3"
+"#;
+        let cfg = Arc::new(
+            ConnectionsConfig::parse_for_test(conn_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap(),
+        );
+        let sim = Arc::new(SimConnector::demo_plant().unwrap());
+        let policy = demo_policy().unwrap();
+        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let sim_ep = EndpointUri::parse("sim://reactor-1").unwrap();
+        let sim_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &sim_ep,
+            connection: &AssetConnectionPolicy::default(),
+        };
+        assert_eq!(
+            composite.transport_security_label(&sim_target),
+            Some("sim:in_memory".to_owned())
+        );
+
+        let opc_ep = EndpointUri::parse("opc.tcp://127.0.0.1:4840").unwrap();
+        let opc_prof = ConnectionProfileName::parse("opc-p").unwrap();
+        let opc_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::profile(opc_prof),
+        };
+        assert_eq!(
+            composite.transport_security_label(&opc_target),
+            Some("opcua:basic256sha256:sign_and_encrypt:anonymous".to_owned())
+        );
+
+        let missing_prof = ConnectionProfileName::parse("missing").unwrap();
+        let missing_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::profile(missing_prof),
+        };
+        assert_eq!(composite.transport_security_label(&missing_target), None);
+
+        let plain_target = AssetTarget {
+            asset_path: &path,
+            endpoint: &opc_ep,
+            connection: &AssetConnectionPolicy::insecure_plaintext(),
+        };
+        assert_eq!(
+            composite.transport_security_label(&plain_target),
+            Some("opcua:plaintext_opted_in".to_owned())
+        );
+
+        drop(
+            composite
+                .read(&opc_ep, "ns=2;s=Temp", DataType::Float64)
+                .await
+                .unwrap_err(),
+        );
+        drop(
+            composite
+                .write(&opc_ep, "ns=2;s=Temp", &TagValue::Int64(1))
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_builders_wire_opcua_and_modbus_settings() {
+        use ot_mcp_gate_outbound::opcua::security::OpcuaSecurityPolicy;
+
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+        fs::write(certs_dir.join("client.pem"), b"CERT").unwrap();
+        fs::write(certs_dir.join("client.key"), b"KEY").unwrap();
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  opc-p:
+    protocol: opcua
+    allowed_endpoints: ["opc.tcp://127.0.0.1:4840"]
+    security_policy: basic256sha256
+    security_mode: sign_and_encrypt
+    client_cert_path: "client.pem"
+    client_key_path: "client.key"
+    server_trust_cert_path: "ca.pem"
+  mb-p:
+    protocol: modbuss
+    allowed_endpoints: ["modbuss://127.0.0.1:802/1"]
+    tls:
+      ca_cert_path: "ca.pem"
+"#;
+        let cfg = Arc::new(
+            ConnectionsConfig::parse_for_test(conn_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap(),
+        );
+        let sim = Arc::new(SimConnector::demo_plant().unwrap());
+        let policy = demo_policy().unwrap();
+        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+
+        let opc_ep = EndpointUri::parse("opc.tcp://127.0.0.1:4840").unwrap();
+        let opc_prof_ref = composite
+            .connections
+            .resolve_profile(&ConnectionProfileName::parse("opc-p").unwrap(), &opc_ep)
+            .unwrap();
+        let opc_built = super::build_opcua_connector(Some(opc_prof_ref)).unwrap();
+        assert_eq!(
+            opc_built.config().security.policy,
+            OpcuaSecurityPolicy::Basic256Sha256
+        );
+        let cached_opc = composite
+            .get_or_create_opcua(
+                Some(&ConnectionProfileName::parse("opc-p").unwrap()),
+                Some(opc_prof_ref),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_opc.config().security.policy,
+            OpcuaSecurityPolicy::Basic256Sha256
+        );
+
+        let mb_ep = EndpointUri::parse("modbuss://127.0.0.1:802/1").unwrap();
+        let mb_prof_ref = composite
+            .connections
+            .resolve_profile(&ConnectionProfileName::parse("mb-p").unwrap(), &mb_ep)
+            .unwrap();
+        let mb_built = super::build_modbus_connector(Some(mb_prof_ref)).unwrap();
+        assert!(mb_built.config().tls.is_some());
+        drop(super::build_modbus_connector(Some(opc_prof_ref)).unwrap_err());
+        drop(super::build_opcua_connector(Some(mb_prof_ref)).unwrap_err());
+    }
 }

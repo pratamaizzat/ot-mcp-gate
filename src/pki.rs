@@ -414,16 +414,21 @@ fn write_output_file(path: &Path, content: &[u8], force: bool, secret: bool) -> 
 }
 
 fn application_key_usage() -> KeyUsage {
-    KeyUsage(
-        KeyUsages::DigitalSignature
-            | KeyUsages::NonRepudiation
-            | KeyUsages::KeyEncipherment
-            | KeyUsages::DataEncipherment,
-    )
+    let mut ku = KeyUsage(KeyUsages::DigitalSignature.into());
+    ku.0.extend([
+        KeyUsages::NonRepudiation,
+        KeyUsages::KeyEncipherment,
+        KeyUsages::DataEncipherment,
+    ]);
+    ku
 }
 
 fn application_ext_key_usage() -> ExtendedKeyUsage {
     ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH])
+}
+
+const fn clamp_rfc5280_serial_msb(byte: u8) -> u8 {
+    (byte & 0x7f) | 0x40
 }
 
 fn generate_serial() -> Result<SerialNumber, String> {
@@ -431,7 +436,7 @@ fn generate_serial() -> Result<SerialNumber, String> {
     getrandom::fill(&mut serial_bytes)
         .map_err(|err| format!("failed to generate X.509 serial entropy: {err}"))?;
     if let Some(first) = serial_bytes.first_mut() {
-        *first = (*first & 0x7f) | 0x40;
+        *first = clamp_rfc5280_serial_msb(*first);
     }
     SerialNumber::new(&serial_bytes)
         .map_err(|err| format!("failed to construct X.509 serial number: {err}"))
@@ -727,6 +732,16 @@ mod tests {
         }
 
         let cert = Certificate::from_der(&der_bytes).unwrap();
+        assert!(
+            cert.tbs_certificate()
+                .subject()
+                .to_string()
+                .contains("CN=ot-mcp-gate")
+        );
+        assert_eq!(
+            cert.tbs_certificate().subject(),
+            cert.tbs_certificate().issuer()
+        );
         let (_, bc) = cert
             .tbs_certificate()
             .get_extension::<BasicConstraints>()
@@ -801,6 +816,16 @@ mod tests {
         run_pki_command(PkiSubcommand::Init(args.clone()), &mut out).unwrap();
         drop(run_pki_command(PkiSubcommand::Init(args.clone()), &mut out).unwrap_err());
 
+        let partial_dir = dir.path().join("partial");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("gate.pem"), b"existing").unwrap();
+        let partial_args = PkiInitArgs {
+            out_dir: partial_dir.clone(),
+            ..args.clone()
+        };
+        drop(run_pki_command(PkiSubcommand::Init(partial_args), &mut out).unwrap_err());
+        assert!(!partial_dir.join("gate.der").exists());
+
         let mut forced = args.clone();
         forced.force = true;
         run_pki_command(PkiSubcommand::Init(forced), &mut out).unwrap();
@@ -849,6 +874,178 @@ mod tests {
                 &mut out,
             )
             .unwrap_err(),
+        );
+    }
+
+    #[test]
+    fn validators_and_formatting_cover_boundaries_and_san_variants() {
+        use std::str::FromStr;
+        use x509_cert::der::asn1::{Ia5String, OctetString};
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::name::Name;
+
+        super::validate_stem(&"a".repeat(64)).unwrap();
+        drop(super::validate_stem("").unwrap_err());
+        drop(super::validate_stem(&"a".repeat(65)).unwrap_err());
+
+        super::validate_dn_component(&"x".repeat(128), "--common-name").unwrap();
+        drop(super::validate_dn_component("", "--common-name").unwrap_err());
+        drop(super::validate_dn_component(&"x".repeat(129), "--common-name").unwrap_err());
+        drop(super::validate_dn_component("bad=cn", "--common-name").unwrap_err());
+
+        super::validate_app_uri("http://plc.local/ua").unwrap();
+        super::validate_app_uri(&format!("https://{}", "a".repeat(248))).unwrap();
+        drop(super::validate_app_uri("").unwrap_err());
+        drop(super::validate_app_uri(&format!("urn:{}", "a".repeat(253))).unwrap_err());
+        drop(super::validate_app_uri("urn:has space").unwrap_err());
+        drop(super::validate_app_uri("urn:non_ascii_\u{00e9}").unwrap_err());
+        drop(super::validate_app_uri("spiffe://gate").unwrap_err());
+
+        super::validate_dns_name(&"a".repeat(253)).unwrap();
+        drop(super::validate_dns_name("").unwrap_err());
+        drop(super::validate_dns_name(&"a".repeat(254)).unwrap_err());
+        drop(super::validate_dns_name(".lead").unwrap_err());
+        drop(super::validate_dns_name("trail.").unwrap_err());
+        drop(super::validate_dns_name("trail-").unwrap_err());
+        drop(super::validate_dns_name("bad host").unwrap_err());
+
+        super::validate_key_bits(2048).unwrap();
+        super::validate_key_bits(3072).unwrap();
+        super::validate_key_bits(4096).unwrap();
+        drop(super::validate_key_bits(2049).unwrap_err());
+
+        super::validate_validity_days(1).unwrap();
+        super::validate_validity_days(3650).unwrap();
+        drop(super::validate_validity_days(3651).unwrap_err());
+
+        assert_eq!(
+            super::effective_dns_names(&[], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            Vec::<String>::new()
+        );
+        assert_eq!(super::format_colon_hex(&[0x0a, 0xff]), "0A:FF");
+        assert_eq!(super::format_joined_str(&[]), "(none)");
+        assert_eq!(
+            super::format_joined_str(&["a".to_owned(), "b".to_owned()]),
+            "a, b"
+        );
+        assert_eq!(super::format_joined_ips(&[]), "(none)");
+        assert_eq!(
+            super::format_joined_ips(&[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
+            "10.0.0.1"
+        );
+
+        let uri = GeneralName::UniformResourceIdentifier(Ia5String::new("urn:a").unwrap());
+        let dns = GeneralName::DnsName(Ia5String::new("h.local").unwrap());
+        let v4 = GeneralName::IpAddress(OctetString::new(vec![10, 0, 0, 1]).unwrap());
+        let mut v6_bytes = vec![0_u8; 16];
+        v6_bytes[15] = 1;
+        let v6 = GeneralName::IpAddress(OctetString::new(v6_bytes).unwrap());
+        let bad_ip = GeneralName::IpAddress(OctetString::new(vec![0xab, 0xcd]).unwrap());
+        let mail = GeneralName::Rfc822Name(Ia5String::new("op@ot.local").unwrap());
+        let dir_name = GeneralName::DirectoryName(Name::from_str("CN=d").unwrap());
+
+        assert_eq!(super::format_general_name(&uri), "URI:urn:a");
+        assert_eq!(super::format_general_name(&dns), "DNS:h.local");
+        assert_eq!(super::format_general_name(&v4), "IP:10.0.0.1");
+        assert_eq!(super::format_general_name(&v6), "IP:::1");
+        assert_eq!(super::format_general_name(&bad_ip), "IP_HEX:ABCD");
+        assert_eq!(super::format_general_name(&mail), "RFC822:op@ot.local");
+        assert!(super::format_general_name(&dir_name).starts_with("DIR:"));
+
+        assert_eq!(super::clamp_rfc5280_serial_msb(0x00), 0x40);
+        assert_eq!(super::clamp_rfc5280_serial_msb(0xff), 0x7f);
+        let ser = super::generate_serial().unwrap();
+        let ser_first = ser.as_bytes()[0];
+        assert!((0x40..=0x7f).contains(&ser_first));
+        let subj = super::build_subject("gate", "OT").unwrap();
+        assert!(subj.to_string().contains("CN=gate"));
+    }
+
+    #[test]
+    fn pki_error_paths_other_san_variants_and_io_failures() {
+        use std::io;
+        use x509_cert::der::oid::ObjectIdentifier;
+        use x509_cert::der::{Any, Tag};
+        use x509_cert::ext::pkix::name::{EdiPartyName, GeneralName, OtherName};
+
+        struct FailWriter;
+        impl io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("sink error"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let file_blocker = dir.path().join("blocker");
+        fs::write(&file_blocker, b"existing").unwrap();
+
+        let mut init_args = default_init_args(file_blocker.clone());
+        init_args.name = "app".to_owned();
+        drop(run_pki_command(PkiSubcommand::Init(init_args.clone()), &mut Vec::new()).unwrap_err());
+
+        init_args.out_dir = dir.path().join("out");
+        drop(run_pki_command(PkiSubcommand::Init(init_args.clone()), &mut FailWriter).unwrap_err());
+
+        let mut csr_args = default_init_args(dir.path().join("out_csr"));
+        csr_args.name = "csrapp".to_owned();
+        csr_args.csr = true;
+        drop(run_pki_command(PkiSubcommand::Init(csr_args), &mut FailWriter).unwrap_err());
+
+        let cert_path = dir.path().join("out/app.der");
+        drop(
+            run_pki_command(
+                PkiSubcommand::Inspect(PkiInspectArgs {
+                    cert: cert_path.clone(),
+                }),
+                &mut FailWriter,
+            )
+            .unwrap_err(),
+        );
+        drop(
+            run_pki_command(
+                PkiSubcommand::Inspect(PkiInspectArgs {
+                    cert: dir.path().join("missing.der"),
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            run_pki_command(
+                PkiSubcommand::Inspect(PkiInspectArgs { cert: file_blocker }),
+                &mut Vec::new(),
+            )
+            .unwrap_err(),
+        );
+
+        drop(super::write_output_file(&cert_path, b"x", false, false).unwrap_err());
+        drop(
+            super::write_output_file(&dir.path().join("missing_parent/f.key"), b"x", true, true)
+                .unwrap_err(),
+        );
+
+        let oid = ObjectIdentifier::new_unwrap("1.2.3.4");
+        let empty_any = Any::new(Tag::Null, []).unwrap();
+        assert_eq!(
+            super::format_general_name(&GeneralName::OtherName(OtherName {
+                type_id: oid,
+                value: empty_any
+            })),
+            "OTHER"
+        );
+        assert_eq!(
+            super::format_general_name(&GeneralName::EdiPartyName(EdiPartyName {
+                name_assigner: None,
+                party_name: x509_cert::ext::pkix::name::DirectoryString::Utf8String("p".to_owned())
+            })),
+            "EDI"
+        );
+        assert_eq!(
+            super::format_general_name(&GeneralName::RegisteredId(oid)),
+            "OID:1.2.3.4"
         );
     }
 }

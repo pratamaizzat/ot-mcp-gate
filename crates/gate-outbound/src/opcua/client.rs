@@ -13,7 +13,7 @@ use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use super::codec::{ByteCursor, ByteWriter, DataValue, UaNodeId, Variant, codec_err};
 use super::protocol::{
@@ -66,18 +66,10 @@ pub enum OpcuaAuth {
         /// OPC-UA username.
         username: String,
         /// OPC-UA password (redacted in `Debug` output and zeroized on drop).
-        password: String,
+        password: Zeroizing<String>,
     },
     /// X.509 certificate session activation using `X509IdentityToken` (`NodeId` 327).
     X509Certificate,
-}
-
-impl Drop for OpcuaAuth {
-    fn drop(&mut self) {
-        if let Self::UsernamePassword { password, .. } = self {
-            password.zeroize();
-        }
-    }
 }
 
 impl fmt::Debug for OpcuaAuth {
@@ -684,7 +676,7 @@ impl OpcuaSession {
                 .len()
                 .checked_add(chunk_body.len())
                 .ok_or_else(|| codec_err("OPC-UA multi-chunk response size overflow"))?;
-            if next_len > MAX_MESSAGE_SIZE {
+            if exceeds_max_message_size(next_len) {
                 return Err(codec_err(format!(
                     "OPC-UA assembled response exceeds MAX_MESSAGE_SIZE {MAX_MESSAGE_SIZE}"
                 )));
@@ -1072,7 +1064,11 @@ fn build_identity_token_and_sig(
                 }
                 return Ok((
                     NODE_USERNAME_IDENTITY_TOKEN,
-                    encode_username_identity_token(&token_policy.policy_id, username, password)?,
+                    encode_username_identity_token(
+                        &token_policy.policy_id,
+                        username,
+                        password.as_str(),
+                    )?,
                     SignatureData::default(),
                 ));
             }
@@ -1085,7 +1081,7 @@ fn build_identity_token_and_sig(
             let encrypted = encrypt_username_password(
                 token_policy_sec,
                 pki.server_public_key(),
-                password,
+                password.as_str(),
                 nonce,
             )?;
             Ok((
@@ -1189,9 +1185,17 @@ fn select_user_token_policy(
     )))
 }
 
-fn token_renewal_deadline(revised_lifetime_ms: u32) -> Instant {
+fn exceeds_max_message_size(len: usize) -> bool {
+    len > MAX_MESSAGE_SIZE
+}
+
+fn token_renewal_delay(revised_lifetime_ms: u32) -> Duration {
     let renew_ms = (u64::from(revised_lifetime_ms).saturating_mul(3)) / 4;
-    let delay = Duration::from_millis(renew_ms).max(MIN_RENEW_INTERVAL);
+    Duration::from_millis(renew_ms).max(MIN_RENEW_INTERVAL)
+}
+
+fn token_renewal_deadline(revised_lifetime_ms: u32) -> Instant {
+    let delay = token_renewal_delay(revised_lifetime_ms);
     Instant::now()
         .checked_add(delay)
         .unwrap_or_else(Instant::now)
@@ -1564,7 +1568,7 @@ mod tests {
     fn auth_debug_redacts_password() {
         let auth = OpcuaAuth::UsernamePassword {
             username: "operator".to_owned(),
-            password: "super-secret-password".to_owned(),
+            password: zeroize::Zeroizing::new("super-secret-password".to_owned()),
         };
         let rendered = format!("{auth:?}");
         assert!(rendered.contains("operator"));
@@ -2060,7 +2064,7 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(2),
             auth: OpcuaAuth::UsernamePassword {
                 username: "op".to_owned(),
-                password: "pw".to_owned(),
+                password: zeroize::Zeroizing::new("pw".to_owned()),
             },
             security: super::OpcuaSecurityConfig::default(),
         });
@@ -2102,5 +2106,979 @@ mod tests {
         assert_eq!(recorded_writes.len(), 2);
         assert_eq!(recorded_writes[0].value, Some(Variant::Double(55.0)));
         assert_eq!(recorded_writes[1].value, Some(Variant::Double(66.0)));
+    }
+
+    #[test]
+    fn sequence_renewal_token_policy_and_health_helpers() {
+        assert_eq!(
+            super::token_renewal_delay(10_000),
+            std::time::Duration::from_millis(7_500)
+        );
+        assert_eq!(
+            super::token_renewal_delay(500),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(format!("{:?}", OpcuaAuth::Anonymous), "Anonymous");
+        assert_eq!(
+            format!("{:?}", OpcuaAuth::X509Certificate),
+            "X509Certificate"
+        );
+        assert!(super::is_session_level_healthy_error(
+            &GateError::TypeMismatch {
+                expected: "float64",
+                actual: "bool",
+            }
+        ));
+        assert!(super::is_session_level_healthy_error(
+            &GateError::ConnectorError {
+                reason: "OPC-UA ServiceFault (status=Bad)".to_owned(),
+            }
+        ));
+        assert!(!super::is_session_level_healthy_error(
+            &GateError::ConnectorError {
+                reason: "broken pipe".to_owned(),
+            }
+        ));
+
+        let eps = vec![
+            super::EndpointDescription {
+                endpoint_url: "opc.tcp://plc:4840".to_owned(),
+                server_certificate: None,
+                security_mode: 2,
+                security_policy_uri: "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+                    .to_owned(),
+                user_identity_tokens: vec![super::UserTokenPolicy {
+                    policy_id: "sign-only-user".to_owned(),
+                    token_type: super::UserTokenType::UserName,
+                    security_policy_uri: None,
+                }],
+            },
+            super::EndpointDescription {
+                endpoint_url: "opc.tcp://plc:4840".to_owned(),
+                server_certificate: None,
+                security_mode: 3,
+                security_policy_uri: "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
+                    .to_owned(),
+                user_identity_tokens: vec![super::UserTokenPolicy {
+                    policy_id: "enc-user".to_owned(),
+                    token_type: super::UserTokenType::UserName,
+                    security_policy_uri: Some(String::new()),
+                }],
+            },
+        ];
+        let picked = super::select_user_token_policy(
+            &eps,
+            super::OpcuaSecurityPolicy::Basic256Sha256,
+            super::OpcuaSecurityMode::SignAndEncrypt,
+            &OpcuaAuth::UsernamePassword {
+                username: "u".to_owned(),
+                password: zeroize::Zeroizing::new("p".to_owned()),
+            },
+        )
+        .unwrap();
+        assert_eq!(picked.policy_id, "enc-user");
+    }
+
+    #[test]
+    fn build_identity_token_fallbacks_and_empty_policy_selection() {
+        let (tok_id, tok_bytes, _) = super::build_identity_token_and_sig(
+            &OpcuaAuth::UsernamePassword {
+                username: "u".to_owned(),
+                password: zeroize::Zeroizing::new("p".to_owned()),
+            },
+            &super::UserTokenPolicy {
+                policy_id: "plain-on-sign".to_owned(),
+                token_type: super::UserTokenType::UserName,
+                security_policy_uri: Some(String::new()),
+            },
+            super::OpcuaSecurityPolicy::None,
+            super::OpcuaSecurityMode::None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(tok_id, super::NODE_USERNAME_IDENTITY_TOKEN);
+        assert!(tok_bytes.len() > 10);
+
+        let sign_err = super::build_identity_token_and_sig(
+            &OpcuaAuth::UsernamePassword {
+                username: "u".to_owned(),
+                password: zeroize::Zeroizing::new("p".to_owned()),
+            },
+            &super::UserTokenPolicy {
+                policy_id: "plain-on-sign".to_owned(),
+                token_type: super::UserTokenType::UserName,
+                security_policy_uri: None,
+            },
+            super::OpcuaSecurityPolicy::None,
+            super::OpcuaSecurityMode::Sign,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(sign_err.to_string().contains("Sign-only"));
+
+        drop(
+            super::build_identity_token_and_sig(
+                &OpcuaAuth::UsernamePassword {
+                    username: "u".to_owned(),
+                    password: zeroize::Zeroizing::new("p".to_owned()),
+                },
+                &super::UserTokenPolicy {
+                    policy_id: "enc-only".to_owned(),
+                    token_type: super::UserTokenType::UserName,
+                    security_policy_uri: Some(
+                        super::OpcuaSecurityPolicy::Basic256Sha256
+                            .as_uri()
+                            .to_owned(),
+                    ),
+                },
+                super::OpcuaSecurityPolicy::None,
+                super::OpcuaSecurityMode::None,
+                None,
+                None,
+            )
+            .unwrap_err(),
+        );
+        assert!(!super::exceeds_max_message_size(super::MAX_MESSAGE_SIZE));
+        assert!(super::exceeds_max_message_size(super::MAX_MESSAGE_SIZE + 1));
+
+        let anon_pol = super::select_user_token_policy(
+            &[],
+            super::OpcuaSecurityPolicy::None,
+            super::OpcuaSecurityMode::None,
+            &OpcuaAuth::Anonymous,
+        )
+        .unwrap();
+        assert_eq!(anon_pol.policy_id, super::ANONYMOUS_POLICY_ID);
+        drop(
+            super::select_user_token_policy(
+                &[],
+                super::OpcuaSecurityPolicy::Basic256Sha256,
+                super::OpcuaSecurityMode::Sign,
+                &OpcuaAuth::Anonymous,
+            )
+            .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn server_seq_session_open_and_uncached_vs_cached_retry() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let (c, _s) = loopback_pair().await;
+        let mut sess = test_plaintext_session(c);
+        sess.verify_server_sequence(10).unwrap();
+        sess.verify_server_sequence(11).unwrap();
+        drop(sess.verify_server_sequence(11).unwrap_err());
+        drop(sess.verify_server_sequence(9).unwrap_err());
+
+        let partial_x509 = super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_millis(500),
+            auth: OpcuaAuth::X509Certificate,
+            security: super::OpcuaSecurityConfig {
+                policy: super::OpcuaSecurityPolicy::None,
+                mode: super::OpcuaSecurityMode::None,
+                client_cert_bytes: Some(b"only-cert".to_vec()),
+                client_key_bytes: None,
+                server_trust_cert_bytes: Some(b"srv".to_vec()),
+                expected_server_app_uri: None,
+            },
+        };
+        let open_err = super::OpcuaSession::open(
+            "127.0.0.1",
+            4840,
+            "opc.tcp://127.0.0.1:4840",
+            &partial_x509,
+            500,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            open_err
+                .to_string()
+                .contains("requires client certificate/key")
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let srv_conns = Arc::clone(&conns);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s1).await;
+            let _req1 = read_frame_timed(&mut s1).await;
+            s1.shutdown().await.unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s2).await;
+            let mut writes = Vec::new();
+            let mut fail_next = false;
+            let _closes = mock_serve_connection_ops(&mut s2, &mut writes, &mut fail_next).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_secs(2),
+            auth: OpcuaAuth::Anonymous,
+            security: super::OpcuaSecurityConfig::default(),
+        });
+        drop(
+            connector
+                .read(&uri, "ns=2;s=Temp", DataType::Float64)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        let ok = connector
+            .read(&uri, "ns=2;s=Temp", DataType::Float64)
+            .await
+            .unwrap();
+        assert_eq!(ok, TagValue::float64(42.5).unwrap());
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_session_retry_on_drop_and_renew_channel() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let srv_conns = Arc::clone(&conns);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s1).await;
+            let (_, body1) = read_frame_timed(&mut s1).await;
+            let (c1, t1, sq1, rq1, _, _) = decode_symmetric_prefix(&body1).unwrap();
+            let resp1 = super::super::protocol::encode_read_response(
+                &super::super::protocol::ResponseHeader::ok(rq1),
+                &[super::super::codec::DataValue {
+                    value: Some(super::super::codec::Variant::Double(12.5)),
+                    status: Some(super::super::codec::StatusCode::GOOD),
+                    source_timestamp: None,
+                    source_picoseconds: None,
+                    server_timestamp: None,
+                    server_picoseconds: None,
+                }],
+            )
+            .unwrap();
+            write_sym_msg(
+                &mut s1,
+                super::SymmetricHeader {
+                    channel_id: c1,
+                    token_id: t1,
+                    sequence_number: sq1,
+                    request_id: rq1,
+                },
+                super::NODE_READ_RESPONSE,
+                &resp1,
+            )
+            .await;
+            let _req2 = read_frame_timed(&mut s1).await;
+            s1.shutdown().await.unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s2).await;
+            let mut writes = Vec::new();
+            let mut fail_next = false;
+            let _closes = mock_serve_connection_ops(&mut s2, &mut writes, &mut fail_next).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=Temp", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(12.5).unwrap()
+        );
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=Temp", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(42.5).unwrap()
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        connector.shutdown().await;
+        srv.await.unwrap();
+
+        let (cli_s, mut srv_s) = loopback_pair().await;
+        let renew_srv = tokio::spawn(async move {
+            let (hdr, body) = read_frame_timed(&mut srv_s).await;
+            assert_eq!(hdr.msg_type, super::MessageType::Opn);
+            let (_ch, svc, _) = super::decode_opn_prefix(&body).unwrap();
+            assert_eq!(svc, super::NODE_OPEN_SECURE_CHANNEL_REQUEST);
+            let resp = super::OpenSecureChannelResponse {
+                response_header: super::super::protocol::ResponseHeader::ok(2),
+                server_protocol_version: 0,
+                channel_id: 77,
+                token_id: 99,
+                created_at: 0,
+                revised_lifetime: 5000,
+                server_nonce: None,
+            }
+            .encode()
+            .unwrap();
+            let frame =
+                super::encode_opn_frame(77, 2, 2, super::NODE_OPEN_SECURE_CHANNEL_RESPONSE, &resp)
+                    .unwrap();
+            srv_s.write_all(&frame).await.unwrap();
+        });
+        let mut sess = test_plaintext_session(cli_s);
+        sess.renew_secure_channel().await.unwrap();
+        assert_eq!(sess.token_id, 99);
+        renew_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_write_uncached_drop_vs_cached_retry_counts_connections() {
+        use ot_mcp_gate_core::domain::tag::TagValue;
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let srv_conns = Arc::clone(&conns);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s1).await;
+            let _w1 = read_frame_timed(&mut s1).await;
+            s1.shutdown().await.unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s2).await;
+            let (_, w_body) = read_frame_timed(&mut s2).await;
+            let (c2, t2, sq2, rq2, _, _) = decode_symmetric_prefix(&w_body).unwrap();
+            let resp2 = super::super::protocol::encode_write_response(
+                &super::super::protocol::ResponseHeader::ok(rq2),
+                &[super::super::codec::StatusCode::GOOD],
+            )
+            .unwrap();
+            write_sym_msg(
+                &mut s2,
+                super::SymmetricHeader {
+                    channel_id: c2,
+                    token_id: t2,
+                    sequence_number: sq2,
+                    request_id: rq2,
+                },
+                super::NODE_WRITE_RESPONSE,
+                &resp2,
+            )
+            .await;
+            let _drop_w = read_frame_timed(&mut s2).await;
+            s2.shutdown().await.unwrap();
+            drop(s2);
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            srv_conns.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s3).await;
+            let mut writes = Vec::new();
+            let mut fail_next = false;
+            let _closes = mock_serve_connection_ops(&mut s3, &mut writes, &mut fail_next).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        drop(
+            connector
+                .write(&uri, "ns=2;s=Temp", &TagValue::float64(1.0).unwrap())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        connector
+            .write(&uri, "ns=2;s=Temp", &TagValue::float64(2.0).unwrap())
+            .await
+            .unwrap();
+        connector
+            .write(&uri, "ns=2;s=Temp", &TagValue::float64(3.0).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(conns.load(Ordering::SeqCst), 3);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    fn build_test_pki_cert(uri: &str) -> (Vec<u8>, Vec<u8>, rsa::PrivateKey) {
+        use rsa::pkcs8::EncodePrivateKey;
+        use sha2::Sha256;
+        use std::str::FromStr;
+        use x509_cert::builder::{Builder, CertificateBuilder, profile};
+        use x509_cert::der::Encode;
+        use x509_cert::der::asn1::Ia5String;
+        use x509_cert::ext::pkix::SubjectAltName;
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::time::Validity;
+
+        let priv_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let sign_key = rsa::pkcs1v15::SigningKey::<Sha256>::new(priv_key.clone());
+        let spki = x509_cert::SubjectPublicKeyInfo::from_key(&priv_key.to_public_key()).unwrap();
+        let subject = Name::from_str("CN=opcua-unit,O=OT-MCP-Gate,C=US").unwrap();
+        let validity = Validity::from_now(std::time::Duration::from_secs(3600)).unwrap();
+        let mut builder = CertificateBuilder::new(
+            profile::cabf::Root::new(false, subject).unwrap(),
+            SerialNumber::from(55_u32),
+            validity,
+            spki,
+        )
+        .unwrap();
+        builder
+            .add_extension(&SubjectAltName(vec![
+                GeneralName::UniformResourceIdentifier(Ia5String::new(uri).unwrap()),
+            ]))
+            .unwrap();
+        let cert_der = builder.build(&sign_key).unwrap().to_der().unwrap();
+        let key_der = priv_key.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        (cert_der, key_der, priv_key)
+    }
+
+    #[tokio::test]
+    async fn protected_opn_decode_rejections_verify_every_header_check() {
+        use super::super::security::{
+            OpcuaSecurityConfig, OpcuaSecurityMode, OpcuaSecurityPolicy, protect_opn_frame,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let (c_der, c_key_der, c_priv) = build_test_pki_cert("urn:client");
+        let (s_der, _, s_priv) = build_test_pki_cert("urn:server");
+        let sec_cfg = OpcuaSecurityConfig {
+            policy: OpcuaSecurityPolicy::Basic256Sha256,
+            mode: OpcuaSecurityMode::SignAndEncrypt,
+            client_cert_bytes: Some(c_der),
+            client_key_bytes: Some(zeroize::Zeroizing::new(c_key_der)),
+            server_trust_cert_bytes: Some(s_der.clone()),
+            expected_server_app_uri: Some("urn:server".to_owned()),
+        };
+        let pki = super::LoadedPki::load(&sec_cfg).unwrap();
+        let opn_req = super::OpnChannelRequest {
+            channel_id: 0,
+            request_type: super::TOKEN_REQUEST_TYPE_ISSUE,
+            seq: 1,
+            req_id: 1,
+            timeout_ms: 1000,
+            policy: OpcuaSecurityPolicy::Basic256Sha256,
+            mode: OpcuaSecurityMode::SignAndEncrypt,
+            pki: Some(&pki),
+        };
+
+        let (mut c_bad, mut s_bad) = loopback_pair().await;
+        let bad_srv = tokio::spawn(async move {
+            for case in 0..4_usize {
+                let (_hdr, _body) = read_frame_timed(&mut s_bad).await;
+                if case == 0 {
+                    let f = crate::opcua::protocol::encode_frame(super::MessageType::Msg, b"x")
+                        .unwrap();
+                    s_bad.write_all(&f).await.unwrap();
+                    continue;
+                }
+                let bad_asym = super::AsymmetricSecurityHeader {
+                    channel_id: 1,
+                    security_policy_uri: if case == 1 {
+                        OpcuaSecurityPolicy::Aes128Sha256RsaOaep.as_uri().to_owned()
+                    } else {
+                        OpcuaSecurityPolicy::Basic256Sha256.as_uri().to_owned()
+                    },
+                    sender_certificate: if case == 2 { None } else { Some(s_der.clone()) },
+                    receiver_cert_thumbprint: None,
+                }
+                .encode()
+                .unwrap();
+                let mut sb = super::ByteWriter::with_capacity(64);
+                sb.write_u32(1);
+                sb.write_u32(if case == 3 { 999 } else { 1 });
+                let f = if case == 3 {
+                    protect_opn_frame(
+                        OpcuaSecurityPolicy::Basic256Sha256,
+                        OpcuaSecurityMode::SignAndEncrypt,
+                        &bad_asym,
+                        sb.as_slice(),
+                        &s_priv,
+                        &c_priv.to_public_key(),
+                    )
+                    .unwrap()
+                } else {
+                    let mut raw = Vec::new();
+                    let tlen = u32::try_from(8_usize.saturating_add(bad_asym.len())).unwrap();
+                    raw.extend_from_slice(b"OPNF");
+                    raw.extend_from_slice(&tlen.to_le_bytes());
+                    raw.extend_from_slice(&bad_asym);
+                    raw
+                };
+                s_bad.write_all(&f).await.unwrap();
+            }
+        });
+        for _ in 0..4 {
+            let _c_nonce = super::send_protected_opn_request(&mut c_bad, &opn_req, &pki)
+                .await
+                .unwrap();
+            drop(
+                super::decode_protected_opn_response(&mut c_bad, &opn_req, &pki, &[7_u8; 32])
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        bad_srv.await.unwrap();
+    }
+
+    async fn read_sym_plain(
+        s: &mut tokio::net::TcpStream,
+        policy: super::OpcuaSecurityPolicy,
+        mode: super::OpcuaSecurityMode,
+        keys: &super::super::security::SymmetricKeys,
+    ) -> (u32, u32) {
+        let (hdr, body) = read_frame_timed(s).await;
+        let mut raw = hdr.encode().to_vec();
+        raw.extend_from_slice(&body);
+        let plain =
+            super::super::security::unprotect_symmetric_chunk(policy, mode, &raw, keys).unwrap();
+        let mut cur = super::ByteCursor::new(&plain);
+        let _sq = cur.read_u32().unwrap();
+        let rq = cur.read_u32().unwrap();
+        (rq, u32::try_from(plain.len()).unwrap())
+    }
+
+    async fn write_sym_plain(
+        s: &mut tokio::net::TcpStream,
+        keys: &super::super::security::SymmetricKeys,
+        seq: u32,
+        rq: u32,
+        svc: u32,
+        payload: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut b = super::ByteWriter::with_capacity(payload.len().saturating_add(16));
+        b.write_u32(seq);
+        b.write_u32(rq);
+        b.write_node_id(&super::UaNodeId::numeric(0, svc)).unwrap();
+        b.write_bytes(payload);
+        let f = super::super::security::protect_symmetric_chunk(
+            super::OpcuaSecurityPolicy::Basic256Sha256,
+            super::OpcuaSecurityMode::SignAndEncrypt,
+            super::super::security::SymmetricChunkHeader {
+                msg_type: *b"MSG",
+                chunk_type: b'F',
+                channel_id: 77,
+                token_id: 88,
+            },
+            b.as_slice(),
+            keys,
+        )
+        .unwrap();
+        s.write_all(&f).await.unwrap();
+    }
+
+    async fn mock_serve_secured_handshake(
+        s: &mut tokio::net::TcpStream,
+        c_der: &[u8],
+        c_priv: &rsa::PrivateKey,
+        s_der: &[u8],
+        s_priv: &rsa::PrivateKey,
+    ) -> super::super::security::SymmetricKeyPair {
+        use super::super::protocol::{
+            AckMessage, AsymmetricSecurityHeader, NODE_OPEN_SECURE_CHANNEL_RESPONSE,
+            OpenSecureChannelResponse, ResponseHeader,
+        };
+        use super::super::security::{
+            OpcuaSecurityMode, OpcuaSecurityPolicy, OpnFrameSlices, derive_symmetric_keys,
+            protect_opn_frame, unprotect_opn_frame,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        drop(read_frame_timed(s).await);
+        let ack = AckMessage {
+            protocol_version: 0,
+            receive_buffer_size: 65_536,
+            send_buffer_size: 65_536,
+            max_message_size: 65_536,
+            max_chunk_count: 1,
+        }
+        .encode_frame()
+        .unwrap();
+        s.write_all(&ack).await.unwrap();
+
+        let (opn_hdr, opn_body) = read_frame_timed(s).await;
+        let (_c_asym, a_off) = AsymmetricSecurityHeader::decode_with_offset(&opn_body).unwrap();
+        let c_plain = unprotect_opn_frame(
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            OpnFrameSlices {
+                header_prefix_8: &opn_hdr.encode(),
+                asym_header: &opn_body[..a_off],
+                protected_payload: &opn_body[a_off..],
+            },
+            &c_priv.to_public_key(),
+            s_priv,
+        )
+        .unwrap();
+        let mut cur = super::ByteCursor::new(&c_plain);
+        let _sq = cur.read_u32().unwrap();
+        let rq = cur.read_u32().unwrap();
+        let _svc = cur.read_node_id().unwrap();
+        let decoded_opn =
+            super::super::protocol::decode_open_secure_channel_request(&mut cur).unwrap();
+        let c_nonce = decoded_opn.client_nonce.unwrap();
+        let s_nonce = vec![9_u8; 32];
+        let s_asym = AsymmetricSecurityHeader {
+            channel_id: 77,
+            security_policy_uri: OpcuaSecurityPolicy::Basic256Sha256.as_uri().to_owned(),
+            sender_certificate: Some(s_der.to_vec()),
+            receiver_cert_thumbprint: None,
+        }
+        .encode()
+        .unwrap();
+        let opn_resp = OpenSecureChannelResponse {
+            response_header: ResponseHeader::ok(rq),
+            server_protocol_version: 0,
+            channel_id: 77,
+            token_id: 88,
+            created_at: 0,
+            revised_lifetime: 60_000,
+            server_nonce: Some(s_nonce.clone()),
+        }
+        .encode()
+        .unwrap();
+        let mut ob = super::ByteWriter::with_capacity(256);
+        ob.write_u32(1);
+        ob.write_u32(rq);
+        ob.write_node_id(&super::UaNodeId::numeric(
+            0,
+            NODE_OPEN_SECURE_CHANNEL_RESPONSE,
+        ))
+        .unwrap();
+        ob.write_bytes(&opn_resp);
+        let s_opn = protect_opn_frame(
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            &s_asym,
+            ob.as_slice(),
+            s_priv,
+            &c_priv.to_public_key(),
+        )
+        .unwrap();
+        s.write_all(&s_opn).await.unwrap();
+        let _ = c_der;
+        derive_symmetric_keys(OpcuaSecurityPolicy::Basic256Sha256, &c_nonce, &s_nonce).unwrap()
+    }
+
+    async fn serve_secured_open_cases(
+        listener: tokio::net::TcpListener,
+        addr: std::net::SocketAddr,
+        c_d: Vec<u8>,
+        c_priv: rsa::PrivateKey,
+        s_d: Vec<u8>,
+        s_priv: rsa::PrivateKey,
+    ) {
+        use super::super::protocol::{
+            EndpointDescription, NODE_ACTIVATE_SESSION_RESPONSE, NODE_CREATE_SESSION_RESPONSE,
+            NODE_GET_ENDPOINTS_RESPONSE, ResponseHeader, UserTokenPolicy, UserTokenType,
+            encode_activate_session_response, encode_get_endpoints_response,
+        };
+        use super::super::security::{
+            OpcuaSecurityMode, OpcuaSecurityPolicy, compute_session_signature,
+            unprotect_symmetric_chunk,
+        };
+
+        let pol = OpcuaSecurityPolicy::Basic256Sha256;
+        let mode = OpcuaSecurityMode::SignAndEncrypt;
+        for (case_idx, provide_eps) in [(0_usize, true), (1, false), (2, true)] {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let keys = mock_serve_secured_handshake(&mut s, &c_d, &c_priv, &s_d, &s_priv).await;
+            let (hdr, body) = read_frame_timed(&mut s).await;
+            let mut raw = hdr.encode().to_vec();
+            raw.extend_from_slice(&body);
+            let cs_plain = unprotect_symmetric_chunk(pol, mode, &raw, &keys.client).unwrap();
+            let mut cur = super::ByteCursor::new(&cs_plain);
+            let _sq = cur.read_u32().unwrap();
+            let cs_rq = cur.read_u32().unwrap();
+            let _svc = cur.read_node_id().unwrap();
+            let create_req =
+                super::super::protocol::decode_create_session_request(&mut cur).unwrap();
+            let (sig_alg, sig_bytes) = compute_session_signature(
+                pol,
+                &s_priv,
+                &c_d,
+                create_req.client_nonce.as_deref().unwrap(),
+            )
+            .unwrap();
+            let ep = EndpointDescription {
+                endpoint_url: format!("opc.tcp://{addr}"),
+                server_certificate: Some(s_d.clone()),
+                security_mode: 3,
+                security_policy_uri: pol.as_uri().to_owned(),
+                user_identity_tokens: vec![UserTokenPolicy {
+                    policy_id: "anon-pol".to_owned(),
+                    token_type: UserTokenType::Anonymous,
+                    security_policy_uri: None,
+                }],
+            };
+            let mut cs_resp = super::CreateSessionResponse::minimal(
+                ResponseHeader::ok(cs_rq),
+                super::UaNodeId::numeric(1, 10),
+                super::UaNodeId::numeric(1, 20),
+                60_000.0,
+            );
+            cs_resp.server_nonce = Some(vec![8_u8; if case_idx == 2 { 31 } else { 32 }]);
+            cs_resp.server_certificate = Some(s_d.clone());
+            cs_resp.server_signature = Some(super::SignatureData {
+                algorithm: Some(sig_alg),
+                signature: Some(sig_bytes),
+            });
+            if provide_eps {
+                cs_resp.server_endpoints = vec![ep.clone()];
+            }
+            write_sym_plain(
+                &mut s,
+                &keys.server,
+                1,
+                cs_rq,
+                NODE_CREATE_SESSION_RESPONSE,
+                &cs_resp.encode().unwrap(),
+            )
+            .await;
+            if case_idx == 2 {
+                continue;
+            }
+            let mut next_seq = 2_u32;
+            if !provide_eps {
+                let (ge_rq, _) = read_sym_plain(&mut s, pol, mode, &keys.client).await;
+                let ge_resp =
+                    encode_get_endpoints_response(&ResponseHeader::ok(ge_rq), &[ep]).unwrap();
+                write_sym_plain(
+                    &mut s,
+                    &keys.server,
+                    next_seq,
+                    ge_rq,
+                    NODE_GET_ENDPOINTS_RESPONSE,
+                    &ge_resp,
+                )
+                .await;
+                next_seq = next_seq.saturating_add(1);
+            }
+            let (act_rq, _) = read_sym_plain(&mut s, pol, mode, &keys.client).await;
+            let act_resp = encode_activate_session_response(&ResponseHeader::ok(act_rq)).unwrap();
+            write_sym_plain(
+                &mut s,
+                &keys.server,
+                next_seq,
+                act_rq,
+                NODE_ACTIVATE_SESSION_RESPONSE,
+                &act_resp,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn secured_open_uses_embedded_endpoints_and_falls_back_to_fetch_endpoints() {
+        use super::super::security::{OpcuaSecurityConfig, OpcuaSecurityMode, OpcuaSecurityPolicy};
+
+        let (c_der, c_key_der, c_priv) = build_test_pki_cert("urn:client");
+        let (s_der, _, s_priv) = build_test_pki_cert("urn:server");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opc.tcp://{addr}")).unwrap();
+
+        let srv = tokio::spawn(serve_secured_open_cases(
+            listener,
+            addr,
+            c_der.clone(),
+            c_priv,
+            s_der.clone(),
+            s_priv,
+        ));
+
+        let cfg = super::OpcuaConfig {
+            request_timeout: std::time::Duration::from_secs(2),
+            auth: OpcuaAuth::Anonymous,
+            security: OpcuaSecurityConfig {
+                policy: OpcuaSecurityPolicy::Basic256Sha256,
+                mode: OpcuaSecurityMode::SignAndEncrypt,
+                client_cert_bytes: Some(c_der),
+                client_key_bytes: Some(zeroize::Zeroizing::new(c_key_der)),
+                server_trust_cert_bytes: Some(s_der),
+                expected_server_app_uri: Some("urn:server".to_owned()),
+            },
+        };
+        drop(
+            super::OpcuaSession::open(
+                &addr.ip().to_string(),
+                addr.port(),
+                uri.as_str(),
+                &cfg,
+                1000,
+            )
+            .await
+            .unwrap(),
+        );
+        drop(
+            super::OpcuaSession::open(
+                &addr.ip().to_string(),
+                addr.port(),
+                uri.as_str(),
+                &cfg,
+                1000,
+            )
+            .await
+            .unwrap(),
+        );
+        let short_err = super::OpcuaSession::open(
+            &addr.ip().to_string(),
+            addr.port(),
+            uri.as_str(),
+            &cfg,
+            1000,
+        )
+        .await
+        .unwrap_err();
+        assert!(short_err.to_string().contains("serverNonce too short"));
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn x509_policy_token_builder_and_protocol_error_branches() {
+        use super::super::protocol::{
+            EndpointDescription, NODE_X509_IDENTITY_TOKEN, UserTokenPolicy, UserTokenType,
+        };
+        use super::super::security::{LoadedPki, OpcuaSecurityMode, OpcuaSecurityPolicy};
+
+        let ep_x509 = EndpointDescription {
+            endpoint_url: "opc.tcp://127.0.0.1:4840".to_owned(),
+            server_certificate: None,
+            security_mode: 3,
+            security_policy_uri: OpcuaSecurityPolicy::Basic256Sha256.as_uri().to_owned(),
+            user_identity_tokens: vec![UserTokenPolicy {
+                policy_id: "cert".to_owned(),
+                token_type: UserTokenType::Certificate,
+                security_policy_uri: Some(OpcuaSecurityPolicy::Basic256Sha256.as_uri().to_owned()),
+            }],
+        };
+        let empty_ep = super::select_user_token_policy(
+            &[],
+            OpcuaSecurityPolicy::None,
+            OpcuaSecurityMode::None,
+            &OpcuaAuth::X509Certificate,
+        )
+        .unwrap();
+        assert_eq!(empty_ep.token_type, UserTokenType::Certificate);
+
+        let chosen = super::select_user_token_policy(
+            &[ep_x509],
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            &OpcuaAuth::X509Certificate,
+        )
+        .unwrap();
+        assert_eq!(chosen.policy_id, "cert");
+
+        let (c_der, c_key_der, _) = build_test_pki_cert("urn:client");
+        let (s_der, _s_key_der, _) = build_test_pki_cert("urn:server");
+        let pki = LoadedPki::from_raw(&c_der, &c_key_der, &s_der, Some("urn:server")).unwrap();
+        let n32 = [4_u8; 32];
+
+        let anon_pol = UserTokenPolicy {
+            policy_id: "u".to_owned(),
+            token_type: UserTokenType::UserName,
+            security_policy_uri: Some(OpcuaSecurityPolicy::Basic256Sha256.as_uri().to_owned()),
+        };
+        drop(
+            super::build_identity_token_and_sig(
+                &OpcuaAuth::UsernamePassword {
+                    username: "u".to_owned(),
+                    password: zeroize::Zeroizing::new("p".to_owned()),
+                },
+                &anon_pol,
+                OpcuaSecurityPolicy::Basic256Sha256,
+                OpcuaSecurityMode::SignAndEncrypt,
+                Some(&pki),
+                None,
+            )
+            .unwrap_err(),
+        );
+
+        let cert_pol = UserTokenPolicy {
+            policy_id: "cert".to_owned(),
+            token_type: UserTokenType::Certificate,
+            security_policy_uri: None,
+        };
+        drop(
+            super::build_identity_token_and_sig(
+                &OpcuaAuth::X509Certificate,
+                &cert_pol,
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::None,
+                None,
+                Some(&n32),
+            )
+            .unwrap_err(),
+        );
+        drop(
+            super::build_identity_token_and_sig(
+                &OpcuaAuth::X509Certificate,
+                &cert_pol,
+                OpcuaSecurityPolicy::None,
+                OpcuaSecurityMode::None,
+                Some(&pki),
+                None,
+            )
+            .unwrap_err(),
+        );
+        let (tid, body, sig) = super::build_identity_token_and_sig(
+            &OpcuaAuth::X509Certificate,
+            &cert_pol,
+            OpcuaSecurityPolicy::None,
+            OpcuaSecurityMode::None,
+            Some(&pki),
+            Some(&n32),
+        )
+        .unwrap();
+        assert_eq!(tid, NODE_X509_IDENTITY_TOKEN);
+        assert_ne!(body.len(), 0);
+        assert!(sig.signature.is_some());
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_malformed_inputs() {
+        for bad_raw in [
+            "sim://demo",
+            "opc.tcp://[::1]extra",
+            "opc.tcp://127.0.0.1:99999",
+        ] {
+            let uri = EndpointUri::parse(bad_raw).unwrap();
+            drop(parse_opcua_endpoint(&uri).unwrap_err());
+        }
     }
 }

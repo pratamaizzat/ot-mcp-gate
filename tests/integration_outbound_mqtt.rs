@@ -1129,7 +1129,7 @@ mod tests {
             ok_cfg.tls_server_name = Some("localhost".to_owned());
             ok_cfg.auth = MqttAuth::UsernamePassword {
                 username: "ot-user".to_owned(),
-                password: "ot-pass-123".to_owned(),
+                password: zeroize::Zeroizing::new("ot-pass-123".to_owned()),
             };
             let connector = MqttConnector::connect(ok_cfg).await.expect("auth connect");
             wait_for_cached(&connector, "tls/temp").await;
@@ -1147,7 +1147,7 @@ mod tests {
             bad_cfg.tls_server_name = Some("localhost".to_owned());
             bad_cfg.auth = MqttAuth::UsernamePassword {
                 username: "ot-user".to_owned(),
-                password: "wrong-password".to_owned(),
+                password: zeroize::Zeroizing::new("wrong-password".to_owned()),
             };
             let auth_err = MqttConnector::connect(bad_cfg)
                 .await

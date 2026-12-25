@@ -8,7 +8,7 @@ use ot_mcp_gate_core::domain::error::GateError;
 use ot_mcp_gate_core::domain::policy::{EndpointUri, ProtocolScheme};
 use rumqttc::mqttbytes::QoS as V4QoS;
 use rumqttc::v5::mqttbytes::QoS as V5QoS;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Default TCP port for plain MQTT (`mqtt://`).
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
@@ -101,16 +101,8 @@ pub enum MqttAuth {
         /// Non-empty MQTT username.
         username: String,
         /// Password bytes (redacted in `Debug` output and zeroized on drop).
-        password: String,
+        password: Zeroizing<String>,
     },
-}
-
-impl Drop for MqttAuth {
-    fn drop(&mut self) {
-        if let Self::UsernamePassword { password, .. } = self {
-            password.zeroize();
-        }
-    }
 }
 
 impl fmt::Debug for MqttAuth {
@@ -252,10 +244,7 @@ fn validate_auth_and_tls(
                 reason: "mqtts:// endpoint requires tls_ca_pem root CA bundle".to_owned(),
             });
         }
-    } else if tls_client_cert_pem.is_some()
-        || tls_client_key_pem.is_some()
-        || tls_server_name.is_some()
-    {
+    } else if tls_client_cert_pem.is_some() || tls_server_name.is_some() {
         return Err(GateError::ConnectorError {
             reason: "TLS mTLS/server_name options are invalid for plaintext mqtt:// endpoint"
                 .to_owned(),
@@ -637,10 +626,15 @@ mod tests {
         plaintext_mtls.tls_server_name = Some("broker.internal".to_owned());
         drop(plaintext_mtls.validate().unwrap_err());
 
-        let mut empty_user = base;
+        let mut plaintext_certs = base.clone();
+        plaintext_certs.tls_client_cert_pem = Some(b"cert".to_vec());
+        plaintext_certs.tls_client_key_pem = Some(zeroize::Zeroizing::new(b"key".to_vec()));
+        drop(plaintext_certs.validate().unwrap_err());
+
+        let mut empty_user = base.clone();
         empty_user.auth = MqttAuth::UsernamePassword {
             username: "   ".to_owned(),
-            password: "secret".to_owned(),
+            password: zeroize::Zeroizing::new("secret".to_owned()),
         };
         drop(empty_user.validate().unwrap_err());
 
@@ -648,10 +642,28 @@ mod tests {
             "{:?}",
             MqttAuth::UsernamePassword {
                 username: "ot".to_owned(),
-                password: "very-secret-password".to_owned()
+                password: zeroize::Zeroizing::new("very-secret-password".to_owned())
             }
         );
         assert!(redacted.contains("<redacted>"));
         assert!(!redacted.contains("very-secret-password"));
+        assert_eq!(format!("{:?}", MqttAuth::Anonymous), "Anonymous");
+
+        let mut full_cfg = base;
+        full_cfg.tls_ca_pem = Some(b"ca".to_vec());
+        full_cfg.tls_client_cert_pem = Some(b"cert".to_vec());
+        full_cfg.tls_client_key_pem =
+            Some(zeroize::Zeroizing::new(b"secret-key-material".to_vec()));
+        full_cfg.auth = MqttAuth::UsernamePassword {
+            username: "broker-user".to_owned(),
+            password: zeroize::Zeroizing::new("super-secret-pw".to_owned()),
+        };
+        let cfg_dbg = format!("{full_cfg:?}");
+        assert!(cfg_dbg.contains("MqttConnectorConfig"));
+        assert!(cfg_dbg.contains("has_tls_ca_pem: true"));
+        assert!(cfg_dbg.contains("has_tls_client_key_pem: true"));
+        assert!(cfg_dbg.contains("broker-user"));
+        assert!(!cfg_dbg.contains("super-secret-pw"));
+        assert!(!cfg_dbg.contains("secret-key-material"));
     }
 }
