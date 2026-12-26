@@ -29,7 +29,7 @@ tokio = { version = "1.44.2", features = ["rt", "net", "time", "sync", "io-util"
 tokio-modbus = { version = "0.17.0", default-features = false, features = ["tcp"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
 x509-cert = "0.3.2"
-yaml-rust2 = "0.10.1"
+yaml-rust2 = "0.13.2"
 zeroize = "1.8"
 
 [dev-dependencies]
