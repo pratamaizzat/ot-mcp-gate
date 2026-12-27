@@ -96,6 +96,9 @@ pub const NODE_X509_IDENTITY_TOKEN: u32 = 327;
 /// Standard OPC-UA `Value` attribute identifier.
 pub const ATTRIBUTE_ID_VALUE: u32 = 13;
 
+/// Standard OPC-UA `DataType` attribute identifier.
+pub const ATTRIBUTE_ID_DATA_TYPE: u32 = 14;
+
 /// Standard OPC-UA `TimestampsToReturn::Both` discriminant.
 pub const TIMESTAMPS_TO_RETURN_BOTH: u32 = 2;
 
@@ -1777,13 +1780,26 @@ pub fn encode_read_request(
     request_header: &RequestHeader,
     node_id: &UaNodeId,
 ) -> Result<Vec<u8>, GateError> {
+    encode_read_attribute_request(request_header, node_id, ATTRIBUTE_ID_VALUE)
+}
+
+/// Encodes a single-node `ReadRequest` payload for the specified OPC-UA `attribute_id`.
+///
+/// # Errors
+///
+/// Returns [`GateError::ConnectorError`] if encoding fails.
+pub fn encode_read_attribute_request(
+    request_header: &RequestHeader,
+    node_id: &UaNodeId,
+    attribute_id: u32,
+) -> Result<Vec<u8>, GateError> {
     let mut writer = ByteWriter::with_capacity(96);
     request_header.encode(&mut writer)?;
     writer.write_f64(0.0);
     writer.write_u32(TIMESTAMPS_TO_RETURN_BOTH);
     writer.write_i32(1);
     writer.write_node_id(node_id)?;
-    writer.write_u32(ATTRIBUTE_ID_VALUE);
+    writer.write_u32(attribute_id);
     writer.write_ua_string(None)?;
     writer.write_qualified_name(&QualifiedName::null())?;
     Ok(writer.into_bytes())
@@ -2505,6 +2521,13 @@ mod tests {
         assert_eq!(rr_hdr.request_handle, 12);
         assert_eq!(rr_items.len(), 1);
         assert_eq!(rr_items[0].node_id, node);
+        assert_eq!(rr_items[0].attribute_id, super::ATTRIBUTE_ID_VALUE);
+
+        let dt_req =
+            super::encode_read_attribute_request(&req_hdr, &node, super::ATTRIBUTE_ID_DATA_TYPE)
+                .unwrap();
+        let (_dt_hdr, dt_items) = decode_read_request(&mut ByteCursor::new(&dt_req)).unwrap();
+        assert_eq!(dt_items[0].attribute_id, super::ATTRIBUTE_ID_DATA_TYPE);
 
         let dv = DataValue::from_variant(Variant::Double(42.5));
         let read_resp =
