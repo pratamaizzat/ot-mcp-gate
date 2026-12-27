@@ -297,7 +297,7 @@ mod tests {
     use super::{encode_hex_lower, generate_session_id, is_authorized};
 
     #[tokio::test]
-    async fn keep_alive_stream_stays_pending_and_closes_on_shutdown() {
+    async fn keep_alive_stream_stays_pending() {
         use std::future::poll_fn;
         use std::pin::Pin;
         use std::task::Poll;
