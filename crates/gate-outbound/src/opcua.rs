@@ -8,4 +8,5 @@ pub mod security;
 pub use client::{
     OpcuaAuth, OpcuaConfig, OpcuaConnector, opcua_wire_endpoint_url, parse_opcua_endpoint,
 };
+pub use codec::OpcuaScalarType;
 pub use security::{OpcuaSecurityConfig, OpcuaSecurityMode, OpcuaSecurityPolicy};

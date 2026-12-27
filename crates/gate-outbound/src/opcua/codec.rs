@@ -3,7 +3,7 @@
 use std::fmt;
 
 use ot_mcp_gate_core::domain::error::GateError;
-use ot_mcp_gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::domain::tag::{DataType, TagValue, f64_to_finite_f32};
 
 /// Maximum permitted length for a decoded OPC-UA string or byte string.
 pub const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -38,14 +38,18 @@ const DATA_VALUE_MASK_SERVER_PICO: u8 = 0x20;
 const DATA_VALUE_MASK_KNOWN: u8 = 0x3F;
 
 const VARIANT_TYPE_BOOLEAN: u8 = 1;
+const VARIANT_TYPE_SBYTE: u8 = 2;
+const VARIANT_TYPE_BYTE: u8 = 3;
 const VARIANT_TYPE_INT16: u8 = 4;
 const VARIANT_TYPE_UINT16: u8 = 5;
 const VARIANT_TYPE_INT32: u8 = 6;
 const VARIANT_TYPE_UINT32: u8 = 7;
 const VARIANT_TYPE_INT64: u8 = 8;
+const VARIANT_TYPE_UINT64: u8 = 9;
 const VARIANT_TYPE_FLOAT: u8 = 10;
 const VARIANT_TYPE_DOUBLE: u8 = 11;
 const VARIANT_TYPE_STRING: u8 = 12;
+const VARIANT_TYPE_NODE_ID: u8 = 17;
 const VARIANT_TYPE_MASK: u8 = 0x3F;
 
 const STATUS_SEVERITY_MASK: u32 = 0xC000_0000;
@@ -117,6 +121,15 @@ impl<'a> ByteCursor<'a> {
     pub fn read_u8(&mut self) -> Result<u8, GateError> {
         let [byte] = self.take_array::<1>()?;
         Ok(byte)
+    }
+
+    /// Reads a signed 8-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if the cursor is truncated.
+    pub fn read_i8(&mut self) -> Result<i8, GateError> {
+        Ok(i8::from_le_bytes(self.take_array::<1>()?))
     }
 
     /// Reads an OPC-UA boolean byte (`0` is `false`, any non-zero value is `true`).
@@ -448,14 +461,18 @@ impl<'a> ByteCursor<'a> {
         }
         match encoding {
             VARIANT_TYPE_BOOLEAN => Ok(Variant::Boolean(self.read_bool()?)),
+            VARIANT_TYPE_SBYTE => Ok(Variant::SByte(self.read_i8()?)),
+            VARIANT_TYPE_BYTE => Ok(Variant::Byte(self.read_u8()?)),
             VARIANT_TYPE_INT16 => Ok(Variant::Int16(self.read_i16()?)),
             VARIANT_TYPE_UINT16 => Ok(Variant::UInt16(self.read_u16()?)),
             VARIANT_TYPE_INT32 => Ok(Variant::Int32(self.read_i32()?)),
             VARIANT_TYPE_UINT32 => Ok(Variant::UInt32(self.read_u32()?)),
             VARIANT_TYPE_INT64 => Ok(Variant::Int64(self.read_i64()?)),
+            VARIANT_TYPE_UINT64 => Ok(Variant::UInt64(self.read_u64()?)),
             VARIANT_TYPE_FLOAT => Ok(Variant::Float(self.read_f32()?)),
             VARIANT_TYPE_DOUBLE => Ok(Variant::Double(self.read_f64()?)),
             VARIANT_TYPE_STRING => Ok(Variant::String(self.read_ua_string(MAX_STRING_BYTES)?)),
+            VARIANT_TYPE_NODE_ID => Ok(Variant::NodeId(self.read_node_id()?)),
             other => Err(codec_err(format!(
                 "unsupported OPC-UA Variant type ID {other}"
             ))),
@@ -569,6 +586,11 @@ impl ByteWriter {
     /// Appends an unsigned 8-bit integer.
     pub fn write_u8(&mut self, value: u8) {
         self.buf.push(value);
+    }
+
+    /// Appends a signed 8-bit integer.
+    pub fn write_i8(&mut self, value: i8) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
     /// Appends an OPC-UA boolean byte (`0` or `1`).
@@ -770,14 +792,18 @@ impl ByteWriter {
         self.write_u8(variant.type_id());
         match variant {
             Variant::Boolean(v) => self.write_bool(*v),
+            Variant::SByte(v) => self.write_i8(*v),
+            Variant::Byte(v) => self.write_u8(*v),
             Variant::Int16(v) => self.write_i16(*v),
             Variant::UInt16(v) => self.write_u16(*v),
             Variant::Int32(v) => self.write_i32(*v),
             Variant::UInt32(v) => self.write_u32(*v),
             Variant::Int64(v) => self.write_i64(*v),
+            Variant::UInt64(v) => self.write_u64(*v),
             Variant::Float(v) => self.write_f32(*v),
             Variant::Double(v) => self.write_f64(*v),
             Variant::String(v) => self.write_ua_string(v.as_deref())?,
+            Variant::NodeId(node_id) => self.write_node_id(node_id)?,
         }
         Ok(())
     }
@@ -1250,6 +1276,9 @@ impl StatusCode {
     /// Status code indicating an unknown `NodeId` (`0x8034_0000`).
     pub const BAD_NODE_ID_UNKNOWN: Self = Self(0x8034_0000);
 
+    /// Status code indicating a value data type mismatch (`0x8074_0000`).
+    pub const BAD_TYPE_MISMATCH: Self = Self(0x8074_0000);
+
     /// Returns `true` when both severity bits (`0xC000_0000`) are zero.
     #[must_use]
     pub const fn is_good(self) -> bool {
@@ -1263,11 +1292,158 @@ impl fmt::Display for StatusCode {
     }
 }
 
-/// Supported scalar OPC-UA variant values.
+/// Built-in OPC-UA scalar data types supported for target-width reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OpcuaScalarType {
+    /// Boolean value (`ns=0;i=1`).
+    Boolean,
+    /// Signed 8-bit integer (`ns=0;i=2`).
+    SByte,
+    /// Unsigned 8-bit integer (`ns=0;i=3`).
+    Byte,
+    /// Signed 16-bit integer (`ns=0;i=4`).
+    Int16,
+    /// Unsigned 16-bit integer (`ns=0;i=5`).
+    UInt16,
+    /// Signed 32-bit integer (`ns=0;i=6`).
+    Int32,
+    /// Unsigned 32-bit integer (`ns=0;i=7`).
+    UInt32,
+    /// Signed 64-bit integer (`ns=0;i=8`).
+    Int64,
+    /// Unsigned 64-bit integer (`ns=0;i=9`).
+    UInt64,
+    /// IEEE-754 32-bit floating-point value (`ns=0;i=10`).
+    Float,
+    /// IEEE-754 64-bit floating-point value (`ns=0;i=11`).
+    Double,
+    /// UTF-8 string value (`ns=0;i=12`).
+    String,
+}
+
+impl OpcuaScalarType {
+    /// Resolves a built-in scalar type from an OPC-UA `DataType` attribute `NodeId`.
+    ///
+    /// Only concrete namespace-0 built-in scalar types `1..=12` are permitted;
+    /// custom or abstract `DataType` nodes fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for non-`ns=0` or unsupported `NodeId`s.
+    pub fn from_data_type_node_id(node_id: &UaNodeId) -> Result<Self, GateError> {
+        let UaNodeId::Numeric {
+            namespace: 0,
+            identifier,
+        } = node_id
+        else {
+            return Err(codec_err(format!(
+                "unsupported OPC-UA target DataType NodeId `{node_id}`"
+            )));
+        };
+        match *identifier {
+            1 => Ok(Self::Boolean),
+            2 => Ok(Self::SByte),
+            3 => Ok(Self::Byte),
+            4 => Ok(Self::Int16),
+            5 => Ok(Self::UInt16),
+            6 => Ok(Self::Int32),
+            7 => Ok(Self::UInt32),
+            8 => Ok(Self::Int64),
+            9 => Ok(Self::UInt64),
+            10 => Ok(Self::Float),
+            11 => Ok(Self::Double),
+            12 => Ok(Self::String),
+            _ => Err(codec_err(format!(
+                "unsupported OPC-UA target DataType NodeId `{node_id}`"
+            ))),
+        }
+    }
+
+    /// Returns the standard namespace-0 `DataType` `NodeId` for this scalar type.
+    #[must_use]
+    pub const fn to_data_type_node_id(self) -> UaNodeId {
+        match self {
+            Self::Boolean => UaNodeId::numeric(0, 1),
+            Self::SByte => UaNodeId::numeric(0, 2),
+            Self::Byte => UaNodeId::numeric(0, 3),
+            Self::Int16 => UaNodeId::numeric(0, 4),
+            Self::UInt16 => UaNodeId::numeric(0, 5),
+            Self::Int32 => UaNodeId::numeric(0, 6),
+            Self::UInt32 => UaNodeId::numeric(0, 7),
+            Self::Int64 => UaNodeId::numeric(0, 8),
+            Self::UInt64 => UaNodeId::numeric(0, 9),
+            Self::Float => UaNodeId::numeric(0, 10),
+            Self::Double => UaNodeId::numeric(0, 11),
+            Self::String => UaNodeId::numeric(0, 12),
+        }
+    }
+
+    /// Returns the OPC-UA binary `Variant` built-in type ID (`1..=12`).
+    #[must_use]
+    pub const fn type_id(self) -> u8 {
+        match self {
+            Self::Boolean => VARIANT_TYPE_BOOLEAN,
+            Self::SByte => VARIANT_TYPE_SBYTE,
+            Self::Byte => VARIANT_TYPE_BYTE,
+            Self::Int16 => VARIANT_TYPE_INT16,
+            Self::UInt16 => VARIANT_TYPE_UINT16,
+            Self::Int32 => VARIANT_TYPE_INT32,
+            Self::UInt32 => VARIANT_TYPE_UINT32,
+            Self::Int64 => VARIANT_TYPE_INT64,
+            Self::UInt64 => VARIANT_TYPE_UINT64,
+            Self::Float => VARIANT_TYPE_FLOAT,
+            Self::Double => VARIANT_TYPE_DOUBLE,
+            Self::String => VARIANT_TYPE_STRING,
+        }
+    }
+
+    /// Returns the canonical domain [`DataType`] associated with this OPC-UA scalar type.
+    #[must_use]
+    pub const fn expected_data_type(self) -> DataType {
+        match self {
+            Self::Boolean => DataType::Bool,
+            Self::SByte
+            | Self::Byte
+            | Self::Int16
+            | Self::UInt16
+            | Self::Int32
+            | Self::UInt32
+            | Self::Int64
+            | Self::UInt64 => DataType::Int64,
+            Self::Float | Self::Double => DataType::Float64,
+            Self::String => DataType::String,
+        }
+    }
+
+    /// Returns the canonical OPC-UA type name for error diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Boolean => "Boolean",
+            Self::SByte => "SByte",
+            Self::Byte => "Byte",
+            Self::Int16 => "Int16",
+            Self::UInt16 => "UInt16",
+            Self::Int32 => "Int32",
+            Self::UInt32 => "UInt32",
+            Self::Int64 => "Int64",
+            Self::UInt64 => "UInt64",
+            Self::Float => "Float",
+            Self::Double => "Double",
+            Self::String => "String",
+        }
+    }
+}
+
+/// Supported OPC-UA variant values.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Variant {
     /// Boolean value (type ID 1).
     Boolean(bool),
+    /// Signed 8-bit integer (type ID 2).
+    SByte(i8),
+    /// Unsigned 8-bit integer (type ID 3).
+    Byte(u8),
     /// Signed 16-bit integer (type ID 4).
     Int16(i16),
     /// Unsigned 16-bit integer (type ID 5).
@@ -1278,12 +1454,16 @@ pub enum Variant {
     UInt32(u32),
     /// Signed 64-bit integer (type ID 8).
     Int64(i64),
+    /// Unsigned 64-bit integer (type ID 9).
+    UInt64(u64),
     /// IEEE-754 32-bit floating-point value (type ID 10).
     Float(f32),
     /// IEEE-754 64-bit floating-point value (type ID 11).
     Double(f64),
     /// Optional UTF-8 string value (type ID 12).
     String(Option<String>),
+    /// OPC-UA `NodeId` value (type ID 17), used when reading `AttributeId::DataType`.
+    NodeId(UaNodeId),
 }
 
 impl Variant {
@@ -1292,39 +1472,71 @@ impl Variant {
     pub const fn type_id(&self) -> u8 {
         match self {
             Self::Boolean(_) => VARIANT_TYPE_BOOLEAN,
+            Self::SByte(_) => VARIANT_TYPE_SBYTE,
+            Self::Byte(_) => VARIANT_TYPE_BYTE,
             Self::Int16(_) => VARIANT_TYPE_INT16,
             Self::UInt16(_) => VARIANT_TYPE_UINT16,
             Self::Int32(_) => VARIANT_TYPE_INT32,
             Self::UInt32(_) => VARIANT_TYPE_UINT32,
             Self::Int64(_) => VARIANT_TYPE_INT64,
+            Self::UInt64(_) => VARIANT_TYPE_UINT64,
             Self::Float(_) => VARIANT_TYPE_FLOAT,
             Self::Double(_) => VARIANT_TYPE_DOUBLE,
             Self::String(_) => VARIANT_TYPE_STRING,
+            Self::NodeId(_) => VARIANT_TYPE_NODE_ID,
         }
     }
 
-    /// Converts this OPC-UA variant into a domain [`TagValue`], checking float finiteness.
+    /// Returns the scalar [`OpcuaScalarType`] for scalar variants, or `None` for `NodeId`.
+    #[must_use]
+    pub const fn scalar_type(&self) -> Option<OpcuaScalarType> {
+        match self {
+            Self::Boolean(_) => Some(OpcuaScalarType::Boolean),
+            Self::SByte(_) => Some(OpcuaScalarType::SByte),
+            Self::Byte(_) => Some(OpcuaScalarType::Byte),
+            Self::Int16(_) => Some(OpcuaScalarType::Int16),
+            Self::UInt16(_) => Some(OpcuaScalarType::UInt16),
+            Self::Int32(_) => Some(OpcuaScalarType::Int32),
+            Self::UInt32(_) => Some(OpcuaScalarType::UInt32),
+            Self::Int64(_) => Some(OpcuaScalarType::Int64),
+            Self::UInt64(_) => Some(OpcuaScalarType::UInt64),
+            Self::Float(_) => Some(OpcuaScalarType::Float),
+            Self::Double(_) => Some(OpcuaScalarType::Double),
+            Self::String(_) => Some(OpcuaScalarType::String),
+            Self::NodeId(_) => None,
+        }
+    }
+
+    /// Converts this OPC-UA variant into a domain [`TagValue`], checking float
+    /// finiteness and `UInt64 <= i64::MAX`.
     ///
     /// # Errors
     ///
     /// Returns [`GateError::NonFiniteFloat`] for `NaN`/infinite floats, or
-    /// [`GateError::ConnectorError`] for a null string variant.
+    /// [`GateError::ConnectorError`] for `UInt64 > i64::MAX`, a null string
+    /// variant, or a non-scalar `NodeId` variant.
     pub fn to_tag_value(&self) -> Result<TagValue, GateError> {
         match self {
             Self::Boolean(v) => Ok(TagValue::Bool(*v)),
+            Self::SByte(v) => Ok(TagValue::Int64(i64::from(*v))),
+            Self::Byte(v) => Ok(TagValue::Int64(i64::from(*v))),
             Self::Int16(v) => Ok(TagValue::Int64(i64::from(*v))),
             Self::UInt16(v) => Ok(TagValue::Int64(i64::from(*v))),
             Self::Int32(v) => Ok(TagValue::Int64(i64::from(*v))),
             Self::UInt32(v) => Ok(TagValue::Int64(i64::from(*v))),
             Self::Int64(v) => Ok(TagValue::Int64(*v)),
+            Self::UInt64(v) => i64::try_from(*v)
+                .map(TagValue::Int64)
+                .map_err(|_err| codec_err(format!("OPC-UA UInt64 value {v} exceeds i64::MAX"))),
             Self::Float(v) => TagValue::float64(f64::from(*v)),
             Self::Double(v) => TagValue::float64(*v),
             Self::String(Some(text)) => Ok(TagValue::String(text.clone())),
             Self::String(None) => Err(codec_err("OPC-UA string variant is null")),
+            Self::NodeId(_) => Err(codec_err("OPC-UA NodeId variant is not a scalar tag value")),
         }
     }
 
-    /// Converts a domain [`TagValue`] into the matching OPC-UA [`Variant`].
+    /// Converts a domain [`TagValue`] into the matching wide OPC-UA [`Variant`].
     #[must_use]
     pub fn from_tag_value(value: &TagValue) -> Self {
         match value {
@@ -1334,6 +1546,82 @@ impl Variant {
             TagValue::String(text) => Self::String(Some(text.clone())),
         }
     }
+
+    /// Converts a domain [`TagValue`] into the requested target OPC-UA [`Variant`] width.
+    ///
+    /// Integer narrowing and IEEE-754 `f64 -> f32` conversions fail closed on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::TypeMismatch`] when `value.data_type()` does not match
+    /// `target.expected_data_type()`, or [`GateError::ConnectorError`] when `value`
+    /// is out of range for `target`.
+    pub fn from_tag_value_for_type(
+        value: &TagValue,
+        target: OpcuaScalarType,
+    ) -> Result<Self, GateError> {
+        match (target, value) {
+            (OpcuaScalarType::Boolean, TagValue::Bool(v)) => Ok(Self::Boolean(*v)),
+            (OpcuaScalarType::SByte, TagValue::Int64(num)) => i8::try_from(*num)
+                .map(Self::SByte)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::Byte, TagValue::Int64(num)) => u8::try_from(*num)
+                .map(Self::Byte)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::Int16, TagValue::Int64(num)) => i16::try_from(*num)
+                .map(Self::Int16)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::UInt16, TagValue::Int64(num)) => u16::try_from(*num)
+                .map(Self::UInt16)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::Int32, TagValue::Int64(num)) => i32::try_from(*num)
+                .map(Self::Int32)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::UInt32, TagValue::Int64(num)) => u32::try_from(*num)
+                .map(Self::UInt32)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::Int64, TagValue::Int64(num)) => Ok(Self::Int64(*num)),
+            (OpcuaScalarType::UInt64, TagValue::Int64(num)) => u64::try_from(*num)
+                .map(Self::UInt64)
+                .map_err(|err| opcua_int_range_err(target, *num, err)),
+            (OpcuaScalarType::Float, TagValue::Float64(num)) => {
+                f64_to_finite_f32(num.value()).map(Self::Float)
+            }
+            (OpcuaScalarType::Double, TagValue::Float64(num)) => Ok(Self::Double(num.value())),
+            (OpcuaScalarType::String, TagValue::String(text)) => {
+                Ok(Self::String(Some(text.clone())))
+            }
+            (
+                OpcuaScalarType::Boolean
+                | OpcuaScalarType::SByte
+                | OpcuaScalarType::Byte
+                | OpcuaScalarType::Int16
+                | OpcuaScalarType::UInt16
+                | OpcuaScalarType::Int32
+                | OpcuaScalarType::UInt32
+                | OpcuaScalarType::Int64
+                | OpcuaScalarType::UInt64
+                | OpcuaScalarType::Float
+                | OpcuaScalarType::Double
+                | OpcuaScalarType::String,
+                TagValue::Bool(_) | TagValue::Int64(_) | TagValue::Float64(_) | TagValue::String(_),
+            ) => Err(GateError::TypeMismatch {
+                expected: target.expected_data_type().as_str(),
+                actual: value.data_type().as_str(),
+            }),
+        }
+    }
+}
+
+fn opcua_int_range_err(
+    target: OpcuaScalarType,
+    value: i64,
+    err: std::num::TryFromIntError,
+) -> GateError {
+    codec_err(format!(
+        "integer value {value} is out of range for OPC-UA {}: {err}",
+        target.as_str()
+    ))
 }
 
 /// OPC-UA data value carrying optional variant, status code, and timestamps.
@@ -1384,8 +1672,8 @@ impl DataValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_STRING_BYTES, QualifiedName,
-        StatusCode, UaNodeId, Variant,
+        ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_STRING_BYTES, OpcuaScalarType,
+        QualifiedName, StatusCode, UaNodeId, Variant,
     };
     use ot_mcp_gate_core::domain::error::GateError;
     use ot_mcp_gate_core::domain::tag::TagValue;
@@ -1889,6 +2177,188 @@ mod tests {
         assert!(matches!(
             UaNodeId::parse("ns=;i=1"),
             Err(GateError::ConnectorError { reason }) if reason.contains("has invalid namespace")
+        ));
+    }
+
+    #[test]
+    fn extended_variants_sbyte_byte_uint64_node_id_and_scalar_metadata() {
+        let cases = [
+            (Variant::SByte(-128), TagValue::Int64(-128)),
+            (Variant::SByte(127), TagValue::Int64(127)),
+            (Variant::Byte(0), TagValue::Int64(0)),
+            (Variant::Byte(255), TagValue::Int64(255)),
+            (Variant::UInt64(0), TagValue::Int64(0)),
+            (
+                Variant::UInt64(u64::try_from(i64::MAX).unwrap()),
+                TagValue::Int64(i64::MAX),
+            ),
+        ];
+        for (variant, expected) in cases {
+            assert_eq!(variant.to_tag_value().unwrap(), expected);
+            let mut w = ByteWriter::new();
+            w.write_variant(&variant).unwrap();
+            let mut c = ByteCursor::new(w.as_slice());
+            assert_eq!(c.read_variant().unwrap(), variant);
+            assert_eq!(c.remaining(), 0);
+        }
+
+        let over_u64 = u64::try_from(i64::MAX).unwrap().saturating_add(1);
+        for too_large in [over_u64, u64::MAX] {
+            let err = Variant::UInt64(too_large).to_tag_value().unwrap_err();
+            assert!(err.to_string().contains("exceeds i64::MAX"));
+        }
+
+        let node_var = Variant::NodeId(UaNodeId::parse("ns=2;s=Tag").unwrap());
+        assert_eq!(node_var.scalar_type(), None);
+        drop(node_var.to_tag_value().unwrap_err());
+        let mut nw = ByteWriter::new();
+        nw.write_variant(&node_var).unwrap();
+        let mut nc = ByteCursor::new(nw.as_slice());
+        assert_eq!(nc.read_variant().unwrap(), node_var);
+
+        let expected_names = [
+            "Boolean", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+            "Float", "Double", "String",
+        ];
+        for (idx, expected_name) in expected_names.iter().enumerate() {
+            let id = u32::try_from(idx.saturating_add(1)).unwrap();
+            let dt = OpcuaScalarType::from_data_type_node_id(&UaNodeId::numeric(0, id)).unwrap();
+            assert_eq!(dt.to_data_type_node_id(), UaNodeId::numeric(0, id));
+            assert_eq!(u32::from(dt.type_id()), id);
+            assert_eq!(dt.as_str(), *expected_name);
+        }
+        for bad_dt in [
+            UaNodeId::numeric(0, 0),
+            UaNodeId::numeric(0, 13),
+            UaNodeId::numeric(0, 26),
+            UaNodeId::numeric(1, 6),
+            UaNodeId::parse("ns=0;s=Custom").unwrap(),
+        ] {
+            drop(OpcuaScalarType::from_data_type_node_id(&bad_dt).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn target_width_conversion_roundtrips_all_12_types_and_rejects_overflow() {
+        let valid_cases = [
+            (
+                OpcuaScalarType::Boolean,
+                TagValue::Bool(true),
+                Variant::Boolean(true),
+            ),
+            (
+                OpcuaScalarType::SByte,
+                TagValue::Int64(-128),
+                Variant::SByte(-128),
+            ),
+            (
+                OpcuaScalarType::SByte,
+                TagValue::Int64(127),
+                Variant::SByte(127),
+            ),
+            (OpcuaScalarType::Byte, TagValue::Int64(0), Variant::Byte(0)),
+            (
+                OpcuaScalarType::Byte,
+                TagValue::Int64(255),
+                Variant::Byte(255),
+            ),
+            (
+                OpcuaScalarType::Int16,
+                TagValue::Int64(i64::from(i16::MIN)),
+                Variant::Int16(i16::MIN),
+            ),
+            (
+                OpcuaScalarType::UInt16,
+                TagValue::Int64(i64::from(u16::MAX)),
+                Variant::UInt16(u16::MAX),
+            ),
+            (
+                OpcuaScalarType::Int32,
+                TagValue::Int64(i64::from(i32::MIN)),
+                Variant::Int32(i32::MIN),
+            ),
+            (
+                OpcuaScalarType::UInt32,
+                TagValue::Int64(i64::from(u32::MAX)),
+                Variant::UInt32(u32::MAX),
+            ),
+            (
+                OpcuaScalarType::Int64,
+                TagValue::Int64(i64::MAX),
+                Variant::Int64(i64::MAX),
+            ),
+            (
+                OpcuaScalarType::UInt64,
+                TagValue::Int64(i64::MAX),
+                Variant::UInt64(u64::try_from(i64::MAX).unwrap()),
+            ),
+            (
+                OpcuaScalarType::Float,
+                TagValue::float64(2.5).unwrap(),
+                Variant::Float(2.5),
+            ),
+            (
+                OpcuaScalarType::Double,
+                TagValue::float64(2.5).unwrap(),
+                Variant::Double(2.5),
+            ),
+            (
+                OpcuaScalarType::String,
+                TagValue::String("ok".to_owned()),
+                Variant::String(Some("ok".to_owned())),
+            ),
+        ];
+        for (scalar, tag_val, expected_var) in valid_cases {
+            let built = Variant::from_tag_value_for_type(&tag_val, scalar).unwrap();
+            assert_eq!(built, expected_var);
+            assert_eq!(built.scalar_type(), Some(scalar));
+            assert_eq!(built.to_tag_value().unwrap(), tag_val);
+        }
+    }
+
+    #[test]
+    fn target_width_conversion_rejects_overflow_and_type_mismatches() {
+        for (scalar, oob_val) in [
+            (OpcuaScalarType::SByte, TagValue::Int64(-129)),
+            (OpcuaScalarType::SByte, TagValue::Int64(128)),
+            (OpcuaScalarType::Byte, TagValue::Int64(-1)),
+            (OpcuaScalarType::Byte, TagValue::Int64(256)),
+            (
+                OpcuaScalarType::Int16,
+                TagValue::Int64(i64::from(i16::MAX).saturating_add(1)),
+            ),
+            (OpcuaScalarType::UInt16, TagValue::Int64(-1)),
+            (
+                OpcuaScalarType::Int32,
+                TagValue::Int64(i64::from(i32::MIN).saturating_sub(1)),
+            ),
+            (
+                OpcuaScalarType::UInt32,
+                TagValue::Int64(i64::from(u32::MAX).saturating_add(1)),
+            ),
+            (OpcuaScalarType::UInt64, TagValue::Int64(-1)),
+            (
+                OpcuaScalarType::Float,
+                TagValue::float64(f64::from(f32::MAX) * 2.0).unwrap(),
+            ),
+        ] {
+            let err = Variant::from_tag_value_for_type(&oob_val, scalar).unwrap_err();
+            assert!(matches!(err, GateError::ConnectorError { .. }));
+        }
+
+        assert!(matches!(
+            Variant::from_tag_value_for_type(&TagValue::Bool(true), OpcuaScalarType::Int32),
+            Err(GateError::TypeMismatch {
+                expected: "int64",
+                actual: "bool"
+            })
+        ));
+        assert!(matches!(
+            Variant::from_tag_value_for_type(&TagValue::Int64(1), OpcuaScalarType::Float),
+            Err(GateError::TypeMismatch {
+                expected: "float64",
+                actual: "int64"
+            })
         ));
     }
 }

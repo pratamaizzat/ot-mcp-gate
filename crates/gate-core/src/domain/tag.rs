@@ -109,6 +109,96 @@ impl FiniteF64 {
     pub const fn value(self) -> f64 {
         self.0
     }
+
+    /// Rounds this finite `f64` into the nearest finite `f32` (ties to even).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] when the value overflows IEEE-754 `f32` range.
+    pub fn to_finite_f32(self) -> Result<f32, GateError> {
+        f64_to_finite_f32(self.0)
+    }
+}
+
+/// Converts an `f64` to the nearest finite IEEE-754 `f32` (ties to even),
+/// preserving `-0.0`.
+///
+/// # Errors
+///
+/// Returns [`GateError::NonFiniteFloat`] if `value` is `NaN` or infinite, or
+/// [`GateError::ConnectorError`] if `value` overflows finite `f32` bounds.
+pub fn f64_to_finite_f32(value: f64) -> Result<f32, GateError> {
+    if !value.is_finite() {
+        return Err(GateError::NonFiniteFloat);
+    }
+    let bits = value.to_bits();
+    let sign_f32 = if (bits >> 63) != 0 {
+        1_u32 << 31
+    } else {
+        0_u32
+    };
+    let exp64 = (bits >> 52) & 0x7FF;
+    let frac64 = bits & 0x000F_FFFF_FFFF_FFFF;
+
+    if exp64 >= 1151 {
+        return Err(GateError::ConnectorError {
+            reason: format!("float value {value} overflows IEEE-754 f32 range"),
+        });
+    }
+    if exp64 >= 897 {
+        return round_normal_f32(value, sign_f32, exp64, frac64);
+    }
+    round_subnormal_f32(sign_f32, exp64, frac64)
+}
+
+fn round_normal_f32(value: f64, sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, GateError> {
+    let exp32 = exp64.saturating_sub(896);
+    let mant_hi = frac64 >> 29;
+    let rem = frac64 & 0x1FFF_FFFF;
+    let half = 0x1000_0000_u64;
+    let round_up = rem > half || (rem == half && (mant_hi & 1) == 1);
+    let rounded_mant = mant_hi.saturating_add(u64::from(round_up));
+
+    let (final_exp, final_frac) = if rounded_mant == 0x0080_0000 {
+        (exp32.saturating_add(1), 0_u64)
+    } else {
+        (exp32, rounded_mant)
+    };
+    if final_exp >= 255 {
+        return Err(GateError::ConnectorError {
+            reason: format!("float value {value} overflows IEEE-754 f32 range"),
+        });
+    }
+    let exp_u32 = u32::try_from(final_exp).map_err(|err| GateError::ConnectorError {
+        reason: format!("f32 exponent conversion overflow: {err}"),
+    })?;
+    let frac_u32 = u32::try_from(final_frac).map_err(|err| GateError::ConnectorError {
+        reason: format!("f32 mantissa conversion overflow: {err}"),
+    })?;
+    Ok(f32::from_bits(
+        sign_f32.wrapping_add(exp_u32 << 23).wrapping_add(frac_u32),
+    ))
+}
+
+fn round_subnormal_f32(sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, GateError> {
+    if exp64 < 873 {
+        return Ok(f32::from_bits(sign_f32));
+    }
+    let sig = (1_u64 << 52).wrapping_add(frac64);
+    let shift = 926_u64.saturating_sub(exp64);
+    let shift_u32 = u32::try_from(shift).map_err(|err| GateError::ConnectorError {
+        reason: format!("f32 subnormal shift conversion overflow: {err}"),
+    })?;
+    let mant_hi = sig >> shift_u32;
+    let mask = (1_u64 << shift_u32).saturating_sub(1);
+    let rem = sig & mask;
+    let half = 1_u64 << shift_u32.saturating_sub(1);
+    let round_up = rem > half || (rem == half && (mant_hi & 1) == 1);
+    let rounded_mant = mant_hi.saturating_add(u64::from(round_up));
+    let mant_u32 = u32::try_from(rounded_mant).map_err(|err| GateError::ConnectorError {
+        reason: format!("f32 subnormal mantissa conversion overflow: {err}"),
+    })?;
+    Ok(f32::from_bits(sign_f32.wrapping_add(mant_u32)))
 }
 
 impl PartialEq for FiniteF64 {
@@ -452,7 +542,9 @@ fn cmp_u64_abs_f64(abs_n: u64, exp: i64, frac: u64) -> Ordering {
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{DataType, FiniteF64, TagName, TagValue, ValueBounds, cmp_i64_f64};
+    use super::{
+        DataType, FiniteF64, TagName, TagValue, ValueBounds, cmp_i64_f64, f64_to_finite_f32,
+    };
     use crate::domain::error::GateError;
 
     #[test]
@@ -747,5 +839,92 @@ mod tests {
                 actual: "bool",
             })
         ));
+    }
+
+    #[test]
+    fn f64_to_finite_f32_narrowing_and_rounding() {
+        for expected in [
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            12.5_f32,
+            -42.25_f32,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+        ] {
+            let actual = f64_to_finite_f32(f64::from(expected)).unwrap();
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+
+        let one_bits = 1.0_f64.to_bits();
+        let exact_tie_even = f64::from_bits(one_bits.wrapping_add(0x1000_0000));
+        assert_eq!(
+            f64_to_finite_f32(exact_tie_even).unwrap().to_bits(),
+            1.0_f32.to_bits()
+        );
+        let one_odd_bits = 1.0_f64.to_bits().wrapping_add(0x2000_0000);
+        let exact_tie_odd = f64::from_bits(one_odd_bits.wrapping_add(0x1000_0000));
+        assert_eq!(
+            f64_to_finite_f32(exact_tie_odd).unwrap().to_bits(),
+            1.0_f32.to_bits().wrapping_add(2)
+        );
+        let above_half_even = f64::from_bits(one_bits.wrapping_add(0x1000_0001));
+        assert_eq!(
+            f64_to_finite_f32(above_half_even).unwrap().to_bits(),
+            1.0_f32.to_bits().wrapping_add(1)
+        );
+
+        let just_below_overflow = f64::from_bits(0x47EF_FFFF_EFFF_FFFF);
+        assert_eq!(
+            f64_to_finite_f32(just_below_overflow).unwrap().to_bits(),
+            f32::MAX.to_bits()
+        );
+        assert!(matches!(
+            f64_to_finite_f32(f64::from_bits(0x47EF_FFFF_F000_0000)),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(matches!(
+            f64_to_finite_f32(f64::from(f32::MAX) * 2.0),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert_eq!(f64_to_finite_f32(f64::NAN), Err(GateError::NonFiniteFloat));
+        assert_eq!(
+            f64_to_finite_f32(f64::INFINITY),
+            Err(GateError::NonFiniteFloat)
+        );
+        assert_eq!(
+            f64_to_finite_f32(f64::NEG_INFINITY),
+            Err(GateError::NonFiniteFloat)
+        );
+
+        assert_eq!(
+            f64_to_finite_f32(f64::from_bits(0x3690_0000_0000_0000))
+                .unwrap()
+                .to_bits(),
+            0
+        );
+        assert_eq!(
+            f64_to_finite_f32(f64::from_bits(0x3690_0000_0000_0001))
+                .unwrap()
+                .to_bits(),
+            1
+        );
+        assert_eq!(
+            f64_to_finite_f32(f64::from_bits(0x380F_FFFF_E000_0000))
+                .unwrap()
+                .to_bits(),
+            f32::MIN_POSITIVE.to_bits()
+        );
+        assert_eq!(
+            f64_to_finite_f32(1e-50).unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            f64_to_finite_f32(-1e-50).unwrap().to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(FiniteF64::new(3.5).unwrap().to_finite_f32().unwrap(), 3.5);
     }
 }
