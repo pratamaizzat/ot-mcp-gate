@@ -58,6 +58,7 @@ const SESSION_NAME: &str = "ot-mcp-gate";
 const MIN_RENEW_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SEQ_FORWARD_WINDOW: u32 = 0x8000_0000;
 const MAX_CACHED_NODE_TYPES: usize = 4096;
+const CLOSE_BEST_EFFORT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// OPC-UA session authentication mode.
 #[derive(Clone, PartialEq, Eq)]
@@ -1070,27 +1071,30 @@ impl OpcuaSession {
     }
 
     async fn close_best_effort(&mut self) {
-        let req_header = RequestHeader::new(self.auth_token.clone(), 5, self.timeout_ms);
-        if let Ok(payload) = encode_close_session_request(&req_header, true)
-            && self
-                .send_symmetric_message(MessageType::Msg, NODE_CLOSE_SESSION_REQUEST, &payload)
-                .await
-                .is_ok()
-        {
-            let _close_ack = read_frame(&mut self.stream).await;
-        }
-        let clo_header = RequestHeader::new(UaNodeId::numeric(0, 0), 6, self.timeout_ms);
-        let mut writer = ByteWriter::with_capacity(32);
-        if clo_header.encode(&mut writer).is_ok() {
-            let _sent = self
-                .send_symmetric_message(
-                    MessageType::Clo,
-                    NODE_CLOSE_SECURE_CHANNEL_REQUEST,
-                    writer.as_slice(),
-                )
-                .await;
-        }
-        let _shutdown = self.stream.shutdown().await;
+        let _timed = tokio::time::timeout(CLOSE_BEST_EFFORT_TIMEOUT, async {
+            let req_header = RequestHeader::new(self.auth_token.clone(), 5, self.timeout_ms);
+            if let Ok(payload) = encode_close_session_request(&req_header, true)
+                && self
+                    .send_symmetric_message(MessageType::Msg, NODE_CLOSE_SESSION_REQUEST, &payload)
+                    .await
+                    .is_ok()
+            {
+                let _close_ack = read_frame(&mut self.stream).await;
+            }
+            let clo_header = RequestHeader::new(UaNodeId::numeric(0, 0), 6, self.timeout_ms);
+            let mut writer = ByteWriter::with_capacity(32);
+            if clo_header.encode(&mut writer).is_ok() {
+                let _sent = self
+                    .send_symmetric_message(
+                        MessageType::Clo,
+                        NODE_CLOSE_SECURE_CHANNEL_REQUEST,
+                        writer.as_slice(),
+                    )
+                    .await;
+            }
+            let _shutdown = self.stream.shutdown().await;
+        })
+        .await;
     }
 }
 
@@ -3392,5 +3396,41 @@ mod tests {
         assert!(!super::is_session_level_healthy_error(&super::codec_err(
             "unexpected TCP EOF"
         )));
+    }
+
+    #[tokio::test]
+    async fn shutdown_times_out_promptly_against_stalled_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let session = super::OpcuaSession {
+            stream: client_stream,
+            channel_id: 1,
+            token_id: 1,
+            auth_token: super::UaNodeId::numeric(0, 1),
+            next_seq: 1,
+            next_req_id: 1,
+            last_server_seq: None,
+            timeout_ms: 10_000,
+            security_policy: super::OpcuaSecurityPolicy::None,
+            security_mode: super::OpcuaSecurityMode::None,
+            pki: None,
+            active_keys: None,
+            token_renew_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            node_types: std::collections::BTreeMap::new(),
+        };
+        let connector = super::OpcuaConnector::default();
+        let slot = connector.session_slot("opc.tcp://127.0.0.1:4840").await;
+        *slot.lock().await = Some(session);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), connector.shutdown())
+            .await
+            .expect("OPC-UA shutdown should bound stalled close_best_effort");
+        server_task.abort();
     }
 }

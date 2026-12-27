@@ -24,7 +24,9 @@ mod tests {
     use ot_mcp_gate_inbound::mcp::protocol::{
         DEFAULT_CLIENT_ID, ERR_PARSE_ERROR, MCP_PROTOCOL_VERSION,
     };
-    use ot_mcp_gate_inbound::mcp::{McpError, McpHttpConfig, bind_and_serve_http};
+    use ot_mcp_gate_inbound::mcp::{
+        McpError, McpHttpConfig, bind_and_serve_http, build_mcp_router_with_shutdown,
+    };
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -473,5 +475,59 @@ mod tests {
         let bind_err = bind_and_serve_http(&bind_conflict, gate).await.unwrap_err();
         assert!(matches!(bind_err, McpError::BindFailed { .. }));
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn mcp_sse_closes_and_server_exits_promptly_on_shutdown() {
+        let gate: Arc<dyn GateInbound> = Arc::new(SpyGate::new());
+        let cfg = McpHttpConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            auth_token: None,
+            server_version: "0.2.0".to_owned(),
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let router = build_mcp_router_with_shutdown(&cfg, gate, shutdown_rx.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut stop_rx = shutdown_rx;
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    if stop_rx.wait_for(|stopped| *stopped).await.is_err() {}
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0_u8; 512];
+        let n = client.read(&mut buf).await.unwrap();
+        let header = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            header.starts_with("HTTP/1.1 200 OK"),
+            "unexpected: {header}"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(500), server)
+            .await
+            .expect("MCP HTTP server should exit promptly when SSE shutdown fires")
+            .unwrap();
+
+        let mut tail = Vec::new();
+        let _read_eof = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            client.read_to_end(&mut tail),
+        )
+        .await
+        .expect("MCP SSE client should observe EOF promptly")
+        .unwrap();
+        assert!(
+            tail.is_empty() || tail == b"0\r\n\r\n",
+            "unexpected trailing bytes: {tail:?}"
+        );
     }
 }
