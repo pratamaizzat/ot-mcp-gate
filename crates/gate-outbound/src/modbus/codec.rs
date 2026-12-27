@@ -1,7 +1,7 @@
 //! Pure Modbus 16-bit register encoding and decoding helpers.
 
 use ot_mcp_gate_core::domain::error::GateError;
-use ot_mcp_gate_core::domain::tag::TagValue;
+use ot_mcp_gate_core::domain::tag::{TagValue, f64_to_finite_f32};
 
 use super::address::{WireType, WordOrder};
 
@@ -183,80 +183,6 @@ fn words_from_u64(value: u64, word_order: WordOrder) -> [u16; 4] {
         WordOrder::BigEndian => [w0, w1, w2, w3],
         WordOrder::LittleEndian => [w3, w2, w1, w0],
     }
-}
-
-fn f64_to_finite_f32(value: f64) -> Result<f32, GateError> {
-    if !value.is_finite() {
-        return Err(GateError::NonFiniteFloat);
-    }
-    let bits = value.to_bits();
-    let sign_f32 = if (bits >> 63) != 0 {
-        1_u32 << 31
-    } else {
-        0_u32
-    };
-    let exp64 = (bits >> 52) & 0x7FF;
-    let frac64 = bits & 0x000F_FFFF_FFFF_FFFF;
-
-    if exp64 >= 1151 {
-        return Err(GateError::ConnectorError {
-            reason: format!("float value {value} overflows IEEE-754 f32 range"),
-        });
-    }
-    if exp64 >= 897 {
-        return round_normal_f32(value, sign_f32, exp64, frac64);
-    }
-    round_subnormal_f32(sign_f32, exp64, frac64)
-}
-
-fn round_normal_f32(value: f64, sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, GateError> {
-    let exp32 = exp64.saturating_sub(896);
-    let mant_hi = frac64 >> 29;
-    let rem = frac64 & 0x1FFF_FFFF;
-    let half = 0x1000_0000_u64;
-    let round_up = rem > half || (rem == half && (mant_hi & 1) == 1);
-    let rounded_mant = mant_hi.saturating_add(u64::from(round_up));
-
-    let (final_exp, final_frac) = if rounded_mant == 0x0080_0000 {
-        (exp32.saturating_add(1), 0_u64)
-    } else {
-        (exp32, rounded_mant)
-    };
-    if final_exp >= 255 {
-        return Err(GateError::ConnectorError {
-            reason: format!("float value {value} overflows IEEE-754 f32 range"),
-        });
-    }
-    let exp_u32 = u32::try_from(final_exp).map_err(|err| GateError::ConnectorError {
-        reason: format!("f32 exponent conversion overflow: {err}"),
-    })?;
-    let frac_u32 = u32::try_from(final_frac).map_err(|err| GateError::ConnectorError {
-        reason: format!("f32 mantissa conversion overflow: {err}"),
-    })?;
-    Ok(f32::from_bits(
-        sign_f32.wrapping_add(exp_u32 << 23).wrapping_add(frac_u32),
-    ))
-}
-
-fn round_subnormal_f32(sign_f32: u32, exp64: u64, frac64: u64) -> Result<f32, GateError> {
-    if exp64 < 873 {
-        return Ok(f32::from_bits(sign_f32));
-    }
-    let sig = (1_u64 << 52).wrapping_add(frac64);
-    let shift = 926_u64.saturating_sub(exp64);
-    let shift_u32 = u32::try_from(shift).map_err(|err| GateError::ConnectorError {
-        reason: format!("f32 subnormal shift conversion overflow: {err}"),
-    })?;
-    let mant_hi = sig >> shift_u32;
-    let mask = (1_u64 << shift_u32).saturating_sub(1);
-    let rem = sig & mask;
-    let half = 1_u64 << shift_u32.saturating_sub(1);
-    let round_up = rem > half || (rem == half && (mant_hi & 1) == 1);
-    let rounded_mant = mant_hi.saturating_add(u64::from(round_up));
-    let mant_u32 = u32::try_from(rounded_mant).map_err(|err| GateError::ConnectorError {
-        reason: format!("f32 subnormal mantissa conversion overflow: {err}"),
-    })?;
-    Ok(f32::from_bits(sign_f32.wrapping_add(mant_u32)))
 }
 
 #[cfg(test)]

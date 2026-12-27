@@ -9,10 +9,11 @@ use ot_mcp_gate_outbound::opcua::codec::{
     ByteCursor, DataValue, MAX_STRING_BYTES, StatusCode, UaNodeId, Variant,
 };
 use ot_mcp_gate_outbound::opcua::protocol::{
-    AckMessage, CreateSessionResponse, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_CHUNK_COUNT, HelloMessage,
-    MAX_MESSAGE_SIZE, MessageType, NODE_ACTIVATE_SESSION_REQUEST, NODE_ACTIVATE_SESSION_RESPONSE,
-    NODE_ANONYMOUS_IDENTITY_TOKEN, NODE_CLOSE_SESSION_REQUEST, NODE_CLOSE_SESSION_RESPONSE,
-    NODE_CREATE_SESSION_REQUEST, NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
+    ATTRIBUTE_ID_DATA_TYPE, ATTRIBUTE_ID_VALUE, AckMessage, CreateSessionResponse,
+    DEFAULT_BUFFER_SIZE, DEFAULT_MAX_CHUNK_COUNT, HelloMessage, MAX_MESSAGE_SIZE, MessageType,
+    NODE_ACTIVATE_SESSION_REQUEST, NODE_ACTIVATE_SESSION_RESPONSE, NODE_ANONYMOUS_IDENTITY_TOKEN,
+    NODE_CLOSE_SESSION_REQUEST, NODE_CLOSE_SESSION_RESPONSE, NODE_CREATE_SESSION_REQUEST,
+    NODE_CREATE_SESSION_RESPONSE, NODE_OPEN_SECURE_CHANNEL_REQUEST,
     NODE_OPEN_SECURE_CHANNEL_RESPONSE, NODE_READ_REQUEST, NODE_READ_RESPONSE,
     NODE_USERNAME_IDENTITY_TOKEN, NODE_WRITE_REQUEST, NODE_WRITE_RESPONSE,
     OpenSecureChannelResponse, PROTOCOL_VERSION, RequestHeader, ResponseHeader, SymmetricHeader,
@@ -35,6 +36,7 @@ struct MockServerConfig {
     expected_auth: Option<(String, String)>,
     session_id: UaNodeId,
     auth_token: UaNodeId,
+    strict_write_types: bool,
 }
 
 impl MockServerConfig {
@@ -44,7 +46,13 @@ impl MockServerConfig {
             expected_auth,
             session_id: UaNodeId::numeric(1, 500),
             auth_token: UaNodeId::numeric(1, 600),
+            strict_write_types: false,
         }
+    }
+
+    fn with_strict_write_types(mut self, strict: bool) -> Self {
+        self.strict_write_types = strict;
+        self
     }
 
     fn with_session_tokens(mut self, session_id: UaNodeId, auth_token: UaNodeId) -> Self {
@@ -256,9 +264,19 @@ fn handle_read_service(
     let store = config.nodes.lock().map_err(|e| e.to_string())?;
     let results: Vec<DataValue> = items
         .iter()
-        .map(|item| match store.get(&item.node_id) {
-            Some(variant) => DataValue::with_status(Some(variant.clone()), StatusCode::GOOD),
-            None => DataValue::with_status(None, StatusCode::BAD_NODE_ID_UNKNOWN),
+        .map(|item| match (store.get(&item.node_id), item.attribute_id) {
+            (Some(variant), ATTRIBUTE_ID_VALUE) => {
+                DataValue::with_status(Some(variant.clone()), StatusCode::GOOD)
+            }
+            (Some(variant), ATTRIBUTE_ID_DATA_TYPE) => match variant.scalar_type() {
+                Some(scalar) => DataValue::with_status(
+                    Some(Variant::NodeId(scalar.to_data_type_node_id())),
+                    StatusCode::GOOD,
+                ),
+                None => DataValue::with_status(None, StatusCode(0x8035_0000)),
+            },
+            (Some(_), _) => DataValue::with_status(None, StatusCode(0x8035_0000)),
+            (None, _) => DataValue::with_status(None, StatusCode::BAD_NODE_ID_UNKNOWN),
         })
         .collect();
     drop(store);
@@ -289,12 +307,15 @@ fn handle_write_service(
     let results: Vec<StatusCode> = items
         .iter()
         .map(|item| {
-            if !store.contains_key(&item.node_id) {
+            let Some(existing) = store.get(&item.node_id) else {
                 return StatusCode::BAD_NODE_ID_UNKNOWN;
-            }
+            };
             let Some(variant) = &item.value.value else {
                 return StatusCode(0x8002_0000);
             };
+            if config.strict_write_types && variant.type_id() != existing.type_id() {
+                return StatusCode::BAD_TYPE_MISMATCH;
+            }
             drop(store.insert(item.node_id.clone(), variant.clone()));
             StatusCode::GOOD
         })
@@ -1053,6 +1074,7 @@ mod tests {
                             expected_auth: None,
                             session_id: UaNodeId::numeric(1, 500),
                             auth_token: UaNodeId::numeric(1, 600),
+                            strict_write_types: true,
                         },
                     )
                 }
@@ -1064,6 +1086,7 @@ mod tests {
                     expected_auth: None,
                     session_id: UaNodeId::numeric(1, 500),
                     auth_token: UaNodeId::numeric(1, 600),
+                    strict_write_types: true,
                 },
             ),
             NODE_CLOSE_SESSION_REQUEST => {
@@ -1736,5 +1759,214 @@ mod tests {
         );
         conn_no_tok.shutdown().await;
         srv_no_tok.abort();
+    }
+
+    fn all_width_nodes() -> std::collections::BTreeMap<UaNodeId, Variant> {
+        let mut nodes = std::collections::BTreeMap::new();
+        for (node, val) in [
+            ("ns=2;s=Bool", Variant::Boolean(false)),
+            ("ns=2;s=SByte", Variant::SByte(-10)),
+            ("ns=2;s=Byte", Variant::Byte(10)),
+            ("ns=2;s=Int16", Variant::Int16(-100)),
+            ("ns=2;s=UInt16", Variant::UInt16(100)),
+            ("ns=2;s=Int32", Variant::Int32(-1_000)),
+            ("ns=2;s=UInt32", Variant::UInt32(1_000)),
+            ("ns=2;s=Int64", Variant::Int64(-10_000)),
+            ("ns=2;s=UInt64", Variant::UInt64(10_000)),
+            ("ns=2;s=UInt64Over", Variant::UInt64(u64::MAX)),
+            ("ns=2;s=Float", Variant::Float(1.25)),
+            ("ns=2;s=Double", Variant::Double(2.5)),
+            ("ns=2;s=String", Variant::String(Some("init".to_owned()))),
+        ] {
+            drop(nodes.insert(UaNodeId::parse(node).unwrap(), val));
+        }
+        nodes
+    }
+
+    async fn assert_all_width_writes(
+        connector: &OpcuaConnector,
+        uri: &EndpointUri,
+        nodes: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<UaNodeId, Variant>>>,
+    ) {
+        let cases = [
+            (
+                "ns=2;s=Bool",
+                DataType::Bool,
+                TagValue::Bool(true),
+                Variant::Boolean(true),
+            ),
+            (
+                "ns=2;s=SByte",
+                DataType::Int64,
+                TagValue::Int64(-128),
+                Variant::SByte(-128),
+            ),
+            (
+                "ns=2;s=Byte",
+                DataType::Int64,
+                TagValue::Int64(255),
+                Variant::Byte(255),
+            ),
+            (
+                "ns=2;s=Int16",
+                DataType::Int64,
+                TagValue::Int64(-32_000),
+                Variant::Int16(-32_000),
+            ),
+            (
+                "ns=2;s=UInt16",
+                DataType::Int64,
+                TagValue::Int64(65_000),
+                Variant::UInt16(65_000),
+            ),
+            (
+                "ns=2;s=Int32",
+                DataType::Int64,
+                TagValue::Int64(-2_000_000),
+                Variant::Int32(-2_000_000),
+            ),
+            (
+                "ns=2;s=UInt32",
+                DataType::Int64,
+                TagValue::Int64(3_000_000_000),
+                Variant::UInt32(3_000_000_000),
+            ),
+            (
+                "ns=2;s=Int64",
+                DataType::Int64,
+                TagValue::Int64(-9_000_000_000),
+                Variant::Int64(-9_000_000_000),
+            ),
+            (
+                "ns=2;s=UInt64",
+                DataType::Int64,
+                TagValue::Int64(i64::MAX),
+                Variant::UInt64(u64::try_from(i64::MAX).unwrap()),
+            ),
+            (
+                "ns=2;s=Float",
+                DataType::Float64,
+                TagValue::float64(23.5).unwrap(),
+                Variant::Float(23.5),
+            ),
+            (
+                "ns=2;s=Double",
+                DataType::Float64,
+                TagValue::float64(99.75).unwrap(),
+                Variant::Double(99.75),
+            ),
+            (
+                "ns=2;s=String",
+                DataType::String,
+                TagValue::String("run".to_owned()),
+                Variant::String(Some("run".to_owned())),
+            ),
+        ];
+        for (node, dt, val, expected_var) in cases {
+            connector.write(uri, node, &val).await.unwrap();
+            assert_eq!(
+                nodes.lock().unwrap().get(&UaNodeId::parse(node).unwrap()),
+                Some(&expected_var)
+            );
+            assert_eq!(connector.read(uri, node, dt).await.unwrap(), val);
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_sbyte_byte_uint64_and_writes_strict_target_widths_plaintext() {
+        let cfg = MockServerConfig::new(all_width_nodes(), None).with_strict_write_types(true);
+        let nodes = std::sync::Arc::clone(&cfg.nodes);
+        let (uri, srv) = spawn_mock_server(cfg).await;
+        let connector = OpcuaConnector::default();
+
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=SByte", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(-10)
+        );
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=Byte", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(10)
+        );
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=UInt64", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(10_000)
+        );
+        let over_err = connector
+            .read(&uri, "ns=2;s=UInt64Over", DataType::Int64)
+            .await
+            .unwrap_err();
+        assert!(over_err.to_string().contains("exceeds i64::MAX"));
+
+        assert_all_width_writes(&connector, &uri, &nodes).await;
+
+        drop(
+            connector
+                .write(&uri, "ns=2;s=SByte", &TagValue::Int64(128))
+                .await
+                .unwrap_err(),
+        );
+        drop(
+            connector
+                .write(&uri, "ns=2;s=Byte", &TagValue::Int64(-1))
+                .await
+                .unwrap_err(),
+        );
+        drop(
+            connector
+                .write(&uri, "ns=2;s=Float", &TagValue::Int64(5))
+                .await
+                .unwrap_err(),
+        );
+        connector
+            .write(&uri, "ns=2;s=Int32", &TagValue::Int64(777))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=Int32", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(777)
+        );
+
+        connector.shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn writes_strict_target_widths_over_secured_basic256sha256_channel() {
+        use ot_mcp_gate_outbound::opcua::{OpcuaSecurityMode, OpcuaSecurityPolicy};
+
+        let client = build_ephemeral_identity("urn:ot-mcp-gate:client");
+        let server = build_ephemeral_identity("urn:ot-mcp-gate:server");
+        let mut cfg = base_secure_mock_cfg(
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            &server,
+            &client,
+        );
+        cfg.nodes = std::sync::Arc::new(std::sync::Mutex::new(all_width_nodes()));
+        let nodes = std::sync::Arc::clone(&cfg.nodes);
+        let (uri, srv) = spawn_secure_mock_server(cfg).await;
+        let connector = make_secure_anon_connector(
+            &client,
+            server.cert_der,
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            None,
+        );
+
+        assert_all_width_writes(&connector, &uri, &nodes).await;
+        connector.shutdown().await;
+        srv.abort();
     }
 }
