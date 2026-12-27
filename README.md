@@ -6,7 +6,7 @@
 
 A lightweight, single-binary **MCP server and OT/IT DMZ security gate** with an embedded Web UI (`rust-embed`) that sits between MCP-compatible AI agents and industrial OT data sources (OPC-UA, Modbus, MQTT/UNS).
 
-> **Status:** `v0.1.1` is released on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases) and [crates.io](https://crates.io/crates/ot-mcp-gate) across all four workspace crates (`ot-mcp-gate-core`, `ot-mcp-gate-outbound`, `ot-mcp-gate-inbound`, and root `ot-mcp-gate`).
+> **Status:** `v0.2.0` is released on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases) and [crates.io](https://crates.io/crates/ot-mcp-gate) across all four workspace crates (`ot-mcp-gate-core`, `ot-mcp-gate-outbound`, `ot-mcp-gate-inbound`, and root `ot-mcp-gate`).
 
 > [!CAUTION]
 > **Safety & Operational Disclaimer (Non-SIS / Non-SIL):** `ot-mcp-gate` is a software defense-in-depth proxy for OT/IT DMZ deployments—it is **not** a Safety Instrumented System (SIS) or SIL-rated control. Never use `ot-mcp-gate` to replace or bypass physical PLC/DCS hardware interlocks, emergency stops, or certified safety barriers. Prior to `v1.0.0`, treat this software as experimental and evaluate it only in isolated or non-critical testbeds.
@@ -57,7 +57,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the Hexagonal Cargo Workspace boundar
 - **Immutable JSONL Audit Logs:** Append-only JSONL records capturing every prompt tool call, resolved tag, response, and operator sign-off.
 - **Single-Binary + Embedded Web UI:** Self-contained Rust binary powered by `rust-embed`, designed for low-footprint deployment in the OT/IT DMZ.
 
-## Policy Example (`v0.1.0` Strict Schema)
+## Policy Example (`v0.2.0` Strict Schema)
 
 ```yaml
 default_mode: read_only
@@ -195,13 +195,13 @@ ot-mcp-gate service uninstall
 ### Docker (Non-Root Static Musl Image)
 
 ```sh
-docker build -t ot-mcp-gate:0.1.1 .
+docker build -t ot-mcp-gate:0.2.0 .
 docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
   -v "$(pwd)/policy.yaml:/etc/ot-mcp-gate/policy.yaml:ro" \
   -v "$(pwd)/connections.yaml:/etc/ot-mcp-gate/connections.yaml:ro" \
   -v "$(pwd)/certs:/etc/ot-mcp-gate/certs:ro" \
   -v "$(pwd)/audit:/var/lib/ot-mcp-gate" \
-  ot-mcp-gate:0.1.1 run \
+  ot-mcp-gate:0.2.0 run \
   --policy /etc/ot-mcp-gate/policy.yaml \
   --connections /etc/ot-mcp-gate/connections.yaml \
   --certs-dir /etc/ot-mcp-gate/certs \
@@ -210,13 +210,14 @@ docker run --rm -p 127.0.0.1:8787:8787 -p 127.0.0.1:8788:8788 \
 
 ## Roadmap
 
-- **`v0.1.0` (Current Focus):** Bundled MCP server and guardrail gate in a single binary, embedded Web UI (`rust-embed` on `:8787`), Windows Service (`ot-mcp-gate service install`), `systemd`/Docker support, ISA-95 allowlist policy engine, PLC circuit breaker & request coalescing, HITL write gate, OPC-UA / Modbus / MQTT (UNS) connectors, and immutable JSONL audit logs.
-- **`v0.2.0` (Planned):** Native desktop operator experience built with **Tauri v2** (if `v0.1.0` gains community traction).
+- **`v0.1.x`:** Single-binary MCP server & OT/IT DMZ security gate, embedded Web UI (`rust-embed` on `:8787`), Windows Service / `systemd` / Docker support, ISA-95 allowlist policy engine, PLC circuit breaker & request coalescing, HITL write gate, OPC-UA / Modbus / MQTT connectors, and hash-chained JSONL audit logs.
+- **`v0.2.0` (Current):** Production-hardened outbound OT transport security—host-only `--connections` + `--certs-dir` secret/cert isolation, fail-closed plaintext opt-in, DMZ IP/CIDR egress guardrails, pure-Rust OPC-UA `Basic256Sha256` / `Aes128_Sha256_RsaOaep` / `Aes256_Sha256_RsaPss` (`Sign` & `SignAndEncrypt`) + session pooling + full `NodeId` and scalar width support, MQTT auth/mTLS/TLS 1.3/auto-reconnect, Modbus/TCP Security (MBAPS TLS + broadcast guard), and pure-Rust `ot-mcp-gate pki init`/`inspect`.
+- **Next (`#26`):** Decoupled read-only `HistoryConnector` & `AlarmConnector` ports (OPC-UA Part 11 HA & Part 9 A&C with AI-safe aggregation/window guardrails), W3C WoT / OPC-UA policy onboarding (`init --from-wot` / `--from-opcua`), and Purdue Level 2–3 (`UA-EdgeTranslator` / Kepware / Ignition) + Level 3.5 reference architecture docs.
 
 ## Deployment & Installation
 
 > [!NOTE]
-> Prebuilt `v0.1.1` release artifacts are available on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases), and the crate is published on [crates.io](https://crates.io/crates/ot-mcp-gate) (`cargo install ot-mcp-gate --locked`).
+> Prebuilt `v0.2.0` release artifacts are available on [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases), and the crate is published on [crates.io](https://crates.io/crates/ot-mcp-gate) (`cargo install ot-mcp-gate --locked`).
 
 Download the release artifact for your platform from [GitHub Releases](https://github.com/pratamaizzat/ot-mcp-gate/releases):
 

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Best-effort |
-| `< 0.1.0` | No |
+| `0.2.x` | Best-effort |
+| `< 0.2.0` | No |
 
 ## OT / ICS Safety Scope
 

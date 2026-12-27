@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - Add pure-Rust PKI bootstrap CLI subcommands (`ot-mcp-gate pki init` and `ot-mcp-gate pki inspect`) generating OPC-UA/mTLS RSA keypairs (`0o600` private keys on Unix), DER+PEM application instance certificates with `SubjectAltName` URIs/DNS/IPs, `--csr` PKCS#10 requests for enterprise OT CAs, and SHA-1/SHA-256 thumbprint inspection.
@@ -60,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tightened `deny.toml` (`[bans].deny`) to explicitly ban `openssl` and `openssl-sys`, enforcing pure-Rust TLS (`rustls` + `ring`) across all configured targets.
 - Hardened lint and guardrail enforcement: replaced blanket `clippy::nursery` with cherry-picked high-signal nursery lints (`fallible_impl_from`, `significant_drop_in_scrutinee`, `future_not_send`, etc.), added `print_stdout`, `print_stderr`, `missing_docs`, and `exit = "forbid"`, hardened `.github/scripts/check_architecture.py` and `.github/scripts/check_test_integrity.py` against bypass vectors, and updated `.github/CODEOWNERS`.
 
-[Unreleased]: https://github.com/pratamaizzat/ot-mcp-gate/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/pratamaizzat/ot-mcp-gate/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/pratamaizzat/ot-mcp-gate/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/pratamaizzat/ot-mcp-gate/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/pratamaizzat/ot-mcp-gate/releases/tag/v0.1.0
