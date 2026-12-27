@@ -16,7 +16,7 @@ use ot_mcp_gate_core::domain::policy::Policy;
 use ot_mcp_gate_core::ports::audit_sink::AuditSink;
 use ot_mcp_gate_core::ports::inbound::GateInbound;
 use ot_mcp_gate_core::ports::policy_store::PolicyStore;
-use ot_mcp_gate_inbound::mcp::{McpHttpConfig, build_mcp_router, serve_stdio};
+use ot_mcp_gate_inbound::mcp::{McpHttpConfig, build_mcp_router_with_shutdown, serve_stdio};
 use ot_mcp_gate_inbound::web_ui::{WebUiConfig, WebUiEventHub, WebUiServices, build_web_ui_router};
 use ot_mcp_gate_outbound::audit_log::JsonlAuditLog;
 use ot_mcp_gate_outbound::clock::SystemClock;
@@ -35,6 +35,8 @@ use crate::config::{PolicySource, RuntimeConfig, demo_policy};
 use crate::connections::ConnectionsConfig;
 
 const DEMO_SIM_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECTOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fully wired, pre-bound servers ready to accept traffic without partial binds.
 pub(crate) struct BoundServers {
@@ -44,6 +46,8 @@ pub(crate) struct BoundServers {
     gate: Arc<dyn GateInbound>,
     web_ui_router: Router,
     mcp_router: Option<Router>,
+    event_hub: Arc<WebUiEventHub>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     connector: Arc<CompositeOtConnector>,
     demo_sim: Option<Arc<SimConnector>>,
     stdio: bool,
@@ -121,19 +125,24 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         .map_err(|err| format!("failed to initialize security gate: {err}"))?,
     );
 
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let web_ui_router = build_web_ui_router(
         config.ui_config,
         WebUiServices {
             gate: Arc::clone(&gate),
             yaml_codec: Arc::new(YamlCodecAdapter),
             audit_query: Arc::new(JsonlAuditQueryAdapter::new(&config.audit_log_path)),
-            event_hub,
+            event_hub: Arc::clone(&event_hub),
         },
     );
     let mcp_router = if config.stdio {
         None
     } else {
-        Some(build_mcp_router(&config.mcp_http_config, Arc::clone(&gate)))
+        Some(build_mcp_router_with_shutdown(
+            &config.mcp_http_config,
+            Arc::clone(&gate),
+            shutdown_tx.subscribe(),
+        ))
     };
 
     Ok(BoundServers {
@@ -143,6 +152,8 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         gate,
         web_ui_router,
         mcp_router,
+        event_hub,
+        shutdown_tx,
         connector,
         demo_sim,
         stdio: config.stdio,
@@ -163,20 +174,68 @@ pub(crate) async fn serve_bound<F>(servers: BoundServers, shutdown: F) -> Result
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_bound_with_drain_timeout(servers, shutdown, GRACEFUL_SHUTDOWN_TIMEOUT).await
+}
+
+async fn serve_bound_with_drain_timeout<F>(
+    servers: BoundServers,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mcp_label = servers
         .mcp_listener
         .as_ref()
         .map_or_else(|| "stdio".to_owned(), |(_, addr)| addr.to_string());
     tracing::info!(ui_bind = %servers.ui_addr, mcp_bind = %mcp_label, "ot-mcp-gate listening");
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_rx = servers.shutdown_tx.subscribe();
+    let shutdown_tx = servers.shutdown_tx;
+    let event_hub = servers.event_hub;
+    let shutdown_event_hub = Arc::clone(&event_hub);
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
-        if stop_tx.send(true).is_err() {}
+        shutdown_event_hub.close();
+        let _sent = shutdown_tx.send(true);
+        tracing::info!("shutdown signal received, draining active connections");
     });
 
-    let tick_task = servers.demo_sim.map(|sim| {
-        let mut rx = stop_rx.clone();
+    let tick_task = spawn_demo_tick_task(servers.demo_sim, stop_rx.clone());
+    let serve_fut = serve_listeners(
+        servers.ui_listener,
+        servers.web_ui_router,
+        servers.mcp_listener,
+        servers.mcp_router,
+        servers.gate,
+        event_hub,
+        stop_rx.clone(),
+        servers.stdio,
+    );
+    let outcome = race_with_drain_timeout(serve_fut, stop_rx, drain_timeout).await;
+
+    shutdown_task.abort();
+    if let Some(task) = tick_task {
+        task.abort();
+    }
+    if tokio::time::timeout(CONNECTOR_SHUTDOWN_TIMEOUT, servers.connector.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = CONNECTOR_SHUTDOWN_TIMEOUT.as_secs(),
+            "outbound connector shutdown timed out"
+        );
+    }
+    outcome
+}
+
+fn spawn_demo_tick_task(
+    demo_sim: Option<Arc<SimConnector>>,
+    mut rx: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    demo_sim.map(|sim| {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(DEMO_SIM_TICK_INTERVAL);
             let _ = interval.tick().await;
@@ -191,56 +250,104 @@ where
                 }
             }
         })
-    });
+    })
+}
 
-    let mut ui_stop = stop_rx.clone();
-    let (stdio_done_tx, stdio_done_rx) = oneshot::channel::<()>();
-    let is_stdio = servers.stdio;
-    let ui_server = axum::serve(servers.ui_listener, servers.web_ui_router).with_graceful_shutdown(
-        async move {
-            if is_stdio {
-                tokio::select! {
-                    _ = ui_stop.changed() => {}
-                    _ = stdio_done_rx => {}
-                }
-            } else if ui_stop.changed().await.is_err() {
-            }
-        },
-    );
-
-    let outcome = if servers.stdio {
-        let gate = Arc::clone(&servers.gate);
-        let stdio_fut = async move {
-            let res = serve_stdio(gate).await.map_err(|err| err.to_string());
-            if let Err(()) = stdio_done_tx.send(()) {}
-            res
-        };
-        let (ui_res, stdio_res) = tokio::join!(ui_server, stdio_fut);
-        ui_res
-            .map_err(|err| format!("Web UI server failed: {err}"))
-            .and(stdio_res)
-    } else if let (Some((mcp_listener, _)), Some(mcp_router)) =
-        (servers.mcp_listener, servers.mcp_router)
-    {
-        drop(stdio_done_tx);
-        let mut mcp_stop = stop_rx;
-        let mcp_server = axum::serve(mcp_listener, mcp_router)
-            .with_graceful_shutdown(async move { if mcp_stop.changed().await.is_err() {} });
-        let (ui_res, mcp_res) = tokio::join!(ui_server, mcp_server);
-        ui_res
-            .map_err(|err| format!("Web UI server failed: {err}"))
-            .and_then(|()| mcp_res.map_err(|err| format!("MCP HTTP server failed: {err}")))
-    } else {
-        drop(stdio_done_tx);
-        Err("internal error: MCP HTTP listener missing".to_owned())
+async fn race_with_drain_timeout<F>(
+    serve_fut: F,
+    mut deadline_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>> + Send,
+{
+    let drain_deadline = async move {
+        drop(deadline_rx.wait_for(|stopped| *stopped).await);
+        tokio::time::sleep(drain_timeout).await;
     };
-
-    shutdown_task.abort();
-    if let Some(task) = tick_task {
-        task.abort();
+    tokio::select! {
+        res = serve_fut => res,
+        () = drain_deadline => {
+            tracing::warn!(
+                timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX),
+                "graceful shutdown drain timed out; forcing connection close"
+            );
+            Ok(())
+        }
     }
-    servers.connector.shutdown().await;
-    outcome
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper receives pre-bound listener handles and shutdown channels"
+)]
+async fn serve_listeners(
+    ui_listener: TcpListener,
+    web_ui_router: Router,
+    mcp_listener: Option<(TcpListener, SocketAddr)>,
+    mcp_router: Option<Router>,
+    gate: Arc<dyn GateInbound>,
+    event_hub: Arc<WebUiEventHub>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    stdio: bool,
+) -> Result<(), String> {
+    if stdio {
+        serve_stdio_pair(ui_listener, web_ui_router, gate, event_hub, stop_rx).await
+    } else if let (Some((listener, _)), Some(router)) = (mcp_listener, mcp_router) {
+        serve_http_pair(ui_listener, web_ui_router, listener, router, stop_rx).await
+    } else {
+        Err("internal error: MCP HTTP listener missing".to_owned())
+    }
+}
+
+async fn serve_stdio_pair(
+    ui_listener: TcpListener,
+    web_ui_router: Router,
+    gate: Arc<dyn GateInbound>,
+    event_hub: Arc<WebUiEventHub>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let (stdio_done_tx, stdio_done_rx) = oneshot::channel::<()>();
+    let mut ui_stop = stop_rx.clone();
+    let ui_server = axum::serve(ui_listener, web_ui_router).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = ui_stop.wait_for(|stopped| *stopped) => {}
+            _ = stdio_done_rx => {}
+        }
+    });
+    let stdio_fut = async move {
+        let res = tokio::select! {
+            r = serve_stdio(gate) => r.map_err(|err| err.to_string()),
+            _ = stop_rx.wait_for(|stopped| *stopped) => Ok(()),
+        };
+        event_hub.close();
+        if let Err(()) = stdio_done_tx.send(()) {}
+        res
+    };
+    let (ui_res, stdio_res) = tokio::join!(ui_server, stdio_fut);
+    ui_res
+        .map_err(|err| format!("Web UI server failed: {err}"))
+        .and(stdio_res)
+}
+
+async fn serve_http_pair(
+    ui_listener: TcpListener,
+    web_ui_router: Router,
+    mcp_listener: TcpListener,
+    mcp_router: Router,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut mcp_stop = stop_rx.clone();
+    let ui_server = axum::serve(ui_listener, web_ui_router).with_graceful_shutdown(async move {
+        if stop_rx.wait_for(|stopped| *stopped).await.is_err() {}
+    });
+    let mcp_server = axum::serve(mcp_listener, mcp_router).with_graceful_shutdown(async move {
+        if mcp_stop.wait_for(|stopped| *stopped).await.is_err() {}
+    });
+    let (ui_res, mcp_res) = tokio::join!(ui_server, mcp_server);
+    ui_res
+        .map_err(|err| format!("Web UI server failed: {err}"))
+        .and_then(|()| mcp_res.map_err(|err| format!("MCP HTTP server failed: {err}")))
 }
 
 async fn load_policy_and_sim(
@@ -481,5 +588,135 @@ mod tests {
         .unwrap();
         bad_mcp_cfg.mcp_http_config.bind_addr = "0.0.0.0:8788".parse().unwrap();
         let _err_mcp = prepare_servers(bad_mcp_cfg).await.err().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_bound_shuts_down_promptly_with_active_ui_and_mcp_sse_clients() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let cfg = RuntimeConfig::from_demo_args(DemoArgs {
+            ui_bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            ui_auth_token: None,
+            mcp_auth_token: None,
+            audit_log: dir.path().join("sse-shutdown.jsonl"),
+            stdio: false,
+            hitl_timeout_secs: 60,
+        })
+        .unwrap();
+        let servers = prepare_servers(cfg).await.unwrap();
+        let ui_addr = servers.ui_addr;
+        let mcp_addr = servers.mcp_listener.as_ref().unwrap().1;
+
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(serve_bound(servers, async move {
+            rx.await.unwrap();
+        }));
+
+        let mut ui_client = tokio::net::TcpStream::connect(ui_addr).await.unwrap();
+        let ui_req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: {ui_addr}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        ui_client.write_all(ui_req.as_bytes()).await.unwrap();
+        let mut ui_buf = [0_u8; 512];
+        let ui_n = ui_client.read(&mut ui_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&ui_buf[..ui_n]).starts_with("HTTP/1.1 200 OK"));
+
+        let mut mcp_client = tokio::net::TcpStream::connect(mcp_addr).await.unwrap();
+        let mcp_req =
+            format!("GET /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nAccept: text/event-stream\r\n\r\n");
+        mcp_client.write_all(mcp_req.as_bytes()).await.unwrap();
+        let mut mcp_buf = [0_u8; 512];
+        let mcp_n = mcp_client.read(&mut mcp_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&mcp_buf[..mcp_n]).starts_with("HTTP/1.1 200 OK"));
+
+        tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("daemon should shut down promptly despite active SSE clients")
+            .unwrap()
+            .unwrap();
+
+        let mut ui_tail = Vec::new();
+        let _ui_eof = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            ui_client.read_to_end(&mut ui_tail),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            ui_tail.is_empty() || ui_tail == b"0\r\n\r\n",
+            "unexpected trailing bytes: {ui_tail:?}"
+        );
+
+        let mut mcp_tail = Vec::new();
+        let _mcp_eof = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            mcp_client.read_to_end(&mut mcp_tail),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            mcp_tail.is_empty() || mcp_tail == b"0\r\n\r\n",
+            "unexpected trailing bytes: {mcp_tail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_bound_with_drain_timeout_forces_exit_on_stalled_request() {
+        let dir = tempdir().unwrap();
+        let cfg = RuntimeConfig::from_demo_args(DemoArgs {
+            ui_bind: "127.0.0.1:0".parse().unwrap(),
+            mcp_bind: "127.0.0.1:0".parse().unwrap(),
+            ui_auth_token: None,
+            mcp_auth_token: None,
+            audit_log: dir.path().join("drain.jsonl"),
+            stdio: false,
+            hitl_timeout_secs: 60,
+        })
+        .unwrap();
+        let servers = prepare_servers(cfg).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let stalled_future = std::future::pending::<Result<(), String>>();
+        let (_, stop_rx) = tokio::sync::watch::channel(false);
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+        drop(stop_rx);
+        drop(servers);
+
+        let task = tokio::spawn(super::race_with_drain_timeout(
+            stalled_future,
+            watch_rx,
+            std::time::Duration::from_millis(120),
+        ));
+        tokio::spawn(async move {
+            rx.await.unwrap();
+            watch_tx.send(true).unwrap();
+        });
+        tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("drain timeout should force clean exit on stalled future")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_demo_tick_task_returns_handle_for_sim_and_stops_on_shutdown() {
+        let (_none_tx, none_rx) = tokio::sync::watch::channel(false);
+        assert!(super::spawn_demo_tick_task(None, none_rx).is_none());
+
+        let sim =
+            std::sync::Arc::new(ot_mcp_gate_outbound::sim::SimConnector::demo_plant().unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = super::spawn_demo_tick_task(Some(sim), rx)
+            .expect("demo tick task should spawn when simulator is present");
+        tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("demo tick task should stop on shutdown")
+            .unwrap();
     }
 }

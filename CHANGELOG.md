@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix `CTRL+C` / `SIGTERM` shutdown hang when Web UI (`/api/events`) or MCP Streamable HTTP (`GET /mcp`) SSE clients are connected by making both SSE streams shutdown-aware, adding a bounded 3s graceful-shutdown drain timeout, wiring `SIGINT`/`SIGTERM` cleanly in `--stdio` mode, bounding Tokio runtime shutdown (`1s`), bounding OPC-UA (`1s`) and MQTT (`2s` + interruptible reconnect) connector shutdowns, and making stderr tracing output best-effort so a closed stderr pipe cannot panic the shutdown task.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

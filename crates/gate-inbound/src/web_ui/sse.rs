@@ -1,15 +1,16 @@
 //! Server-Sent Events (SSE) broadcast hub and handler for live UI updates.
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_core::Stream;
-use tokio::sync::broadcast;
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 use super::router::AppState;
 
@@ -64,6 +65,7 @@ impl WebUiSseEvent {
 #[derive(Debug)]
 pub struct WebUiEventHub {
     sender: broadcast::Sender<WebUiSseEvent>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Default for WebUiEventHub {
@@ -77,7 +79,11 @@ impl WebUiEventHub {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity.max(1));
-        Self { sender }
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            sender,
+            shutdown_tx,
+        }
     }
 
     /// Publishes an event to all currently connected SSE subscribers.
@@ -87,10 +93,20 @@ impl WebUiEventHub {
         drop(self.sender.send(event));
     }
 
+    /// Signals all active and future SSE streams on this hub to close immediately.
+    pub fn close(&self) {
+        let _ignored = self.shutdown_tx.send(true);
+    }
+
     /// Subscribes a new receiver to future events published on this hub.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WebUiSseEvent> {
         self.sender.subscribe()
+    }
+
+    /// Subscribes to the shutdown notification channel for this hub.
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Returns the number of currently active SSE subscribers.
@@ -100,16 +116,44 @@ impl WebUiEventHub {
     }
 }
 
+struct WebUiSseStream {
+    events: BroadcastStream<WebUiSseEvent>,
+    shutdown: WatchStream<bool>,
+}
+
+impl Stream for WebUiSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match Pin::new(&mut self.shutdown).poll_next(cx) {
+                Poll::Ready(Some(false)) => {}
+                Poll::Ready(Some(true) | None) => return Poll::Ready(None),
+                Poll::Pending => break,
+            }
+        }
+        loop {
+            match Pin::new(&mut self.events).poll_next(cx) {
+                Poll::Ready(Some(Ok(event))) => {
+                    return Poll::Ready(Some(Ok(Event::default()
+                        .event(event.event_name())
+                        .data(event.payload()))));
+                }
+                Poll::Ready(Some(Err(_lagged))) => {}
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 pub(crate) async fn events_handler(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let receiver = state.services.event_hub.subscribe();
-    let stream = BroadcastStream::new(receiver).filter_map(|item| match item {
-        Ok(event) => Some(Ok(Event::default()
-            .event(event.event_name())
-            .data(event.payload()))),
-        Err(_) => None,
-    });
+    let stream = WebUiSseStream {
+        events: BroadcastStream::new(state.services.event_hub.subscribe()),
+        shutdown: WatchStream::new(state.services.event_hub.subscribe_shutdown()),
+    };
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(SSE_KEEP_ALIVE_SECS))
@@ -190,5 +234,50 @@ mod tests {
             .expect("zero-capacity hub should clamp to 1 and deliver promptly")
             .unwrap();
         assert_eq!(received_zero, evt);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_delivers_skips_lag_and_closes_on_hub_close() {
+        use std::future::poll_fn;
+        use std::pin::Pin;
+
+        use futures_core::Stream;
+        use tokio_stream::wrappers::{BroadcastStream, WatchStream};
+
+        let hub = WebUiEventHub::new(1);
+        let mut stream = super::WebUiSseStream {
+            events: BroadcastStream::new(hub.subscribe()),
+            shutdown: WatchStream::new(hub.subscribe_shutdown()),
+        };
+
+        let pending =
+            poll_fn(|cx| std::task::Poll::Ready(Pin::new(&mut stream).poll_next(cx))).await;
+        assert!(matches!(pending, std::task::Poll::Pending));
+
+        hub.publish(WebUiSseEvent::AuditRecorded("{\"seq\":1}".to_owned()));
+        hub.publish(WebUiSseEvent::AuditRecorded("{\"seq\":2}".to_owned()));
+        let next = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
+        assert!(matches!(next, Some(Ok(_))));
+
+        hub.close();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)),
+        )
+        .await
+        .expect("stream should close promptly after hub.close()");
+        assert!(closed.is_none());
+
+        let mut after_close = super::WebUiSseStream {
+            events: BroadcastStream::new(hub.subscribe()),
+            shutdown: WatchStream::new(hub.subscribe_shutdown()),
+        };
+        let immediate_eof = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            poll_fn(|cx| Pin::new(&mut after_close).poll_next(cx)),
+        )
+        .await
+        .expect("new stream after hub.close() should close immediately");
+        assert!(immediate_eof.is_none());
     }
 }

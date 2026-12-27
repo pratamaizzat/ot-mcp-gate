@@ -28,6 +28,7 @@ use transport::{InboundPacket, MqttFramed, MqttTlsParams, OpenStreamParams, open
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Cached inbound MQTT payload with UTC receive timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +225,14 @@ impl WorkerState {
             if !wait_backoff_or_command(cmd_rx, backoff).await {
                 return false;
             }
-            if let Ok(new_framed) = connect_and_handshake(&spec, &self.cache).await {
+            let connect_res = tokio::select! {
+                res = connect_and_handshake(&spec, &self.cache) => Some(res),
+                () = wait_shutdown_command(cmd_rx) => None,
+            };
+            let Some(res) = connect_res else {
+                return false;
+            };
+            if let Ok(new_framed) = res {
                 self.framed = new_framed;
                 return true;
             }
@@ -398,6 +406,22 @@ async fn wait_backoff_or_command(
                         }),
                     );
                 }
+            }
+        }
+    }
+}
+
+async fn wait_shutdown_command(cmd_rx: &mut mpsc::Receiver<WorkerCommand>) {
+    loop {
+        match cmd_rx.recv().await {
+            Some(WorkerCommand::Shutdown) | None => return,
+            Some(WorkerCommand::Publish { ack, .. }) => {
+                send_ack(
+                    ack,
+                    Err(GateError::ConnectorError {
+                        reason: "MQTT broker disconnected; reconnect in progress".to_owned(),
+                    }),
+                );
             }
         }
     }
@@ -641,13 +665,18 @@ impl MqttConnector {
 
     /// Requests graceful broker disconnection and awaits background task exit.
     pub async fn shutdown(&self) {
-        let _send = self.cmd_tx.send(WorkerCommand::Shutdown).await;
+        let _send =
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, self.cmd_tx.send(WorkerCommand::Shutdown)).await;
         let handle = match self.task.lock() {
             Ok(mut guard) => guard.take(),
             Err(_) => None,
         };
-        if let Some(join) = handle {
-            drop(join.await);
+        if let Some(mut join) = handle
+            && tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut join)
+                .await
+                .is_err()
+        {
+            join.abort();
         }
     }
 
@@ -1532,5 +1561,50 @@ mod tests {
         assert!(w_err.handle_pubrec(10, false, "denied").await);
         assert!(qos2_rx.await.unwrap().is_err());
         assert!(w_err.handle_pubrec(999, true, "ok").await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_reconnect_promptly_against_stalled_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stalled = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let (c_dead, s_dead) = loopback_pair().await;
+        drop(s_dead);
+        let dead_framed = MqttFramed::new(MqttStream::Plain(c_dead), MqttProtocolVersion::V311);
+        let mut cfg = make_config(EndpointUri::parse(&format!("mqtt://{addr}")).unwrap());
+        cfg.request_timeout = Duration::from_secs(10);
+        let (is_tls, host, port, keep_alive_secs) = cfg.validate().unwrap();
+        let cache: super::PayloadCache = Arc::new(RwLock::new(BTreeMap::new()));
+        let spec = super::MqttReconnectSpec {
+            config: cfg.clone(),
+            is_tls,
+            host,
+            port,
+            keep_alive_secs,
+        };
+        let worker = WorkerState::new(
+            dead_framed,
+            cfg.allowlisted_topics.clone(),
+            Arc::clone(&cache),
+            cfg.keep_alive,
+        )
+        .with_reconnect(spec);
+        let (cmd_tx, cmd_rx) = mpsc::channel(super::COMMAND_CHANNEL_CAPACITY);
+        let handle = tokio::spawn(worker.run(cmd_rx));
+        let connector = MqttConnector {
+            config: cfg,
+            cache,
+            cmd_tx,
+            task: std::sync::Mutex::new(Some(handle)),
+        };
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::timeout(Duration::from_secs(1), connector.shutdown())
+            .await
+            .expect("MQTT shutdown should interrupt stalled reconnect promptly");
     }
 }

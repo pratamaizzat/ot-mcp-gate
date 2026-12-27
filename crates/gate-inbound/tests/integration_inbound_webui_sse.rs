@@ -469,4 +469,38 @@ mod tests {
             .unwrap();
         assert_eq!(wrong_method_login.status(), StatusCode::UNAUTHORIZED);
     }
+
+    #[tokio::test]
+    async fn sse_http_stream_reaches_eof_promptly_when_event_hub_closes() {
+        let hub = Arc::new(WebUiEventHub::default());
+        let services = WebUiServices {
+            gate: Arc::new(SseFakeGate::new()),
+            yaml_codec: Arc::new(FakeCodec),
+            audit_query: Arc::new(FakeAudit),
+            event_hub: Arc::clone(&hub),
+        };
+        let router = build_web_ui_router(WebUiConfig::default(), services);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        hub.publish(WebUiSseEvent::AuditRecorded("{\"seq\":7}".to_owned()));
+        let chunk = read_sse_chunk(&mut body, &["event: audit_recorded", "\"seq\":7"]).await;
+        assert!(chunk.contains('7'));
+
+        hub.close();
+        let eof = tokio::time::timeout(std::time::Duration::from_millis(250), body.frame())
+            .await
+            .expect("SSE response body should reach EOF promptly after hub.close()");
+        assert!(eof.is_none());
+    }
 }

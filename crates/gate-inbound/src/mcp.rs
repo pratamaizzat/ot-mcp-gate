@@ -12,7 +12,7 @@ pub mod tools;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-pub use http::{bind_and_serve_http, build_mcp_router};
+pub use http::{bind_and_serve_http, build_mcp_router, build_mcp_router_with_shutdown};
 pub use stdio::{serve_stdio, serve_stdio_io};
 
 /// Default loopback TCP port for the Streamable HTTP MCP transport.

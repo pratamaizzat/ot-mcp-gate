@@ -10,6 +10,9 @@ mod service;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::time::Duration;
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 use ot_mcp_gate_outbound::audit_log::verify_audit_log;
 use ot_mcp_gate_outbound::policy_store::parse_policy_yaml;
@@ -32,12 +35,25 @@ fn main() -> ExitCode {
     }
 }
 
+struct BestEffortWriter<W>(W);
+
+impl<W: Write> Write for BestEffortWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(self.0.write(buf).unwrap_or(buf.len()))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _flushed = self.0.flush();
+        Ok(())
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     drop(
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(io::stderr)
+            .with_writer(|| BestEffortWriter(io::stderr()))
             .with_target(false)
             .try_init(),
     );
@@ -70,7 +86,9 @@ fn run_daemon_blocking(cfg: RuntimeConfig) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|err| format!("failed to start async runtime: {err}"))?;
-    runtime.block_on(bootstrap::run_daemon(cfg, shutdown_signal()))
+    let outcome = runtime.block_on(bootstrap::run_daemon(cfg, shutdown_signal()));
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    outcome
 }
 
 async fn shutdown_signal() {
@@ -277,5 +295,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn best_effort_writer_forwards_and_swallows_broken_pipe_errors() {
+        use std::io::{self, Write};
+
+        struct RecordingWriter {
+            bytes: Vec<u8>,
+            flushed: usize,
+            fail: bool,
+        }
+
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+                }
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = self.flushed.saturating_add(1);
+                if self.fail {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+                }
+                Ok(())
+            }
+        }
+
+        let mut ok_writer = super::BestEffortWriter(RecordingWriter {
+            bytes: Vec::new(),
+            flushed: 0,
+            fail: false,
+        });
+        assert_eq!(ok_writer.write(b"ok").unwrap(), 2);
+        ok_writer.flush().unwrap();
+        assert_eq!(ok_writer.0.bytes, b"ok");
+        assert_eq!(ok_writer.0.flushed, 1);
+
+        let mut broken = super::BestEffortWriter(RecordingWriter {
+            bytes: Vec::new(),
+            flushed: 0,
+            fail: true,
+        });
+        assert_eq!(broken.write(b"drop").unwrap(), 4);
+        broken.flush().unwrap();
+        assert_eq!(broken.0.flushed, 1);
     }
 }

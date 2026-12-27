@@ -17,6 +17,8 @@ use futures_core::Stream;
 use ot_mcp_gate_core::ports::inbound::GateInbound;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_stream::wrappers::WatchStream;
 
 use crate::mcp::protocol::{DEFAULT_CLIENT_ID, dispatch_message, parse_jsonrpc_bytes};
 use crate::mcp::{McpError, McpHttpConfig};
@@ -36,15 +38,41 @@ struct McpHttpState {
     auth_token: Option<String>,
     server_version: String,
     sessions: Mutex<BTreeMap<String, String>>,
+    shutdown: watch::Receiver<bool>,
+    _shutdown_guard: Option<watch::Sender<bool>>,
 }
 
 /// Builds the Axum router serving `POST /mcp` and `GET /mcp`.
 pub fn build_mcp_router(config: &McpHttpConfig, gate: Arc<dyn GateInbound>) -> Router {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    build_mcp_router_inner(config, gate, shutdown_rx, Some(shutdown_tx))
+}
+
+/// Builds the Axum router serving `POST /mcp` and `GET /mcp` with external SSE shutdown.
+///
+/// Sending `true` on the matching `watch::Sender` (or dropping it) closes active
+/// `GET /mcp` keep-alive SSE streams promptly so graceful server shutdown completes.
+pub fn build_mcp_router_with_shutdown(
+    config: &McpHttpConfig,
+    gate: Arc<dyn GateInbound>,
+    shutdown: watch::Receiver<bool>,
+) -> Router {
+    build_mcp_router_inner(config, gate, shutdown, None)
+}
+
+fn build_mcp_router_inner(
+    config: &McpHttpConfig,
+    gate: Arc<dyn GateInbound>,
+    shutdown: watch::Receiver<bool>,
+    shutdown_guard: Option<watch::Sender<bool>>,
+) -> Router {
     let state = Arc::new(McpHttpState {
         gate,
         auth_token: config.normalized_auth_token().map(str::to_owned),
         server_version: config.server_version.clone(),
         sessions: Mutex::new(BTreeMap::new()),
+        shutdown,
+        _shutdown_guard: shutdown_guard,
     });
     Router::new()
         .route(MCP_ENDPOINT_PATH, post(handle_post).get(handle_get))
@@ -129,7 +157,10 @@ async fn handle_get(State(state): State<Arc<McpHttpState>>, headers: HeaderMap) 
         return status.into_response();
     }
 
-    Sse::new(KeepAliveStream)
+    let stream = KeepAliveStream {
+        shutdown: WatchStream::new(state.shutdown.clone()),
+    };
+    Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -241,13 +272,21 @@ fn json_response(
     response
 }
 
-struct KeepAliveStream;
+struct KeepAliveStream {
+    shutdown: WatchStream<bool>,
+}
 
 impl Stream for KeepAliveStream {
     type Item = Result<Event, Infallible>;
 
-    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Pending
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match Pin::new(&mut self.shutdown).poll_next(cx) {
+                Poll::Ready(Some(false)) => {}
+                Poll::Ready(Some(true) | None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 }
 
@@ -257,20 +296,44 @@ mod tests {
 
     use super::{encode_hex_lower, generate_session_id, is_authorized};
 
-    #[test]
-    fn keep_alive_stream_stays_pending() {
+    #[tokio::test]
+    async fn keep_alive_stream_stays_pending() {
+        use std::future::poll_fn;
         use std::pin::Pin;
-        use std::task::{Context, Poll, Waker};
+        use std::task::Poll;
 
         use futures_core::Stream;
+        use tokio::sync::watch;
+        use tokio_stream::wrappers::WatchStream;
 
-        let mut stream = super::KeepAliveStream;
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        assert!(matches!(
-            Pin::new(&mut stream).poll_next(&mut cx),
-            Poll::Pending
-        ));
+        let (tx, rx) = watch::channel(false);
+        let mut stream = super::KeepAliveStream {
+            shutdown: WatchStream::new(rx),
+        };
+        let initial = poll_fn(|cx| Poll::Ready(Pin::new(&mut stream).poll_next(cx))).await;
+        assert!(matches!(initial, Poll::Pending));
+
+        tx.send(true).unwrap();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)),
+        )
+        .await
+        .expect("keep-alive stream should close promptly on shutdown signal");
+        assert!(closed.is_none());
+
+        let (dropped_tx, dropped_rx) = watch::channel(false);
+        drop(dropped_tx);
+        let mut dropped_stream = super::KeepAliveStream {
+            shutdown: WatchStream::new(dropped_rx),
+        };
+        let dropped_closed = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            poll_fn(|cx| Pin::new(&mut dropped_stream).poll_next(cx)),
+        )
+        .await
+        .expect("keep-alive stream should close when shutdown sender drops");
+        assert!(dropped_closed.is_none());
     }
 
     #[test]
