@@ -228,6 +228,56 @@ fn parse_port(raw: &str, port_str: &str) -> Result<u16, GateError> {
 
 type SessionSlot = Arc<Mutex<Option<OpcuaSession>>>;
 
+#[derive(Debug)]
+enum ConfiguredNode {
+    Indexed(UaNodeId),
+    Uri { uri: String, identifier: UaNodeId },
+}
+
+impl ConfiguredNode {
+    fn parse(raw: &str) -> Result<Self, GateError> {
+        let Some(rest) = raw.strip_prefix("nsu=") else {
+            return UaNodeId::parse(raw).map(Self::Indexed);
+        };
+        let (uri, identifier) = rest
+            .split_once(';')
+            .ok_or_else(|| codec_err("OPC-UA namespace URI is missing its identifier"))?;
+        let valid_scheme = uri.split_once(':').is_some_and(|(scheme, tail)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && !tail.is_empty()
+        });
+        if !valid_scheme || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(codec_err("invalid OPC-UA namespace URI"));
+        }
+        let identifier = UaNodeId::parse(&format!("ns=0;{identifier}"))?;
+        Ok(Self::Uri {
+            uri: uri.to_owned(),
+            identifier,
+        })
+    }
+}
+
+fn namespace_index(uri: &str, values: &[Option<String>]) -> Result<u16, GateError> {
+    if values.iter().any(Option::is_none) {
+        return Err(codec_err("OPC-UA NamespaceArray contains a null URI"));
+    }
+    let mut matches = values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| value.as_deref() == Some(uri));
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| codec_err("OPC-UA namespace URI not found"))?;
+    if matches.next().is_some() {
+        return Err(codec_err("OPC-UA namespace URI is ambiguous"));
+    }
+    u16::try_from(index)
+        .map_err(|err| codec_err(format!("OPC-UA namespace index exceeds u16: {err}")))
+}
+
 /// Pure-Rust UA-TCP binary protocol outbound connector adapter with pooled sessions.
 #[derive(Debug, Clone)]
 pub struct OpcuaConnector {
@@ -307,7 +357,7 @@ impl OpcuaConnector {
         host: &str,
         port: u16,
         endpoint_url: &str,
-        node_id: &UaNodeId,
+        node_id: &ConfiguredNode,
         expected_type: DataType,
     ) -> Result<TagValue, GateError> {
         let slot_arc = self.session_slot(endpoint_url).await;
@@ -315,7 +365,7 @@ impl OpcuaConnector {
         let (mut session, was_cached) = self
             .ensure_ready_session(&mut guard, host, port, endpoint_url)
             .await?;
-        match session.read_value(node_id, expected_type).await {
+        match session.read_configured(node_id, expected_type).await {
             Ok(val) => {
                 *guard = Some(session);
                 Ok(val)
@@ -329,7 +379,7 @@ impl OpcuaConnector {
                 let mut fresh =
                     OpcuaSession::open(host, port, endpoint_url, &self.config, self.timeout_ms())
                         .await?;
-                match fresh.read_value(node_id, expected_type).await {
+                match fresh.read_configured(node_id, expected_type).await {
                     Ok(val) => {
                         *guard = Some(fresh);
                         Ok(val)
@@ -356,7 +406,7 @@ impl OpcuaConnector {
         host: &str,
         port: u16,
         endpoint_url: &str,
-        node_id: &UaNodeId,
+        node_id: &ConfiguredNode,
         value: &TagValue,
     ) -> Result<(), GateError> {
         let slot_arc = self.session_slot(endpoint_url).await;
@@ -364,7 +414,7 @@ impl OpcuaConnector {
         let (mut session, was_cached) = self
             .ensure_ready_session(&mut guard, host, port, endpoint_url)
             .await?;
-        match session.write_value(node_id, value).await {
+        match session.write_configured(node_id, value).await {
             Ok(()) => {
                 *guard = Some(session);
                 Ok(())
@@ -373,12 +423,16 @@ impl OpcuaConnector {
                 *guard = Some(session);
                 Err(err)
             }
+            Err(err) if matches!(node_id, ConfiguredNode::Uri { .. }) => {
+                session.close_best_effort().await;
+                Err(err)
+            }
             Err(_err) if was_cached => {
                 session.close_best_effort().await;
                 let mut fresh =
                     OpcuaSession::open(host, port, endpoint_url, &self.config, self.timeout_ms())
                         .await?;
-                match fresh.write_value(node_id, value).await {
+                match fresh.write_configured(node_id, value).await {
                     Ok(()) => {
                         *guard = Some(fresh);
                         Ok(())
@@ -451,7 +505,7 @@ impl OtConnector for OpcuaConnector {
     ) -> BoxFuture<'a, Result<TagValue, GateError>> {
         Box::pin(async move {
             let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
-            let node_id = UaNodeId::parse(node)?;
+            let node_id = ConfiguredNode::parse(node)?;
             let timeout = self.config.request_timeout;
             tokio::time::timeout(
                 timeout,
@@ -475,7 +529,7 @@ impl OtConnector for OpcuaConnector {
     ) -> BoxFuture<'a, Result<(), GateError>> {
         Box::pin(async move {
             let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
-            let node_id = UaNodeId::parse(node)?;
+            let node_id = ConfiguredNode::parse(node)?;
             let timeout = self.config.request_timeout;
             tokio::time::timeout(
                 timeout,
@@ -950,6 +1004,56 @@ impl OpcuaSession {
         let mut cursor = ByteCursor::new(&resp_bytes);
         let resp_header = decode_activate_session_response(&mut cursor)?;
         resp_header.verify_service_result()
+    }
+
+    async fn resolve_configured_node(
+        &mut self,
+        node: &ConfiguredNode,
+    ) -> Result<UaNodeId, GateError> {
+        let ConfiguredNode::Uri { uri, identifier } = node else {
+            let ConfiguredNode::Indexed(indexed) = node else {
+                return Err(codec_err("invalid OPC-UA configured node"));
+            };
+            return Ok(indexed.clone());
+        };
+        let namespace_array = UaNodeId::numeric(0, 2255);
+        let req_header = RequestHeader::new(self.auth_token.clone(), 4, self.timeout_ms);
+        let payload = encode_read_request(&req_header, &namespace_array)?;
+        let bytes = self
+            .exchange_msg(NODE_READ_REQUEST, NODE_READ_RESPONSE, &payload)
+            .await?;
+        let (header, results) = decode_read_response(&mut ByteCursor::new(&bytes))?;
+        header.verify_service_result()?;
+        let [value] = results.as_slice() else {
+            return Err(codec_err(
+                "OPC-UA NamespaceArray read must return one value",
+            ));
+        };
+        if value.status.is_some_and(|status| !status.is_good()) {
+            return Err(codec_err("OPC-UA NamespaceArray read failed"));
+        }
+        let Some(Variant::StringArray(values)) = &value.value else {
+            return Err(codec_err("OPC-UA NamespaceArray must be a string array"));
+        };
+        Ok(identifier.with_namespace(namespace_index(uri, values)?))
+    }
+
+    async fn read_configured(
+        &mut self,
+        node: &ConfiguredNode,
+        expected_type: DataType,
+    ) -> Result<TagValue, GateError> {
+        let resolved = self.resolve_configured_node(node).await?;
+        self.read_value(&resolved, expected_type).await
+    }
+
+    async fn write_configured(
+        &mut self,
+        node: &ConfiguredNode,
+        value: &TagValue,
+    ) -> Result<(), GateError> {
+        let resolved = self.resolve_configured_node(node).await?;
+        self.write_value(&resolved, value).await
     }
 
     async fn read_value(
@@ -1538,6 +1642,240 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<(FrameHeader, Vec<u8>)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn configured_node_accepts_index_and_uri_identifiers() {
+        for id in [
+            "i=42",
+            "s=Tank.Level",
+            "g=72962b91-fa75-4ae6-8d28-b404dc7daf63",
+            "b=AQID",
+        ] {
+            let raw = format!("nsu=urn:plant:line1;{id}");
+            assert!(matches!(
+                super::ConfiguredNode::parse(&raw),
+                Ok(super::ConfiguredNode::Uri { .. })
+            ));
+        }
+        assert!(matches!(
+            super::ConfiguredNode::parse("ns=2;s=Tank.Level"),
+            Ok(super::ConfiguredNode::Indexed(_))
+        ));
+        for raw in [
+            "nsu=;s=x",
+            "nsu=not-a-uri;s=x",
+            "nsu=urn:bad uri;s=x",
+            "nsu=urn:plant",
+            "nsu=urn:plant;i=-1",
+            "nsu=urn:plant;s=",
+        ] {
+            assert!(super::ConfiguredNode::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn namespace_uri_resolution_is_exact_and_fails_closed() {
+        let first = vec![
+            Some("http://opcfoundation.org/UA/".to_owned()),
+            Some("urn:plant".to_owned()),
+        ];
+        let reordered = vec![
+            Some("http://opcfoundation.org/UA/".to_owned()),
+            Some("urn:other".to_owned()),
+            Some("urn:plant".to_owned()),
+        ];
+        assert_eq!(super::namespace_index("urn:plant", &first).unwrap(), 1);
+        assert_eq!(super::namespace_index("urn:plant", &reordered).unwrap(), 2);
+        drop(super::namespace_index("urn:Plant", &first).unwrap_err());
+        drop(
+            super::namespace_index(
+                "urn:plant",
+                &[Some("urn:plant".to_owned()), Some("urn:plant".to_owned())],
+            )
+            .unwrap_err(),
+        );
+        drop(
+            super::namespace_index("urn:plant", &[None, Some("urn:plant".to_owned())]).unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn uri_reads_resolve_current_namespace_array_before_target() {
+        use super::super::codec::{DataValue, Variant};
+        use super::super::protocol::{ResponseHeader, decode_read_request, encode_read_response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for step in 0..5 {
+                let (_, body) = read_frame_timed(&mut stream).await;
+                let (channel_id, token_id, sequence_number, request_id, service, offset) =
+                    decode_symmetric_prefix(&body).unwrap();
+                assert_eq!(service, super::NODE_READ_REQUEST);
+                let (_, items) =
+                    decode_read_request(&mut super::ByteCursor::new(&body[offset..])).unwrap();
+                let node = &items[0].node_id;
+                let value = match step {
+                    0 | 2 | 4 => {
+                        assert_eq!(*node, super::UaNodeId::numeric(0, 2255));
+                        let uris = match step {
+                            0 => vec![
+                                Some("urn:standard".to_owned()),
+                                Some("urn:plant".to_owned()),
+                            ],
+                            2 => vec![
+                                Some("urn:standard".to_owned()),
+                                Some("urn:other".to_owned()),
+                                Some("urn:plant".to_owned()),
+                            ],
+                            _ => vec![Some("urn:standard".to_owned())],
+                        };
+                        Variant::StringArray(uris)
+                    }
+                    1 | 3 => {
+                        let ns = if step == 1 { 1 } else { 2 };
+                        assert_eq!(
+                            *node,
+                            super::UaNodeId::parse(&format!("ns={ns};s=Level")).unwrap()
+                        );
+                        Variant::Double(42.0)
+                    }
+                    _ => panic!("unexpected step"),
+                };
+                let response = encode_read_response(
+                    &ResponseHeader::ok(request_id),
+                    &[DataValue::from_variant(value)],
+                )
+                .unwrap();
+                write_sym_msg(
+                    &mut stream,
+                    super::SymmetricHeader {
+                        channel_id,
+                        token_id,
+                        sequence_number,
+                        request_id,
+                    },
+                    super::NODE_READ_RESPONSE,
+                    &response,
+                )
+                .await;
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut session = test_plaintext_session(stream);
+        let node = super::ConfiguredNode::parse("nsu=urn:plant;s=Level").unwrap();
+        let first = session
+            .read_configured(&node, super::DataType::Float64)
+            .await
+            .unwrap();
+        let second = session
+            .read_configured(&node, super::DataType::Float64)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        drop(
+            session
+                .read_configured(&node, super::DataType::Float64)
+                .await
+                .unwrap_err(),
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uri_write_uses_resolved_node_for_type_and_value() {
+        use super::super::codec::{DataValue, StatusCode, Variant};
+        use super::super::protocol::{
+            ResponseHeader, decode_read_request, decode_write_request, encode_read_response,
+            encode_write_response,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for step in 0..4 {
+                let (_, body) = read_frame_timed(&mut stream).await;
+                let (channel_id, token_id, sequence_number, request_id, service, offset) =
+                    decode_symmetric_prefix(&body).unwrap();
+                let mut cursor = super::ByteCursor::new(&body[offset..]);
+                let (response_type, response) = if step == 2 {
+                    assert_eq!(service, super::NODE_WRITE_REQUEST);
+                    let (_, items) = decode_write_request(&mut cursor).unwrap();
+                    assert_eq!(
+                        items[0].node_id,
+                        super::UaNodeId::parse("ns=2;s=Target").unwrap()
+                    );
+                    assert_eq!(items[0].value.value, Some(Variant::Int32(42)));
+                    (
+                        super::NODE_WRITE_RESPONSE,
+                        encode_write_response(&ResponseHeader::ok(request_id), &[StatusCode::GOOD])
+                            .unwrap(),
+                    )
+                } else {
+                    assert_eq!(service, super::NODE_READ_REQUEST);
+                    let (_, items) = decode_read_request(&mut cursor).unwrap();
+                    let value = match step {
+                        0 | 3 => {
+                            assert_eq!(items[0].node_id, super::UaNodeId::numeric(0, 2255));
+                            let mut uris = vec![
+                                Some("urn:standard".to_owned()),
+                                Some("urn:other".to_owned()),
+                            ];
+                            if step == 0 {
+                                uris.push(Some("urn:plant".to_owned()));
+                            }
+                            Variant::StringArray(uris)
+                        }
+                        1 => {
+                            assert_eq!(
+                                items[0].node_id,
+                                super::UaNodeId::parse("ns=2;s=Target").unwrap()
+                            );
+                            assert_eq!(items[0].attribute_id, super::ATTRIBUTE_ID_DATA_TYPE);
+                            Variant::NodeId(super::UaNodeId::numeric(0, 6))
+                        }
+                        _ => panic!("unexpected step"),
+                    };
+                    (
+                        super::NODE_READ_RESPONSE,
+                        encode_read_response(
+                            &ResponseHeader::ok(request_id),
+                            &[DataValue::from_variant(value)],
+                        )
+                        .unwrap(),
+                    )
+                };
+                write_sym_msg(
+                    &mut stream,
+                    super::SymmetricHeader {
+                        channel_id,
+                        token_id,
+                        sequence_number,
+                        request_id,
+                    },
+                    response_type,
+                    &response,
+                )
+                .await;
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut session = test_plaintext_session(stream);
+        let node = super::ConfiguredNode::parse("nsu=urn:plant;s=Target").unwrap();
+        session
+            .write_configured(&node, &super::TagValue::Int64(42))
+            .await
+            .unwrap();
+        drop(
+            session
+                .write_configured(&node, &super::TagValue::Int64(42))
+                .await
+                .unwrap_err(),
+        );
+        server.await.unwrap();
+    }
+
     use super::super::protocol::decode_symmetric_prefix;
     use super::{DEFAULT_OPCUA_PORT, OpcuaAuth, opcua_wire_endpoint_url, parse_opcua_endpoint};
     use ot_mcp_gate_core::domain::error::GateError;

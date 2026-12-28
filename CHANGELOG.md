@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support OPC-UA `nsu=<uri>;i=/s=/g=/b=` policy node addresses, resolving the
+  namespace against the current server's NamespaceArray and failing closed on
+  missing or ambiguous URIs. Existing indexed node addresses remain supported.
+
 ## [0.2.1] - 2026-12-28
 
 ### Fixed

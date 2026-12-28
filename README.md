@@ -90,6 +90,13 @@ assets:
           max: 1200.0
 ```
 
+OPC-UA nodes also accept a namespace URI, for example
+`nsu=urn:plant:line1;s=Filler01.SpeedRPM` (also `i=`, `g=`, and `b=`).
+The URI must be absolute and cannot contain a literal semicolon. The connector
+reads the server's NamespaceArray before resolving each URI-based operation.
+Missing, null, or ambiguous entries fail closed. Existing `ns=` addresses remain
+supported, but their indexes can change after server reconfiguration or restart.
+
 Credentials, certificates, and DMZ IP egress allowlists stay isolated outside Web-UI-editable `policy.yaml` in a host-only `connections.yaml` passed via `--connections ./connections.yaml --certs-dir ./certs`:
 
 ```yaml

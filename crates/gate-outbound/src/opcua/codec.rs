@@ -446,14 +446,22 @@ impl<'a> ByteCursor<'a> {
         Ok(StatusCode(self.read_u32()?))
     }
 
-    /// Reads a scalar OPC-UA [`Variant`], rejecting arrays and unsupported type IDs.
+    /// Reads a scalar OPC-UA [`Variant`] or a one-dimensional string array.
     ///
     /// # Errors
     ///
-    /// Returns [`GateError::ConnectorError`] for array flags, unsupported type
-    /// IDs, or truncated payloads.
+    /// Returns [`GateError::ConnectorError`] for unsupported flags or type IDs,
+    /// oversized arrays, or truncated payloads.
     pub fn read_variant(&mut self) -> Result<Variant, GateError> {
         let encoding = self.read_u8()?;
+        if encoding == (0x80 | VARIANT_TYPE_STRING) {
+            let count = self.read_array_len(MAX_ARRAY_LEN)?;
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(self.read_ua_string(MAX_STRING_BYTES)?);
+            }
+            return Ok(Variant::StringArray(values));
+        }
         if (encoding & !VARIANT_TYPE_MASK) != 0 {
             return Err(codec_err(format!(
                 "unsupported OPC-UA Variant flags in encoding byte 0x{encoding:02X}"
@@ -789,7 +797,12 @@ impl ByteWriter {
     ///
     /// Returns [`GateError::ConnectorError`] if a string variant overflows `i32`.
     pub fn write_variant(&mut self, variant: &Variant) -> Result<(), GateError> {
-        self.write_u8(variant.type_id());
+        let encoding = if matches!(variant, Variant::StringArray(_)) {
+            variant.type_id() | 0x80
+        } else {
+            variant.type_id()
+        };
+        self.write_u8(encoding);
         match variant {
             Variant::Boolean(v) => self.write_bool(*v),
             Variant::SByte(v) => self.write_i8(*v),
@@ -803,6 +816,17 @@ impl ByteWriter {
             Variant::Float(v) => self.write_f32(*v),
             Variant::Double(v) => self.write_f64(*v),
             Variant::String(v) => self.write_ua_string(v.as_deref())?,
+            Variant::StringArray(values) => {
+                let count = i32::try_from(values.len())
+                    .map_err(|err| codec_err(format!("OPC-UA string array length: {err}")))?;
+                if values.len() > MAX_ARRAY_LEN {
+                    return Err(codec_err("OPC-UA string array exceeds maximum length"));
+                }
+                self.write_i32(count);
+                for value in values {
+                    self.write_ua_string(value.as_deref())?;
+                }
+            }
             Variant::NodeId(node_id) => self.write_node_id(node_id)?,
         }
         Ok(())
@@ -890,6 +914,27 @@ pub enum UaNodeId {
 }
 
 impl UaNodeId {
+    pub(crate) fn with_namespace(&self, namespace: u16) -> Self {
+        match self {
+            Self::Numeric { identifier, .. } => Self::Numeric {
+                namespace,
+                identifier: *identifier,
+            },
+            Self::String { identifier, .. } => Self::String {
+                namespace,
+                identifier: identifier.clone(),
+            },
+            Self::Guid { identifier, .. } => Self::Guid {
+                namespace,
+                identifier: *identifier,
+            },
+            Self::ByteString { identifier, .. } => Self::ByteString {
+                namespace,
+                identifier: identifier.clone(),
+            },
+        }
+    }
+
     /// Constructs a numeric [`UaNodeId`].
     #[must_use]
     pub const fn numeric(namespace: u16, identifier: u32) -> Self {
@@ -1462,6 +1507,8 @@ pub enum Variant {
     Double(f64),
     /// Optional UTF-8 string value (type ID 12).
     String(Option<String>),
+    /// One-dimensional array of optional strings, used for `NamespaceArray`.
+    StringArray(Vec<Option<String>>),
     /// OPC-UA `NodeId` value (type ID 17), used when reading `AttributeId::DataType`.
     NodeId(UaNodeId),
 }
@@ -1482,12 +1529,12 @@ impl Variant {
             Self::UInt64(_) => VARIANT_TYPE_UINT64,
             Self::Float(_) => VARIANT_TYPE_FLOAT,
             Self::Double(_) => VARIANT_TYPE_DOUBLE,
-            Self::String(_) => VARIANT_TYPE_STRING,
+            Self::String(_) | Self::StringArray(_) => VARIANT_TYPE_STRING,
             Self::NodeId(_) => VARIANT_TYPE_NODE_ID,
         }
     }
 
-    /// Returns the scalar [`OpcuaScalarType`] for scalar variants, or `None` for `NodeId`.
+    /// Returns the scalar [`OpcuaScalarType`], or `None` for non-scalar variants.
     #[must_use]
     pub const fn scalar_type(&self) -> Option<OpcuaScalarType> {
         match self {
@@ -1503,7 +1550,7 @@ impl Variant {
             Self::Float(_) => Some(OpcuaScalarType::Float),
             Self::Double(_) => Some(OpcuaScalarType::Double),
             Self::String(_) => Some(OpcuaScalarType::String),
-            Self::NodeId(_) => None,
+            Self::NodeId(_) | Self::StringArray(_) => None,
         }
     }
 
@@ -1532,6 +1579,7 @@ impl Variant {
             Self::Double(v) => TagValue::float64(*v),
             Self::String(Some(text)) => Ok(TagValue::String(text.clone())),
             Self::String(None) => Err(codec_err("OPC-UA string variant is null")),
+            Self::StringArray(_) => Err(codec_err("OPC-UA string array is not a scalar tag value")),
             Self::NodeId(_) => Err(codec_err("OPC-UA NodeId variant is not a scalar tag value")),
         }
     }
@@ -1671,6 +1719,29 @@ impl DataValue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn string_array_roundtrip_and_rejects_malformed_wire() {
+        let value = Variant::StringArray(vec![Some("urn:plant".to_owned()), None]);
+        let mut writer = ByteWriter::new();
+        writer.write_variant(&value).unwrap();
+        let bytes = writer.into_bytes();
+        assert_eq!(ByteCursor::new(&bytes).read_variant().unwrap(), value);
+        drop(
+            ByteCursor::new(&bytes)
+                .read_variant()
+                .unwrap()
+                .to_tag_value()
+                .unwrap_err(),
+        );
+        for malformed in [
+            vec![0x8c, 1, 0, 0, 0],
+            vec![0x8c, 0xff, 0xff, 0xff, 0x7f],
+            vec![0xcc, 0, 0, 0, 0],
+        ] {
+            drop(ByteCursor::new(&malformed).read_variant().unwrap_err());
+        }
+    }
+
     use super::{
         ByteCursor, ByteWriter, DataValue, LocalizedText, MAX_STRING_BYTES, OpcuaScalarType,
         QualifiedName, StatusCode, UaNodeId, Variant,
