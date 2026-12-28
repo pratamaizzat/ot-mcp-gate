@@ -53,6 +53,7 @@ const VARIANT_TYPE_NODE_ID: u8 = 17;
 const VARIANT_TYPE_MASK: u8 = 0x3F;
 
 const STATUS_SEVERITY_MASK: u32 = 0xC000_0000;
+const STATUS_CODE_MASK: u32 = 0xFFFF_0000;
 
 /// Helper constructing a [`GateError::ConnectorError`] with a message.
 pub(crate) fn codec_err(reason: impl Into<String>) -> GateError {
@@ -1273,16 +1274,42 @@ impl StatusCode {
     /// Status code indicating success (`0x0000_0000`).
     pub const GOOD: Self = Self(0);
 
+    /// Status code indicating an invalid or expired secure channel (`0x8022_0000`).
+    pub const BAD_SECURE_CHANNEL_ID_INVALID: Self = Self(0x8022_0000);
+
+    /// Status code indicating an invalid or expired session (`0x8025_0000`).
+    pub const BAD_SESSION_ID_INVALID: Self = Self(0x8025_0000);
+
+    /// Status code indicating the session was closed by the client or server (`0x8026_0000`).
+    pub const BAD_SESSION_CLOSED: Self = Self(0x8026_0000);
+
+    /// Status code indicating the session has not been activated (`0x8027_0000`).
+    pub const BAD_SESSION_NOT_ACTIVATED: Self = Self(0x8027_0000);
+
     /// Status code indicating an unknown `NodeId` (`0x8034_0000`).
     pub const BAD_NODE_ID_UNKNOWN: Self = Self(0x8034_0000);
 
     /// Status code indicating a value data type mismatch (`0x8074_0000`).
     pub const BAD_TYPE_MISMATCH: Self = Self(0x8074_0000);
 
+    /// Status code indicating the secure channel has been closed (`0x8086_0000`).
+    pub const BAD_SECURE_CHANNEL_CLOSED: Self = Self(0x8086_0000);
+
     /// Returns `true` when both severity bits (`0xC000_0000`) are zero.
     #[must_use]
     pub const fn is_good(self) -> bool {
         (self.0 & STATUS_SEVERITY_MASK) == 0
+    }
+
+    /// Returns `true` when the upper 16-bit status code identifies a dead session or channel.
+    #[must_use]
+    pub const fn is_dead_session_or_channel(self) -> bool {
+        let code = self.0 & STATUS_CODE_MASK;
+        code == Self::BAD_SECURE_CHANNEL_ID_INVALID.0
+            || code == Self::BAD_SESSION_ID_INVALID.0
+            || code == Self::BAD_SESSION_CLOSED.0
+            || code == Self::BAD_SESSION_NOT_ACTIVATED.0
+            || code == Self::BAD_SECURE_CHANNEL_CLOSED.0
     }
 }
 
@@ -2360,5 +2387,34 @@ mod tests {
                 actual: "int64"
             })
         ));
+    }
+
+    #[test]
+    fn status_code_dead_session_or_channel_classification() {
+        for dead in [
+            StatusCode::BAD_SECURE_CHANNEL_ID_INVALID,
+            StatusCode::BAD_SESSION_ID_INVALID,
+            StatusCode::BAD_SESSION_CLOSED,
+            StatusCode::BAD_SESSION_NOT_ACTIVATED,
+            StatusCode::BAD_SECURE_CHANNEL_CLOSED,
+            StatusCode(0x8025_0001),
+            StatusCode(0x8086_00FF),
+        ] {
+            assert!(
+                dead.is_dead_session_or_channel(),
+                "expected {dead} to be classified as dead session/channel"
+            );
+        }
+        for alive in [
+            StatusCode::GOOD,
+            StatusCode(0x8009_0000),
+            StatusCode::BAD_NODE_ID_UNKNOWN,
+            StatusCode::BAD_TYPE_MISMATCH,
+        ] {
+            assert!(
+                !alive.is_dead_session_or_channel(),
+                "expected {alive} not to be classified as dead session/channel"
+            );
+        }
     }
 }

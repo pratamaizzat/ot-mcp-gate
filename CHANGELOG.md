@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Replace expired or invalid OPC-UA sessions automatically instead of failing reads and approved writes with `BadSessionIdInvalid` until restart: classify dead session/channel status codes (`0x8022_0000`, `0x8025_0000`, `0x8026_0000`, `0x8027_0000`, `0x8086_0000`) via typed `StatusCode::is_dead_session_or_channel` across both `ServiceFault` and `ResponseHeader.service_result` with a single bounded reconnect-and-retry, and honor `CreateSessionResponse.revised_session_timeout` by proactively replacing idle-expired sessions at 75% of the revised timeout before issuing the next request (#39).
+
 ## [0.2.1] - 2026-12-28
 
 ### Fixed
