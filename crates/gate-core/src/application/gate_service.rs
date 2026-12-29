@@ -388,6 +388,7 @@ impl GateService {
             | GateError::ApprovalRejected { .. }
             | GateError::AuditFailed { .. }
             | GateError::ConnectorError { .. }
+            | GateError::WriteOutcomeUnknown { .. }
             | GateError::PolicyStoreError { .. }
             | GateError::InternalLockPoisoned { .. }) => AuditEvent::ReadDenied {
                 timestamp_utc_ms: ts,
@@ -710,6 +711,11 @@ impl GateService {
     ) -> Result<HitlRequest, GateError> {
         let now_mono = self.clock.monotonic_now();
         let now_utc = self.clock.now_utc_ms();
+        let outcome_unknown = matches!(err, GateError::WriteOutcomeUnknown { .. });
+        if outcome_unknown {
+            self.coalescer
+                .invalidate(&approved_req.asset_path, &approved_req.tag_name);
+        }
         let (outcome, changed) =
             self.record_breaker_failure(&approved_req.asset_path, permit, now_mono);
         if outcome == FailureOutcome::TrippedToOpen {
@@ -730,16 +736,28 @@ impl GateService {
         let (failed_req, sender) =
             self.hitl
                 .mark_failed(&approved_req.id, err.to_string(), now_utc)?;
-        self.audit(AuditEvent::WriteFailed {
-            timestamp_utc_ms: now_utc,
-            approval_id: failed_req.id.clone(),
-            operator_id,
-            asset_path: failed_req.asset_path.clone(),
-            tag_name: failed_req.tag_name.clone(),
-            reason: err.to_string(),
-            transport_security,
-        })
-        .await?;
+        let audit_event = if outcome_unknown {
+            AuditEvent::WriteOutcomeUnknown {
+                timestamp_utc_ms: now_utc,
+                approval_id: failed_req.id.clone(),
+                operator_id,
+                asset_path: failed_req.asset_path.clone(),
+                tag_name: failed_req.tag_name.clone(),
+                reason: err.to_string(),
+                transport_security,
+            }
+        } else {
+            AuditEvent::WriteFailed {
+                timestamp_utc_ms: now_utc,
+                approval_id: failed_req.id.clone(),
+                operator_id,
+                asset_path: failed_req.asset_path.clone(),
+                tag_name: failed_req.tag_name.clone(),
+                reason: err.to_string(),
+                transport_security,
+            }
+        };
+        self.audit(audit_event).await?;
         if let Some(tx) = sender {
             tx.send(Err(err.clone()));
         }
@@ -1421,6 +1439,7 @@ mod tests {
         writes: AtomicUsize,
         fail_reads: AtomicBool,
         fail_writes: AtomicBool,
+        unknown_writes: AtomicBool,
     }
 
     impl MockConnector {
@@ -1430,6 +1449,7 @@ mod tests {
                 writes: AtomicUsize::new(0),
                 fail_reads: AtomicBool::new(false),
                 fail_writes: AtomicBool::new(false),
+                unknown_writes: AtomicBool::new(false),
             }
         }
     }
@@ -1461,7 +1481,11 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), GateError>> {
             Box::pin(async move {
                 let _ = self.writes.fetch_add(1, Ordering::SeqCst);
-                if self.fail_writes.load(Ordering::SeqCst) {
+                if self.unknown_writes.load(Ordering::SeqCst) {
+                    Err(GateError::WriteOutcomeUnknown {
+                        reason: "tcp dropped after write send".to_owned(),
+                    })
+                } else if self.fail_writes.load(Ordering::SeqCst) {
                     Err(GateError::ConnectorError {
                         reason: "write timeout".to_owned(),
                     })
@@ -2056,5 +2080,77 @@ mod tests {
             block_on(fx.service.current_policy()).unwrap().default_mode,
             PolicyMode::ReadOnly
         );
+    }
+
+    #[test]
+    fn write_outcome_unknown_audits_invalidates_coalescer_and_marks_failed() {
+        let fx = build_fixture(PolicyMode::HitlWrites, 10, 5_000);
+        let sp_read = ReadTagRequest {
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp").unwrap(),
+        };
+        let first_read = block_on(fx.service.read_tag(sp_read.clone())).unwrap();
+        assert!(!first_read.coalesced);
+        let cached_read = block_on(fx.service.read_tag(sp_read.clone())).unwrap();
+        assert!(cached_read.coalesced);
+        assert_eq!(fx.connector.reads.load(Ordering::SeqCst), 1);
+
+        fx.connector.unknown_writes.store(true, Ordering::SeqCst);
+        let mut fut = fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp").unwrap(),
+            value: TagValue::float64(42.0).unwrap(),
+            reason: Some("pulse".to_owned()),
+        });
+        assert_eq!(poll_once(&mut fut), Poll::Pending);
+        let pending = block_on(fx.service.list_pending_approvals()).unwrap();
+        let approval_id = pending[0].id.clone();
+
+        let approve_res = block_on(fx.service.approve_write(ApproveWriteRequest {
+            approval_id: approval_id.clone(),
+            operator_id: OperatorId::parse("op-1").unwrap(),
+            note: None,
+        }));
+        assert!(matches!(
+            approve_res,
+            Err(GateError::WriteOutcomeUnknown { .. })
+        ));
+        assert!(matches!(
+            poll_once(&mut fut),
+            Poll::Ready(Err(GateError::WriteOutcomeUnknown { .. }))
+        ));
+
+        let status = block_on(fx.service.get_approval_status(approval_id)).unwrap();
+        assert_eq!(status.state.as_str(), "failed");
+        let health = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(
+            health[0].breaker.state,
+            crate::domain::circuit_breaker::BreakerState::Closed {
+                consecutive_failures: 1
+            }
+        );
+        assert!(
+            fx.audit
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, AuditEvent::WriteOutcomeUnknown { .. }))
+        );
+        assert!(
+            !fx.audit
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, AuditEvent::WriteFailed { .. }))
+        );
+
+        let after_read = block_on(fx.service.read_tag(sp_read)).unwrap();
+        assert!(!after_read.coalesced);
+        assert_eq!(fx.connector.reads.load(Ordering::SeqCst), 2);
     }
 }

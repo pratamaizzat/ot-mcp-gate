@@ -204,6 +204,23 @@ pub enum AuditEvent {
         /// Non-secret summary of negotiated/configured transport security posture.
         transport_security: Option<String>,
     },
+    /// An approved OT write may have been transmitted, so execution outcome is unknown.
+    WriteOutcomeUnknown {
+        /// Event UTC epoch milliseconds.
+        timestamp_utc_ms: u64,
+        /// Approval identifier.
+        approval_id: ApprovalId,
+        /// Approving operator identifier.
+        operator_id: OperatorId,
+        /// Target asset path.
+        asset_path: Isa95Path,
+        /// Target tag name.
+        tag_name: TagName,
+        /// Underlying failure or timeout message.
+        reason: String,
+        /// Non-secret summary of negotiated/configured transport security posture.
+        transport_security: Option<String>,
+    },
     /// A read-only approval status query succeeded.
     ApprovalStatusQueried {
         /// Event UTC epoch milliseconds.
@@ -292,6 +309,9 @@ impl AuditEvent {
             | Self::WriteFailed {
                 timestamp_utc_ms, ..
             }
+            | Self::WriteOutcomeUnknown {
+                timestamp_utc_ms, ..
+            }
             | Self::ApprovalStatusQueried {
                 timestamp_utc_ms, ..
             }
@@ -322,5 +342,15 @@ mod tests {
             count: 2,
         };
         assert_eq!(event.timestamp_utc_ms(), 42_000);
+        let unknown = AuditEvent::WriteOutcomeUnknown {
+            timestamp_utc_ms: 99_000,
+            approval_id: super::ApprovalId::new("req_1"),
+            operator_id: super::OperatorId::parse("op-1").unwrap(),
+            asset_path: super::Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: super::TagName::parse("sp").unwrap(),
+            reason: "connection reset after WriteRequest".to_owned(),
+            transport_security: None,
+        };
+        assert_eq!(unknown.timestamp_utc_ms(), 99_000);
     }
 }

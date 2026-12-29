@@ -1072,6 +1072,7 @@ fn map_gate_error_status(err: &GateError) -> (StatusCode, &'static str) {
         GateError::BreakerOpen { .. } => (StatusCode::SERVICE_UNAVAILABLE, "breaker_open"),
         GateError::AuditFailed { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "audit_failed"),
         GateError::ConnectorError { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "connector_error"),
+        GateError::WriteOutcomeUnknown { .. } => (StatusCode::BAD_GATEWAY, "write_outcome_unknown"),
         GateError::PolicyStoreError { .. } => {
             (StatusCode::INTERNAL_SERVER_ERROR, "policy_store_error")
         }
@@ -1181,6 +1182,12 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(map_gate_error_status(&err).0, expected);
         }
+        assert_eq!(
+            map_gate_error_status(&GateError::WriteOutcomeUnknown {
+                reason: "connection lost after send".to_owned(),
+            }),
+            (StatusCode::BAD_GATEWAY, "write_outcome_unknown")
+        );
     }
 
     #[test]
@@ -1245,6 +1252,12 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
+                GateError::WriteOutcomeUnknown {
+                    reason: "connection lost after send".to_owned(),
+                },
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
                 GateError::PolicyStoreError {
                     reason: "io".to_owned(),
                 },
@@ -1259,6 +1272,12 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(map_gate_error_status(&err).0, expected);
         }
+        assert_eq!(
+            map_gate_error_status(&GateError::WriteOutcomeUnknown {
+                reason: "connection lost after send".to_owned(),
+            }),
+            (StatusCode::BAD_GATEWAY, "write_outcome_unknown")
+        );
     }
 
     #[test]

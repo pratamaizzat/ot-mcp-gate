@@ -1969,4 +1969,190 @@ mod tests {
         connector.shutdown().await;
         srv.abort();
     }
+
+    async fn serve_connection_dropping_after_svc(
+        mut stream: tokio::net::TcpStream,
+        config: MockServerConfig,
+        drop_svc: u32,
+        drop_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        observed_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<(), String> {
+        use super::{
+            MOCK_CHANNEL_ID, MOCK_TOKEN_ID, SymmetricHeader, decode_symmetric_prefix,
+            encode_opn_frame, encode_symmetric_frame, handle_service,
+        };
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+
+        let (hel_hdr, hel_body) = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
+        if hel_hdr.msg_type != MessageType::Hel {
+            return Err("expected HEL".to_owned());
+        }
+        let hel = HelloMessage::decode_body(&hel_body).map_err(|e| e.to_string())?;
+        let ack = AckMessage {
+            protocol_version: PROTOCOL_VERSION,
+            receive_buffer_size: DEFAULT_BUFFER_SIZE,
+            send_buffer_size: DEFAULT_BUFFER_SIZE,
+            max_message_size: u32::try_from(MAX_MESSAGE_SIZE).unwrap(),
+            max_chunk_count: DEFAULT_MAX_CHUNK_COUNT,
+        };
+        stream
+            .write_all(&ack.encode_frame().unwrap())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let (_opn_hdr, _opn_body) = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
+        let opn_resp = OpenSecureChannelResponse {
+            response_header: ResponseHeader::ok(1),
+            server_protocol_version: PROTOCOL_VERSION,
+            channel_id: MOCK_CHANNEL_ID,
+            token_id: MOCK_TOKEN_ID,
+            created_at: 0,
+            revised_lifetime: 60_000,
+            server_nonce: None,
+        };
+        let opn_frame = encode_opn_frame(
+            MOCK_CHANNEL_ID,
+            1,
+            1,
+            NODE_OPEN_SECURE_CHANNEL_RESPONSE,
+            &opn_resp.encode().map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        stream
+            .write_all(&opn_frame)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        while let Ok((hdr, body)) = read_frame(&mut stream).await {
+            if hdr.msg_type != MessageType::Msg {
+                break;
+            }
+            let (_ch, _tok, seq, req_id, msg_svc, offset) =
+                decode_symmetric_prefix(&body).map_err(|e| e.to_string())?;
+            if msg_svc == drop_svc {
+                observed_count.fetch_add(1, Ordering::SeqCst);
+                if drop_armed.swap(false, Ordering::SeqCst) {
+                    drop(stream);
+                    return Ok(());
+                }
+            }
+            let (resp_node_id, resp_body) =
+                handle_service(msg_svc, &body[offset..], &config, &hel.endpoint_url)?;
+            let resp_frame = encode_symmetric_frame(
+                MessageType::Msg,
+                SymmetricHeader {
+                    channel_id: MOCK_CHANNEL_ID,
+                    token_id: MOCK_TOKEN_ID,
+                    sequence_number: seq,
+                    request_id: req_id,
+                },
+                resp_node_id,
+                &resp_body,
+            )
+            .map_err(|e| e.to_string())?;
+            stream
+                .write_all(&resp_frame)
+                .await
+                .map_err(|e| e.to_string())?;
+            if msg_svc == NODE_CLOSE_SESSION_REQUEST {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_send_write_drop_returns_outcome_unknown_while_read_drop_retries() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener_w = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri_w =
+            EndpointUri::parse(&format!("opcua://{}", listener_w.local_addr().unwrap())).unwrap();
+        let drop_w = Arc::new(AtomicBool::new(true));
+        let writes_seen = Arc::new(AtomicUsize::new(0));
+        let cfg_w = MockServerConfig::new(sample_nodes(), None);
+        let write_drop_flag = Arc::clone(&drop_w);
+        let writes_seen_srv = Arc::clone(&writes_seen);
+        let srv_w = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener_w.accept().await else {
+                    break;
+                };
+                let _res = serve_connection_dropping_after_svc(
+                    stream,
+                    cfg_w.clone(),
+                    NODE_WRITE_REQUEST,
+                    Arc::clone(&write_drop_flag),
+                    Arc::clone(&writes_seen_srv),
+                )
+                .await;
+            }
+        });
+
+        let connector_w = OpcuaConnector::new(OpcuaConfig::default());
+        assert_eq!(
+            connector_w
+                .read(&uri_w, "ns=2;s=ValveSetpoint", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(10)
+        );
+        let err = connector_w
+            .write(&uri_w, "ns=2;s=ValveSetpoint", &TagValue::Int64(55))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GateError::WriteOutcomeUnknown { .. }),
+            "expected WriteOutcomeUnknown, got {err:?}"
+        );
+        assert_eq!(writes_seen.load(Ordering::SeqCst), 1);
+        connector_w.shutdown().await;
+        srv_w.abort();
+
+        let listener_r = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri_r =
+            EndpointUri::parse(&format!("opcua://{}", listener_r.local_addr().unwrap())).unwrap();
+        let drop_r = Arc::new(AtomicBool::new(false));
+        let reads_seen = Arc::new(AtomicUsize::new(0));
+        let cfg_r = MockServerConfig::new(sample_nodes(), None);
+        let read_drop_flag = Arc::clone(&drop_r);
+        let reads_seen_srv = Arc::clone(&reads_seen);
+        let srv_r = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener_r.accept().await else {
+                    break;
+                };
+                let _res = serve_connection_dropping_after_svc(
+                    stream,
+                    cfg_r.clone(),
+                    NODE_READ_REQUEST,
+                    Arc::clone(&read_drop_flag),
+                    Arc::clone(&reads_seen_srv),
+                )
+                .await;
+            }
+        });
+
+        let connector_r = OpcuaConnector::new(OpcuaConfig::default());
+        assert_eq!(
+            connector_r
+                .read(&uri_r, "ns=2;s=ValveSetpoint", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(10)
+        );
+        drop_r.store(true, Ordering::SeqCst);
+        assert_eq!(
+            connector_r
+                .read(&uri_r, "ns=2;s=ValveSetpoint", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(10)
+        );
+        assert_eq!(reads_seen.load(Ordering::SeqCst), 3);
+        connector_r.shutdown().await;
+        srv_r.abort();
+    }
 }

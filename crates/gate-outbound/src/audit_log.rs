@@ -537,4 +537,45 @@ mod tests {
         let err = verify_audit_bytes(&bytes).unwrap_err();
         assert!(err.to_string().contains("line 2:"));
     }
+
+    #[test]
+    fn write_outcome_unknown_event_roundtrips_and_hashes_cleanly() {
+        use ot_mcp_gate_core::domain::hitl::{ApprovalId, OperatorId};
+        use ot_mcp_gate_core::domain::isa95::Isa95Path;
+        use ot_mcp_gate_core::domain::tag::TagName;
+
+        let event = AuditEvent::WriteOutcomeUnknown {
+            timestamp_utc_ms: 1_700_000_000_123,
+            approval_id: ApprovalId::new("req_9"),
+            operator_id: OperatorId::parse("op-1").unwrap(),
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp").unwrap(),
+            reason: "tcp dropped after WriteRequest".to_owned(),
+            transport_security: Some("opcua:Basic256Sha256/SignAndEncrypt".to_owned()),
+        };
+        let encoded = serialize_canonical_event(&event).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "approval_id": "req_9",
+                "asset_path": "acme/plant1",
+                "operator_id": "op-1",
+                "reason": "tcp dropped after WriteRequest",
+                "tag_name": "sp",
+                "transport_security": "opcua:Basic256Sha256/SignAndEncrypt",
+                "type": "write_outcome_unknown"
+            })
+        );
+        let hash = compute_entry_hash(1, 1_700_000_000_123, GENESIS_PREV_HASH, &encoded).unwrap();
+        let line = super::dto::serialize_envelope_line(
+            1,
+            1_700_000_000_123,
+            GENESIS_PREV_HASH,
+            &hash,
+            &encoded,
+        )
+        .unwrap();
+        let report = verify_audit_bytes(line.as_bytes()).unwrap();
+        assert_eq!(report.verified_entries, 1);
+    }
 }

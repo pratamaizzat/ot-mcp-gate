@@ -429,6 +429,7 @@ const fn gate_error_code(err: &GateError) -> &'static str {
         GateError::ApprovalRejected { .. } => "approval_rejected",
         GateError::AuditFailed { .. } => "audit_failed",
         GateError::ConnectorError { .. } => "connector_error",
+        GateError::WriteOutcomeUnknown { .. } => "write_outcome_unknown",
         GateError::PolicyStoreError { .. } => "policy_store_error",
         GateError::InternalLockPoisoned { .. } => "internal_lock_poisoned",
     }
@@ -759,6 +760,10 @@ mod tests {
             ),
             (GateError::AuditFailed { reason: s() }, "audit_failed"),
             (GateError::ConnectorError { reason: s() }, "connector_error"),
+            (
+                GateError::WriteOutcomeUnknown { reason: s() },
+                "write_outcome_unknown",
+            ),
             (
                 GateError::PolicyStoreError { reason: s() },
                 "policy_store_error",
