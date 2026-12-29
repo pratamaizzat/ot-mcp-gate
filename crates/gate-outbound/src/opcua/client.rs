@@ -1642,6 +1642,118 @@ pub async fn read_frame(stream: &mut TcpStream) -> Result<(FrameHeader, Vec<u8>)
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn namespace_uri_scheme_requires_all_components() {
+        for raw in [
+            "nsu=1urn:plant;s=Level",
+            "nsu=ur_n:plant;s=Level",
+            "nsu=urn:;s=Level",
+            "nsu=urn:bad uri;s=Level",
+            "nsu=urn:bad\turi;s=Level",
+        ] {
+            assert!(super::ConfiguredNode::parse(raw).is_err(), "{raw}");
+        }
+        assert!(matches!(
+            super::ConfiguredNode::parse("nsu=x+.-9:plant;s=Level").unwrap(),
+            super::ConfiguredNode::Uri { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn namespace_array_bad_status_rejects_even_valid_payload() {
+        use super::super::codec::{DataValue, StatusCode, Variant};
+        use super::super::protocol::{ResponseHeader, encode_read_response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, body) = read_frame_timed(&mut stream).await;
+            let (channel_id, token_id, sequence_number, request_id, service, _) =
+                decode_symmetric_prefix(&body).unwrap();
+            assert_eq!(service, super::NODE_READ_REQUEST);
+            let value = DataValue::with_status(
+                Some(Variant::StringArray(vec![Some("urn:plant".to_owned())])),
+                StatusCode::BAD_NODE_ID_UNKNOWN,
+            );
+            let response = encode_read_response(&ResponseHeader::ok(request_id), &[value]).unwrap();
+            write_sym_msg(
+                &mut stream,
+                super::SymmetricHeader {
+                    channel_id,
+                    token_id,
+                    sequence_number,
+                    request_id,
+                },
+                super::NODE_READ_RESPONSE,
+                &response,
+            )
+            .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut session = test_plaintext_session(stream);
+        let node = super::ConfiguredNode::parse("nsu=urn:plant;s=Level").unwrap();
+        let error = session.resolve_configured_node(&node).await.unwrap_err();
+        assert!(error.to_string().contains("NamespaceArray read failed"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uri_write_failure_never_reopens_a_cached_session() {
+        use super::super::codec::{DataValue, Variant};
+        use super::super::protocol::{ResponseHeader, encode_read_response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("opc.tcp://{address}");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, body) = read_frame_timed(&mut stream).await;
+            let (channel_id, token_id, sequence_number, request_id, service, _) =
+                decode_symmetric_prefix(&body).unwrap();
+            assert_eq!(service, super::NODE_READ_REQUEST);
+            let value =
+                DataValue::from_variant(Variant::StringArray(vec![Some("urn:other".to_owned())]));
+            let response = encode_read_response(&ResponseHeader::ok(request_id), &[value]).unwrap();
+            write_sym_msg(
+                &mut stream,
+                super::SymmetricHeader {
+                    channel_id,
+                    token_id,
+                    sequence_number,
+                    request_id,
+                },
+                super::NODE_READ_RESPONSE,
+                &response,
+            )
+            .await;
+            drop(stream);
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .is_err()
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        let slot = connector.session_slot(&endpoint).await;
+        *slot.lock().await = Some(test_plaintext_session(stream));
+        let node = super::ConfiguredNode::parse("nsu=urn:plant;s=Level").unwrap();
+        let result = connector
+            .execute_write(
+                "127.0.0.1",
+                address.port(),
+                &endpoint,
+                &node,
+                &super::TagValue::Int64(42),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(
+            server.await.unwrap(),
+            "URI write failure opened a second connection"
+        );
+    }
+
     #[test]
     fn configured_node_accepts_index_and_uri_identifiers() {
         for id in [
