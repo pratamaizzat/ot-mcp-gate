@@ -1060,7 +1060,21 @@ impl GateInbound for GateService {
                 }
             };
 
-            if let Err(err) = tag.bounds.check(tag.data_type, &request.value) {
+            let value = match request.value.coerce_for_write(tag.data_type) {
+                Ok(coerced) => coerced,
+                Err(err) => {
+                    self.audit(AuditEvent::BoundsDenied {
+                        timestamp_utc_ms: self.clock.now_utc_ms(),
+                        asset_path: request.asset_path,
+                        tag_name: request.tag_name,
+                        reason: err.to_string(),
+                    })
+                    .await?;
+                    return Err(err);
+                }
+            };
+
+            if let Err(err) = tag.bounds.check(tag.data_type, &value) {
                 self.audit(AuditEvent::BoundsDenied {
                     timestamp_utc_ms: self.clock.now_utc_ms(),
                     asset_path: request.asset_path,
@@ -1100,7 +1114,7 @@ impl GateInbound for GateService {
                 asset_path: request.asset_path.clone(),
                 tag_name: request.tag_name.clone(),
                 node: node.clone(),
-                proposed_value: request.value.clone(),
+                proposed_value: value.clone(),
                 expires_at_utc_ms: expires_at_utc,
             })
             .await?;
@@ -1112,7 +1126,7 @@ impl GateInbound for GateService {
                     asset_path: request.asset_path,
                     tag_name: request.tag_name,
                     node,
-                    proposed_value: request.value,
+                    proposed_value: value,
                     bounds,
                     reason: request.reason,
                     created_at_utc_ms: now_utc,
@@ -1440,6 +1454,7 @@ mod tests {
         fail_reads: AtomicBool,
         fail_writes: AtomicBool,
         unknown_writes: AtomicBool,
+        written_values: Mutex<Vec<TagValue>>,
     }
 
     impl MockConnector {
@@ -1450,6 +1465,7 @@ mod tests {
                 fail_reads: AtomicBool::new(false),
                 fail_writes: AtomicBool::new(false),
                 unknown_writes: AtomicBool::new(false),
+                written_values: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1477,10 +1493,11 @@ mod tests {
             &'a self,
             _endpoint: &'a EndpointUri,
             _node: &'a str,
-            _value: &'a TagValue,
+            value: &'a TagValue,
         ) -> BoxFuture<'a, Result<(), GateError>> {
             Box::pin(async move {
                 let _ = self.writes.fetch_add(1, Ordering::SeqCst);
+                self.written_values.lock().unwrap().push(value.clone());
                 if self.unknown_writes.load(Ordering::SeqCst) {
                     Err(GateError::WriteOutcomeUnknown {
                         reason: "tcp dropped after write send".to_owned(),
@@ -2152,5 +2169,231 @@ mod tests {
         let after_read = block_on(fx.service.read_tag(sp_read)).unwrap();
         assert!(!after_read.coalesced);
         assert_eq!(fx.connector.reads.load(Ordering::SeqCst), 2);
+    }
+
+    fn build_coercion_fixture() -> ServiceFixture {
+        let asset = AssetPolicy {
+            path: Isa95Path::parse("acme/plant1").unwrap(),
+            endpoint: EndpointUri::parse("sim://plant1").unwrap(),
+            connection: AssetConnectionPolicy::default(),
+            max_polls_per_second: 10,
+            burst: 10,
+            failure_threshold: 2,
+            cooldown_duration: Duration::from_millis(5_000),
+            coalesce_window_ms: 0,
+            tags: [
+                (
+                    TagName::parse("sp_float").unwrap(),
+                    TagPolicy {
+                        name: TagName::parse("sp_float").unwrap(),
+                        node: "sim:sp_float".to_owned(),
+                        data_type: DataType::Float64,
+                        access: TagAccess::Write,
+                        approval: ApprovalMode::HitlRequired,
+                        units: Some("C".to_owned()),
+                        bounds: ValueBounds {
+                            min: Some(0.0),
+                            max: Some(1_200.0),
+                            allowed_values: None,
+                            max_string_len: None,
+                        },
+                    },
+                ),
+                (
+                    TagName::parse("sp_allowed").unwrap(),
+                    TagPolicy {
+                        name: TagName::parse("sp_allowed").unwrap(),
+                        node: "sim:sp_allowed".to_owned(),
+                        data_type: DataType::Float64,
+                        access: TagAccess::Write,
+                        approval: ApprovalMode::HitlRequired,
+                        units: None,
+                        bounds: ValueBounds {
+                            min: None,
+                            max: None,
+                            allowed_values: Some(vec![
+                                TagValue::float64(50.0).unwrap(),
+                                TagValue::float64(100.0).unwrap(),
+                            ]),
+                            max_string_len: None,
+                        },
+                    },
+                ),
+                (
+                    TagName::parse("sp_int").unwrap(),
+                    TagPolicy {
+                        name: TagName::parse("sp_int").unwrap(),
+                        node: "sim:sp_int".to_owned(),
+                        data_type: DataType::Int64,
+                        access: TagAccess::Write,
+                        approval: ApprovalMode::HitlRequired,
+                        units: None,
+                        bounds: ValueBounds::default(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let policy = Policy::from_assets(PolicyMode::HitlWrites, Some(2), vec![asset]).unwrap();
+        let clock = Arc::new(MockClock::new(1_000));
+        let connector = Arc::new(MockConnector::new());
+        let audit = Arc::new(MockAudit::new());
+        let notifier = Arc::new(MockNotifier::new());
+        let connector_port: Arc<MockConnector> = Arc::clone(&connector);
+        let audit_port: Arc<MockAudit> = Arc::clone(&audit);
+        let notifier_port: Arc<MockNotifier> = Arc::clone(&notifier);
+        let clock_port: Arc<MockClock> = Arc::clone(&clock);
+        let deps = GateDependencies {
+            connector: connector_port,
+            policy_store: Arc::new(MockPolicyStore),
+            audit_sink: audit_port,
+            notifier: notifier_port,
+            clock: clock_port,
+        };
+        let service = Arc::new(
+            GateService::new(
+                policy,
+                GateConfig::new(Duration::from_secs(30)).unwrap(),
+                deps,
+            )
+            .unwrap(),
+        );
+        ServiceFixture {
+            service,
+            clock,
+            connector,
+            audit,
+            notifier,
+        }
+    }
+
+    #[test]
+    fn write_tag_normalizes_exact_int64_to_float64_across_pipeline() {
+        let fx = build_coercion_fixture();
+        let expected_value = TagValue::float64(100.0).unwrap();
+        let mut fut = fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_float").unwrap(),
+            value: TagValue::Int64(100),
+            reason: Some("setpoint".to_owned()),
+        });
+        assert_eq!(poll_once(&mut fut), Poll::Pending);
+
+        let pending = block_on(fx.service.list_pending_approvals()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].proposed_value, expected_value);
+        let approval_id = pending[0].id.clone();
+
+        drop(
+            block_on(fx.service.approve_write(ApproveWriteRequest {
+                approval_id,
+                operator_id: OperatorId::parse("op-1").unwrap(),
+                note: None,
+            }))
+            .unwrap(),
+        );
+
+        let Poll::Ready(Ok(outcome)) = poll_once(&mut fut) else {
+            panic!("expected executed WriteTagOutcome");
+        };
+        assert_eq!(outcome.value, expected_value);
+        assert_eq!(
+            fx.connector.written_values.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected_value)
+        );
+
+        let events = fx.audit.events.lock().unwrap();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AuditEvent::HitlRequested { proposed_value, .. } if proposed_value == &expected_value
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AuditEvent::WriteExecuted { value, .. } if value == &expected_value
+        )));
+    }
+
+    #[test]
+    fn write_tag_enforces_bounds_allowed_values_and_fail_closed_rejections() {
+        let fx = build_coercion_fixture();
+
+        let mut allowed_ok = fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_allowed").unwrap(),
+            value: TagValue::Int64(50),
+            reason: None,
+        });
+        assert_eq!(poll_once(&mut allowed_ok), Poll::Pending);
+        let pending = block_on(fx.service.list_pending_approvals()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].proposed_value, TagValue::float64(50.0).unwrap());
+
+        let oob = block_on(fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_float").unwrap(),
+            value: TagValue::Int64(1_300),
+            reason: None,
+        }));
+        assert!(matches!(oob, Err(GateError::BoundsViolation { .. })));
+
+        let not_allowed = block_on(fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_allowed").unwrap(),
+            value: TagValue::Int64(75),
+            reason: None,
+        }));
+        assert!(matches!(
+            not_allowed,
+            Err(GateError::BoundsViolation { .. })
+        ));
+
+        let too_large = block_on(fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_float").unwrap(),
+            value: TagValue::Int64((1_i64 << 53) + 1),
+            reason: None,
+        }));
+        assert!(matches!(too_large, Err(GateError::TypeMismatch { .. })));
+
+        let reverse = block_on(fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp_int").unwrap(),
+            value: TagValue::float64(10.0).unwrap(),
+            reason: None,
+        }));
+        assert!(matches!(reverse, Err(GateError::TypeMismatch { .. })));
+
+        assert_eq!(
+            block_on(fx.service.list_pending_approvals()).unwrap().len(),
+            1
+        );
+        let bounds_denied_count = fx
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev, AuditEvent::BoundsDenied { .. }))
+            .count();
+        assert_eq!(bounds_denied_count, 4);
     }
 }
