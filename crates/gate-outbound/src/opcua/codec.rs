@@ -49,6 +49,8 @@ const VARIANT_TYPE_UINT64: u8 = 9;
 const VARIANT_TYPE_FLOAT: u8 = 10;
 const VARIANT_TYPE_DOUBLE: u8 = 11;
 const VARIANT_TYPE_STRING: u8 = 12;
+// OPC UA binary Variant encoding: array flag plus String type ID.
+const VARIANT_STRING_ARRAY_ENCODING: u8 = 0x8c;
 const VARIANT_TYPE_NODE_ID: u8 = 17;
 const VARIANT_TYPE_MASK: u8 = 0x3F;
 
@@ -454,7 +456,7 @@ impl<'a> ByteCursor<'a> {
     /// oversized arrays, or truncated payloads.
     pub fn read_variant(&mut self) -> Result<Variant, GateError> {
         let encoding = self.read_u8()?;
-        if encoding == (0x80 | VARIANT_TYPE_STRING) {
+        if encoding == VARIANT_STRING_ARRAY_ENCODING {
             let count = self.read_array_len(MAX_ARRAY_LEN)?;
             let mut values = Vec::with_capacity(count);
             for _ in 0..count {
@@ -798,7 +800,7 @@ impl ByteWriter {
     /// Returns [`GateError::ConnectorError`] if a string variant overflows `i32`.
     pub fn write_variant(&mut self, variant: &Variant) -> Result<(), GateError> {
         let encoding = if matches!(variant, Variant::StringArray(_)) {
-            variant.type_id() | 0x80
+            VARIANT_STRING_ARRAY_ENCODING
         } else {
             variant.type_id()
         };
@@ -1719,6 +1721,30 @@ impl DataValue {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn string_array_wire_encoding_and_length_boundary() {
+        let empty = Variant::StringArray(Vec::new());
+        let mut writer = ByteWriter::new();
+        writer.write_variant(&empty).unwrap();
+        assert_eq!(writer.into_bytes(), [0x8c, 0, 0, 0, 0]);
+        assert_eq!(
+            ByteCursor::new(&[0x8c, 0, 0, 0, 0]).read_variant().unwrap(),
+            empty
+        );
+        let max = Variant::StringArray(vec![None; super::MAX_ARRAY_LEN]);
+        let mut max_writer = ByteWriter::new();
+        max_writer.write_variant(&max).unwrap();
+        assert_eq!(
+            ByteCursor::new(&max_writer.into_bytes())
+                .read_variant()
+                .unwrap(),
+            max
+        );
+        let oversized = Variant::StringArray(vec![None; super::MAX_ARRAY_LEN + 1]);
+        assert!(ByteWriter::new().write_variant(&oversized).is_err());
+    }
+
     #[test]
     fn string_array_roundtrip_and_rejects_malformed_wire() {
         let value = Variant::StringArray(vec![Some("urn:plant".to_owned()), None]);
