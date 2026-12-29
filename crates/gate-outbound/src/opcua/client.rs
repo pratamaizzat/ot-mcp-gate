@@ -506,13 +506,10 @@ fn is_dead_session_err_frame(err: &GateError) -> bool {
         return false;
     };
     let code_token = rest.split_once(": ").map_or(rest, |(code, _msg)| code);
-    let Some(hex) = code_token
-        .strip_prefix("0x")
-        .or_else(|| code_token.strip_prefix("0X"))
-    else {
+    let Some(hex) = code_token.strip_prefix("0x") else {
         return false;
     };
-    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() != 8 {
         return false;
     }
     u32::from_str_radix(hex, 16).is_ok_and(|raw| StatusCode(raw).is_dead_session_or_channel())
@@ -4754,6 +4751,9 @@ mod tests {
         )));
         assert!(!super::is_dead_session_err_frame(&super::codec_err(
             "OPC-UA ERR 0x802500001234"
+        )));
+        assert!(!super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR 0x0080250000"
         )));
         assert!(!super::is_dead_session_err_frame(&super::codec_err(
             "OPC-UA ERR truncated"
