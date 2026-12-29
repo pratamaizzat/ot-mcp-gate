@@ -310,7 +310,7 @@ fn exact_i64_to_finite_f64(value: i64) -> Option<FiniteF64> {
     let hi = u32::try_from(mag >> 32).ok()?;
     let lo = u32::try_from(mag & u64::from(u32::MAX)).ok()?;
     let abs_f64 = f64::from(hi).mul_add(TWO_POW_32, f64::from(lo));
-    let signed = if value < 0 {
+    let signed = if value.is_negative() {
         f64::copysign(abs_f64, -1.0)
     } else {
         abs_f64
