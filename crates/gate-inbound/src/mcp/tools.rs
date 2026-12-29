@@ -125,7 +125,6 @@ fn write_tag_descriptor() -> Value {
                 "value": {
                     "oneOf": [
                         { "type": "boolean" },
-                        { "type": "integer" },
                         { "type": "number" },
                         { "type": "string" }
                     ]
@@ -812,5 +811,25 @@ mod tests {
         assert_eq!(tag_json["approval"], "hitl_required");
         assert_eq!(tag_json["units"], "C");
         assert_eq!(tag_json["bounds"], bounds_json);
+    }
+
+    #[test]
+    fn write_tag_value_schema_uses_disjoint_one_of_branches() {
+        let descriptors = tool_descriptors();
+        let write_tool = descriptors
+            .iter()
+            .find(|t| t["name"] == "write_tag")
+            .unwrap();
+        let one_of = write_tool["inputSchema"]["properties"]["value"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            one_of,
+            &vec![
+                json!({ "type": "boolean" }),
+                json!({ "type": "number" }),
+                json!({ "type": "string" }),
+            ]
+        );
     }
 }

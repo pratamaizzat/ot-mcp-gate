@@ -951,4 +951,178 @@ mod tests {
         assert_eq!(missing["isError"], true);
         assert_eq!(missing["structuredContent"]["code"], "approval_not_found");
     }
+
+    fn make_writable_int_and_float_gate() -> TestGate {
+        let asset = AssetPolicy::from_tags(
+            Isa95Path::parse("acme/plant1/line1").unwrap(),
+            EndpointUri::parse("sim://plant1").unwrap(),
+            100,
+            Some(100),
+            0,
+            vec![
+                TagPolicy {
+                    name: TagName::parse("sp_temp").unwrap(),
+                    node: "sim:temp".to_owned(),
+                    data_type: DataType::Float64,
+                    access: TagAccess::Write,
+                    approval: ApprovalMode::HitlRequired,
+                    units: Some("C".to_owned()),
+                    bounds: ValueBounds {
+                        min: Some(10.0),
+                        max: Some(80.0),
+                        allowed_values: None,
+                        max_string_len: None,
+                    },
+                },
+                TagPolicy {
+                    name: TagName::parse("sp_big").unwrap(),
+                    node: "sim:temp".to_owned(),
+                    data_type: DataType::Float64,
+                    access: TagAccess::Write,
+                    approval: ApprovalMode::HitlRequired,
+                    units: None,
+                    bounds: ValueBounds::default(),
+                },
+                TagPolicy {
+                    name: TagName::parse("sp_count").unwrap(),
+                    node: "sim:count".to_owned(),
+                    data_type: DataType::Int64,
+                    access: TagAccess::Write,
+                    approval: ApprovalMode::HitlRequired,
+                    units: None,
+                    bounds: ValueBounds::default(),
+                },
+            ],
+        )
+        .unwrap();
+        let policy = Policy::from_assets(PolicyMode::HitlWrites, Some(4), vec![asset]).unwrap();
+        let clock = Arc::new(TestClock::new(10_000));
+        let connector = Arc::new(FakeConnector::new());
+        let audit = Arc::new(MemoryAudit::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let connector_clone = Arc::clone(&connector);
+        let audit_clone = Arc::clone(&audit);
+        let notifier_clone = Arc::clone(&notifier);
+        let clock_clone = Arc::clone(&clock);
+        let connector_dyn: Arc<dyn OtConnector> = connector_clone;
+        let audit_dyn: Arc<dyn AuditSink> = audit_clone;
+        let notifier_dyn: Arc<dyn ApprovalNotifier> = notifier_clone;
+        let clock_dyn: Arc<dyn Clock> = clock_clone;
+        let gate = Arc::new(
+            GateService::new(
+                policy,
+                GateConfig::new(Duration::from_secs(5)).unwrap(),
+                GateDependencies {
+                    connector: connector_dyn,
+                    audit_sink: audit_dyn,
+                    policy_store: Arc::new(MemoryPolicyStore),
+                    notifier: notifier_dyn,
+                    clock: clock_dyn,
+                },
+            )
+            .unwrap(),
+        );
+        TestGate {
+            gate,
+            clock,
+            audit,
+            notifier,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_tag_accepts_whole_number_for_float64_and_rejects_invalid_coercions() {
+        let env = make_writable_int_and_float_gate();
+        let gate_clone = Arc::clone(&env.gate);
+        let gate_dyn: Arc<dyn GateInbound> = gate_clone;
+
+        let gate_for_write = Arc::clone(&gate_dyn);
+        let write_task = tokio::spawn(async move {
+            call_tool(
+                gate_for_write,
+                "write_tag",
+                args(&json!({
+                    "asset_path": "acme/plant1/line1",
+                    "tag": "sp_temp",
+                    "value": 50
+                })),
+                "agent-int-float",
+            )
+            .await
+        });
+
+        let approval_id = wait_for_approval_id(&env.notifier).await;
+        let pending = call_tool(
+            Arc::clone(&gate_dyn),
+            "get_approval_status",
+            args(&json!({ "approval_id": approval_id.as_str() })),
+            "agent-int-float",
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending["isError"], false);
+        assert_eq!(pending["structuredContent"]["data_type"], "float64");
+        assert_eq!(pending["structuredContent"]["proposed_value"], 50.0);
+
+        drop(
+            env.gate
+                .approve_write(ApproveWriteRequest {
+                    approval_id,
+                    operator_id: OperatorId::parse("shift-lead").unwrap(),
+                    note: None,
+                })
+                .await
+                .unwrap(),
+        );
+
+        let ok_res = write_task.await.unwrap().unwrap();
+        assert_eq!(ok_res["isError"], false);
+        assert_eq!(ok_res["structuredContent"]["data_type"], "float64");
+        assert_eq!(ok_res["structuredContent"]["value"], 50.0);
+
+        let oob = call_tool(
+            Arc::clone(&gate_dyn),
+            "write_tag",
+            args(&json!({
+                "asset_path": "acme/plant1/line1",
+                "tag": "sp_temp",
+                "value": 100
+            })),
+            "agent-int-float",
+        )
+        .await
+        .unwrap();
+        assert_eq!(oob["isError"], true);
+        assert_eq!(oob["structuredContent"]["code"], "bounds_violation");
+
+        let too_large = call_tool(
+            Arc::clone(&gate_dyn),
+            "write_tag",
+            args(&json!({
+                "asset_path": "acme/plant1/line1",
+                "tag": "sp_big",
+                "value": 9_007_199_254_740_993_i64
+            })),
+            "agent-int-float",
+        )
+        .await
+        .unwrap();
+        assert_eq!(too_large["isError"], true);
+        assert_eq!(too_large["structuredContent"]["code"], "type_mismatch");
+
+        let reverse = call_tool(
+            gate_dyn,
+            "write_tag",
+            args(&json!({
+                "asset_path": "acme/plant1/line1",
+                "tag": "sp_count",
+                "value": 10.0
+            })),
+            "agent-int-float",
+        )
+        .await
+        .unwrap();
+        assert_eq!(reverse["isError"], true);
+        assert_eq!(reverse["structuredContent"]["code"], "type_mismatch");
+    }
 }
