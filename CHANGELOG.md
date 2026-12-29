@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevent OPC-UA approved writes from being retried when the wire outcome is unknown: track `WriteRequest` dispatch across encoding, socket transmission, and timeout handling so post-send transport drops, decode failures, and timeouts close/evict the session and return `GateError::WriteOutcomeUnknown` without resending, while preserving single bounded retry for pre-send failures (`DataType` discovery/encoding), explicit dead-session/channel rejections (including UA-TCP `ERR` frames), and idempotent reads. Record `AuditEvent::WriteOutcomeUnknown` (`"type": "write_outcome_unknown"` in JSONL audit logs, `("HITL", "OUTCOME_UNKNOWN")` in audit query), invalidate the `ReadCoalescer` entry for the target tag, and expose `"write_outcome_unknown"` in MCP tool errors and HTTP `502` Web UI API errors (#43).
 - Replace expired or invalid OPC-UA sessions automatically instead of failing reads and approved writes with `BadSessionIdInvalid` until restart: classify dead session/channel status codes (`0x8022_0000`, `0x8025_0000`, `0x8026_0000`, `0x8027_0000`, `0x8086_0000`) via typed `StatusCode::is_dead_session_or_channel` across both `ServiceFault` and `ResponseHeader.service_result` with a single bounded reconnect-and-retry, and honor `CreateSessionResponse.revised_session_timeout` by proactively replacing idle-expired sessions at 75% of the revised timeout before issuing the next request (#39).
 
 ## [0.2.1] - 2026-12-28
