@@ -270,6 +270,52 @@ impl TagValue {
             Self::String(_) => DataType::String,
         }
     }
+
+    /// Normalizes a proposed write value to `target` without loss of precision.
+    ///
+    /// Converts [`TagValue::Int64`] values with magnitude up to `2^53`
+    /// (`9_007_199_254_740_992`) into [`TagValue::Float64`] when `target` is
+    /// [`DataType::Float64`]. All other mismatches, including non-exact integers
+    /// and [`TagValue::Float64`] targeting [`DataType::Int64`], fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::TypeMismatch`] when the value cannot be represented
+    /// losslessly as `target`.
+    pub fn coerce_for_write(self, target: DataType) -> Result<Self, GateError> {
+        match (self, target) {
+            (Self::Int64(n), DataType::Float64) => exact_i64_to_finite_f64(n)
+                .map(Self::Float64)
+                .ok_or(GateError::TypeMismatch {
+                    expected: "float64",
+                    actual: "int64 (not exactly representable as float64; magnitude exceeds 2^53)",
+                }),
+            (val, expected) if val.data_type() == expected => Ok(val),
+            (val, expected) => Err(GateError::TypeMismatch {
+                expected: expected.as_str(),
+                actual: val.data_type().as_str(),
+            }),
+        }
+    }
+}
+
+const MAX_EXACT_FLOAT64_INT: u64 = 1_u64 << 53;
+const TWO_POW_32: f64 = 4_294_967_296.0;
+
+fn exact_i64_to_finite_f64(value: i64) -> Option<FiniteF64> {
+    let mag = value.unsigned_abs();
+    if mag > MAX_EXACT_FLOAT64_INT {
+        return None;
+    }
+    let hi = u32::try_from(mag >> 32).ok()?;
+    let lo = u32::try_from(mag & u64::from(u32::MAX)).ok()?;
+    let abs_f64 = f64::from(hi).mul_add(TWO_POW_32, f64::from(lo));
+    let signed = if value < 0 {
+        f64::copysign(abs_f64, -1.0)
+    } else {
+        abs_f64
+    };
+    FiniteF64::new(signed).ok()
 }
 
 impl fmt::Display for TagValue {
@@ -926,5 +972,95 @@ mod tests {
             (-0.0_f32).to_bits()
         );
         assert_eq!(FiniteF64::new(3.5).unwrap().to_finite_f32().unwrap(), 3.5);
+    }
+
+    #[test]
+    fn coerce_for_write_converts_exact_int64_to_float64_and_rejects_lossy_or_reverse() {
+        const MAX_EXACT: i64 = 1_i64 << 53;
+
+        for (n, expected) in [
+            (0_i64, 0.0_f64),
+            (100, 100.0),
+            (-42, -42.0),
+            (MAX_EXACT - 1, 9_007_199_254_740_991.0),
+            (MAX_EXACT, 9_007_199_254_740_992.0),
+            (-MAX_EXACT, -9_007_199_254_740_992.0),
+        ] {
+            assert_eq!(
+                TagValue::Int64(n).coerce_for_write(DataType::Float64),
+                Ok(TagValue::float64(expected).unwrap()),
+                "expected exact Float64 conversion for {n}"
+            );
+        }
+
+        let zero = TagValue::Int64(0)
+            .coerce_for_write(DataType::Float64)
+            .unwrap();
+        let TagValue::Float64(zero_f) = zero else {
+            panic!("expected Float64(0.0)");
+        };
+        assert_eq!(zero_f.value().to_bits(), 0.0_f64.to_bits());
+
+        for n in [
+            MAX_EXACT + 1,
+            -(MAX_EXACT + 1),
+            MAX_EXACT + 2,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            assert_eq!(
+                TagValue::Int64(n).coerce_for_write(DataType::Float64),
+                Err(GateError::TypeMismatch {
+                    expected: "float64",
+                    actual: "int64 (not exactly representable as float64; magnitude exceeds 2^53)",
+                }),
+                "expected rejection for {n}"
+            );
+        }
+
+        for f in [100.0, 100.5] {
+            assert_eq!(
+                TagValue::float64(f)
+                    .unwrap()
+                    .coerce_for_write(DataType::Int64),
+                Err(GateError::TypeMismatch {
+                    expected: "int64",
+                    actual: "float64",
+                })
+            );
+        }
+
+        assert_eq!(
+            TagValue::Bool(true).coerce_for_write(DataType::Bool),
+            Ok(TagValue::Bool(true))
+        );
+        assert_eq!(
+            TagValue::Int64(7).coerce_for_write(DataType::Int64),
+            Ok(TagValue::Int64(7))
+        );
+        assert_eq!(
+            TagValue::float64(3.25)
+                .unwrap()
+                .coerce_for_write(DataType::Float64),
+            Ok(TagValue::float64(3.25).unwrap())
+        );
+        assert_eq!(
+            TagValue::String("auto".to_owned()).coerce_for_write(DataType::String),
+            Ok(TagValue::String("auto".to_owned()))
+        );
+        assert_eq!(
+            TagValue::Bool(true).coerce_for_write(DataType::Float64),
+            Err(GateError::TypeMismatch {
+                expected: "float64",
+                actual: "bool",
+            })
+        );
+        assert_eq!(
+            TagValue::String("100".to_owned()).coerce_for_write(DataType::Float64),
+            Err(GateError::TypeMismatch {
+                expected: "float64",
+                actual: "string",
+            })
+        );
     }
 }
