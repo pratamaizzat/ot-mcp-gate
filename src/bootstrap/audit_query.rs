@@ -147,8 +147,13 @@ fn classify_event(event_type: &str) -> (&'static str, &'static str) {
         | "breaker_open_denied"
         | "approval_status_not_found" => ("DENY", "DENY"),
         "breaker_tripped" => ("TRIP", "TRIP"),
-        "hitl_requested" | "hitl_approved" | "hitl_rejected" | "hitl_expired"
-        | "write_executed" | "write_failed" => ("HITL", event_label(event_type)),
+        "hitl_requested"
+        | "hitl_approved"
+        | "hitl_rejected"
+        | "hitl_expired"
+        | "write_executed"
+        | "write_failed"
+        | "write_outcome_unknown" => ("HITL", event_label(event_type)),
         "policy_updated" | "policy_update_denied" => ("POLICY", event_label(event_type)),
         _ => ("ALLOW", "RECORDED"),
     }
@@ -162,6 +167,7 @@ fn event_label(event_type: &str) -> &'static str {
         "hitl_expired" => "EXPIRED",
         "write_executed" => "EXECUTED",
         "write_failed" => "FAILED",
+        "write_outcome_unknown" => "OUTCOME_UNKNOWN",
         "policy_updated" => "UPDATED",
         "policy_update_denied" => "DENIED",
         _ => "RECORDED",
@@ -329,6 +335,7 @@ mod tests {
             ("hitl_expired", "HITL", "EXPIRED"),
             ("write_executed", "HITL", "EXECUTED"),
             ("write_failed", "HITL", "FAILED"),
+            ("write_outcome_unknown", "HITL", "OUTCOME_UNKNOWN"),
             ("policy_updated", "POLICY", "UPDATED"),
             ("policy_update_denied", "POLICY", "DENIED"),
             ("custom_future", "ALLOW", "RECORDED"),

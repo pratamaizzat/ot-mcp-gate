@@ -121,6 +121,11 @@ pub enum GateError {
         /// Underlying connector failure message.
         reason: String,
     },
+    /// An approved OT write may have been transmitted, so its execution outcome is unknown.
+    WriteOutcomeUnknown {
+        /// Underlying failure or timeout description.
+        reason: String,
+    },
     /// A `PolicyStore` load or save operation failed.
     PolicyStoreError {
         /// Underlying policy store failure message.
@@ -187,6 +192,9 @@ impl fmt::Display for GateError {
             },
             Self::AuditFailed { reason } => write!(f, "audit sink failure: {reason}"),
             Self::ConnectorError { reason } => write!(f, "OT connector error: {reason}"),
+            Self::WriteOutcomeUnknown { reason } => {
+                write!(f, "OT write outcome unknown: {reason}")
+            }
             Self::PolicyStoreError { reason } => write!(f, "policy store error: {reason}"),
             Self::InternalLockPoisoned { context } => {
                 write!(f, "internal lock poisoned: {context}")
@@ -276,6 +284,9 @@ mod tests {
             },
             GateError::ConnectorError {
                 reason: "timeout".to_owned(),
+            },
+            GateError::WriteOutcomeUnknown {
+                reason: "socket closed after send".to_owned(),
             },
             GateError::PolicyStoreError {
                 reason: "io".to_owned(),

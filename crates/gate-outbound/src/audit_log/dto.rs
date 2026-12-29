@@ -123,6 +123,15 @@ pub(crate) enum AuditEventDto<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         transport_security: Option<&'a str>,
     },
+    WriteOutcomeUnknown {
+        approval_id: &'a str,
+        operator_id: &'a str,
+        asset_path: &'a str,
+        tag_name: &'a str,
+        reason: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transport_security: Option<&'a str>,
+    },
     ApprovalStatusQueried {
         approval_id: &'a str,
         state: &'a str,
@@ -428,6 +437,22 @@ fn build_event_dto(event: &AuditEvent) -> AuditEventDto<'_> {
             reason,
             transport_security,
         } => AuditEventDto::WriteFailed {
+            approval_id: approval_id.as_str(),
+            operator_id: operator_id.as_str(),
+            asset_path: asset_path.as_str(),
+            tag_name: tag_name.as_str(),
+            reason: reason.as_str(),
+            transport_security: transport_security.as_deref(),
+        },
+        AuditEvent::WriteOutcomeUnknown {
+            timestamp_utc_ms: _,
+            approval_id,
+            operator_id,
+            asset_path,
+            tag_name,
+            reason,
+            transport_security,
+        } => AuditEventDto::WriteOutcomeUnknown {
             approval_id: approval_id.as_str(),
             operator_id: operator_id.as_str(),
             asset_path: asset_path.as_str(),
