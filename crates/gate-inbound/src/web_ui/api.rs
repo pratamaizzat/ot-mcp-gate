@@ -1182,6 +1182,12 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(map_gate_error_status(&err).0, expected);
         }
+        assert_eq!(
+            map_gate_error_status(&GateError::WriteOutcomeUnknown {
+                reason: "connection lost after send".to_owned(),
+            }),
+            (StatusCode::BAD_GATEWAY, "write_outcome_unknown")
+        );
     }
 
     #[test]
@@ -1266,6 +1272,12 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(map_gate_error_status(&err).0, expected);
         }
+        assert_eq!(
+            map_gate_error_status(&GateError::WriteOutcomeUnknown {
+                reason: "connection lost after send".to_owned(),
+            }),
+            (StatusCode::BAD_GATEWAY, "write_outcome_unknown")
+        );
     }
 
     #[test]

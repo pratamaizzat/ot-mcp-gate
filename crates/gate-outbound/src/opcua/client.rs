@@ -493,17 +493,29 @@ fn into_write_outcome_unknown(err: GateError) -> GateError {
         | GateError::ConnectorError { .. }
         | GateError::PolicyStoreError { .. }
         | GateError::InternalLockPoisoned { .. }) => GateError::WriteOutcomeUnknown {
-            reason: format!("OPC-UA write outcome unknown after dispatch: {other}"),
+            reason: format!("OPC-UA failure after WriteRequest dispatch: {other}"),
         },
     }
 }
 
 fn is_dead_session_err_frame(err: &GateError) -> bool {
-    matches!(
-        err,
-        GateError::ConnectorError { reason }
-            if reason.starts_with("OPC-UA ERR ") && contains_dead_session_status_code(reason)
-    )
+    let GateError::ConnectorError { reason } = err else {
+        return false;
+    };
+    let Some(rest) = reason.strip_prefix("OPC-UA ERR ") else {
+        return false;
+    };
+    let code_token = rest.split_once(": ").map_or(rest, |(code, _msg)| code);
+    let Some(hex) = code_token
+        .strip_prefix("0x")
+        .or_else(|| code_token.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    u32::from_str_radix(hex, 16).is_ok_and(|raw| StatusCode(raw).is_dead_session_or_channel())
 }
 
 fn classify_status_error(status: StatusCode, err: GateError) -> OpcuaCallError {
@@ -898,7 +910,7 @@ impl OpcuaSession {
         let mut finished = false;
         for _chunk_idx in 0..max_chunks {
             let (header, body) = read_frame(&mut self.stream).await.map_err(|err| {
-                if is_dead_session_err_frame(&err) {
+                if self.active_keys.is_none() && is_dead_session_err_frame(&err) {
                     OpcuaCallError::DeadSession(err)
                 } else {
                     OpcuaCallError::PostSendTransport(err)
@@ -4727,5 +4739,142 @@ mod tests {
         assert_dead_channel_err_retries_write().await;
         assert_pre_send_retry_timeout_returns_connector_error().await;
         assert_cached_read_drop_retries().await;
+    }
+
+    #[test]
+    fn dead_session_err_frame_checks_only_leading_status_code() {
+        assert!(super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR 0x80860000"
+        )));
+        assert!(super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR 0x80860000: closed"
+        )));
+        assert!(!super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR 0x80020000: mentions 0x80250000"
+        )));
+        assert!(!super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR 0x802500001234"
+        )));
+        assert!(!super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ERR truncated"
+        )));
+        assert!(!super::is_dead_session_err_frame(&super::codec_err(
+            "OPC-UA ServiceFault (handle=4, status=0x80250000)"
+        )));
+    }
+
+    #[tokio::test]
+    async fn non_dead_err_frame_after_write_returns_outcome_unknown_without_retry() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_srv = Arc::clone(&write_count);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            mock_serve_handshake_and_session(&mut s1).await;
+            let (sym1, _, _) = read_sym_request(&mut s1).await.unwrap();
+            reply_sym_read_double(
+                &mut s1,
+                sym1,
+                super::StatusCode::GOOD,
+                super::StatusCode::GOOD,
+                1.0,
+            )
+            .await;
+            let (_sym2, svc2, _) = read_sym_request(&mut s1).await.unwrap();
+            assert_eq!(svc2, super::NODE_WRITE_REQUEST);
+            write_count_srv.fetch_add(1, Ordering::SeqCst);
+            send_err_frame(
+                &mut s1,
+                super::StatusCode(0x8002_0000),
+                "failed near 0x80250000",
+            )
+            .await;
+            reply_if_close_session(&mut s1).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        connector
+            .read(&uri, "ns=2;s=Pulse", DataType::Float64)
+            .await
+            .unwrap();
+        let err = connector
+            .write(&uri, "ns=2;s=Pulse", &TagValue::float64(1.0).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GateError::WriteOutcomeUnknown { .. }),
+            "expected WriteOutcomeUnknown, got {err:?}"
+        );
+        assert_eq!(write_count.load(Ordering::SeqCst), 1);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_send_drop_on_retried_write_returns_outcome_unknown_without_second_retry() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = EndpointUri::parse(&format!("opcua://{addr}")).unwrap();
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_srv = Arc::clone(&write_count);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            mock_serve_handshake_and_session(&mut s1).await;
+            let (sym1, _, _) = read_sym_request(&mut s1).await.unwrap();
+            reply_sym_read_double(
+                &mut s1,
+                sym1,
+                super::StatusCode::GOOD,
+                super::StatusCode::GOOD,
+                5.0,
+            )
+            .await;
+            let (sym2, svc2, _) = read_sym_request(&mut s1).await.unwrap();
+            assert_eq!(svc2, super::NODE_WRITE_REQUEST);
+            write_count_srv.fetch_add(1, Ordering::SeqCst);
+            reply_sym_service_fault(&mut s1, sym2, super::StatusCode::BAD_SESSION_ID_INVALID).await;
+            reply_if_close_session(&mut s1).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            mock_serve_handshake_and_session(&mut s2).await;
+            let (dt_sym, dt_svc, _) = read_sym_request(&mut s2).await.unwrap();
+            assert_eq!(dt_svc, super::NODE_READ_REQUEST);
+            reply_sym_read_datatype(&mut s2, dt_sym, 11).await;
+            let (_w2_sym, w2_svc, _) = read_sym_request(&mut s2).await.unwrap();
+            assert_eq!(w2_svc, super::NODE_WRITE_REQUEST);
+            write_count_srv.fetch_add(1, Ordering::SeqCst);
+            drop(s2);
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        connector
+            .read(&uri, "ns=2;s=Pulse", DataType::Float64)
+            .await
+            .unwrap();
+        let err = connector
+            .write(&uri, "ns=2;s=Pulse", &TagValue::float64(9.0).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GateError::WriteOutcomeUnknown { .. }),
+            "expected WriteOutcomeUnknown on retried post-send drop, got {err:?}"
+        );
+        assert_eq!(write_count.load(Ordering::SeqCst), 2);
+        connector.shutdown().await;
+        srv.await.unwrap();
     }
 }

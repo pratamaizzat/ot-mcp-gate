@@ -711,6 +711,11 @@ impl GateService {
     ) -> Result<HitlRequest, GateError> {
         let now_mono = self.clock.monotonic_now();
         let now_utc = self.clock.now_utc_ms();
+        let outcome_unknown = matches!(err, GateError::WriteOutcomeUnknown { .. });
+        if outcome_unknown {
+            self.coalescer
+                .invalidate(&approved_req.asset_path, &approved_req.tag_name);
+        }
         let (outcome, changed) =
             self.record_breaker_failure(&approved_req.asset_path, permit, now_mono);
         if outcome == FailureOutcome::TrippedToOpen {
@@ -731,9 +736,7 @@ impl GateService {
         let (failed_req, sender) =
             self.hitl
                 .mark_failed(&approved_req.id, err.to_string(), now_utc)?;
-        let audit_event = if matches!(err, GateError::WriteOutcomeUnknown { .. }) {
-            self.coalescer
-                .invalidate(&approved_req.asset_path, &approved_req.tag_name);
+        let audit_event = if outcome_unknown {
             AuditEvent::WriteOutcomeUnknown {
                 timestamp_utc_ms: now_utc,
                 approval_id: failed_req.id.clone(),
@@ -2122,6 +2125,13 @@ mod tests {
 
         let status = block_on(fx.service.get_approval_status(approval_id)).unwrap();
         assert_eq!(status.state.as_str(), "failed");
+        let health = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(
+            health[0].breaker.state,
+            crate::domain::circuit_breaker::BreakerState::Closed {
+                consecutive_failures: 1
+            }
+        );
         assert!(
             fx.audit
                 .events
