@@ -65,10 +65,65 @@ impl CompositeOtConnector {
         }
     }
 
-    /// Returns a shared handle to the policy topic map for live sync on saves.
+    /// Returns a shared handle to the policy topic map for tests.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn policy_topics(&self) -> Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> {
         Arc::clone(&self.policy_topics)
+    }
+
+    /// Returns whether no cached MQTT connectors are currently active.
+    #[cfg(test)]
+    pub(crate) async fn mqtt_clients_is_empty(&self) -> bool {
+        self.mqtt_clients.lock().await.is_empty()
+    }
+
+    /// Updates `policy_topics` and refreshes live cached MQTT connectors in place
+    /// under the `mqtt_clients` lock so policy saves cannot race with lazy connects.
+    ///
+    /// Connectors whose endpoint is removed or has no remaining topics have their
+    /// allowlist and cache cleared, are evicted from `mqtt_clients`, and are shut
+    /// down only when no concurrent caller still holds an `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::InternalLockPoisoned`] if the `policy_topics` lock is poisoned.
+    pub(crate) async fn sync_mqtt_topics(
+        &self,
+        next_topics: BTreeMap<EndpointUri, BTreeSet<String>>,
+    ) -> Result<(), GateError> {
+        let mut guard = self.mqtt_clients.lock().await;
+        {
+            let mut topics_guard =
+                self.policy_topics
+                    .write()
+                    .map_err(|_poison| GateError::InternalLockPoisoned {
+                        context: "mqtt_policy_topics",
+                    })?;
+            *topics_guard = next_topics.clone();
+        }
+        let mut evicted_keys = Vec::new();
+        for (key, client) in guard.iter() {
+            let desired = next_topics.get(&key.0).cloned().unwrap_or_default();
+            if desired.is_empty() {
+                evicted_keys.push(key.clone());
+            }
+            if let Err(err) = client.update_topics(desired).await {
+                tracing::warn!(
+                    endpoint = %key.0,
+                    error = %err,
+                    "live MQTT topic refresh failed; policy remains persisted and removed topics evicted"
+                );
+            }
+        }
+        for key in evicted_keys {
+            if let Some(client) = guard.remove(&key)
+                && let Ok(owned) = Arc::try_unwrap(client)
+            {
+                owned.shutdown().await;
+            }
+        }
+        Ok(())
     }
 
     /// Gracefully shuts down all lazily established MQTT and OPC-UA connections.
