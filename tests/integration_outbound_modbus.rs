@@ -436,6 +436,7 @@ mod tests {
         let connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_millis(100),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: None,
         });
         let endpoint = EndpointUri::parse(&format!("modbus://{addr}/{UNIT_ID}")).unwrap();
@@ -677,6 +678,7 @@ mod tests {
         let ok_conn = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(5),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: Some(ModbusTlsConfig {
                 ca_cert_pem: pki.ca.clone(),
                 client_cert_pem: Some(pki.client_cert),
@@ -711,6 +713,7 @@ mod tests {
         let missing_client_cert = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(5),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: Some(ModbusTlsConfig {
                 ca_cert_pem: pki.ca,
                 client_cert_pem: None,
@@ -729,6 +732,7 @@ mod tests {
         let wrong_ca = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(5),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: Some(ModbusTlsConfig {
                 ca_cert_pem: pki.wrong_ca,
                 client_cert_pem: None,
@@ -761,6 +765,7 @@ mod tests {
         let opt_in_conn = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(2),
             allow_broadcast_unit_id: true,
+            allow_reserved_unit_ids: false,
             tls: None,
         });
         let srv_err = opt_in_conn

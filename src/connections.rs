@@ -350,6 +350,7 @@ impl ModbusProfileSettings {
         Ok(ModbusConfig {
             request_timeout: self.request_timeout,
             allow_broadcast_unit_id: self.allow_broadcast_unit_id,
+            allow_reserved_unit_ids: false,
             tls,
         })
     }
