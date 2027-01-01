@@ -100,6 +100,19 @@ pub struct BreakerStatusSnapshot {
     pub cooldown_duration: Duration,
 }
 
+impl BreakerStatusSnapshot {
+    /// Returns consecutive failures while `Closed`, or `failure_threshold` when `Open`/`HalfOpen`.
+    #[must_use]
+    pub const fn consecutive_failures(self) -> u32 {
+        match self.state {
+            BreakerState::Closed {
+                consecutive_failures,
+            } => consecutive_failures,
+            BreakerState::Open { .. } | BreakerState::HalfOpen { .. } => self.failure_threshold,
+        }
+    }
+}
+
 /// Per-asset `Closed -> Open -> HalfOpen` fault circuit breaker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CircuitBreaker {
@@ -362,7 +375,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        BreakerState, CallPermit, CircuitBreaker, FailureOutcome, MonotonicMillis, RateLimiter,
+        BreakerState, BreakerStatusSnapshot, CallPermit, CircuitBreaker, FailureOutcome,
+        MonotonicMillis, RateLimiter,
     };
     use crate::domain::error::GateError;
 
@@ -533,5 +547,35 @@ mod tests {
             limiter.try_acquire("a/b", MonotonicMillis::new(0)),
             Err(GateError::RateLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn snapshot_consecutive_failures_reports_closed_count_or_threshold() {
+        let closed = BreakerStatusSnapshot {
+            state: BreakerState::Closed {
+                consecutive_failures: 2,
+            },
+            failure_threshold: 5,
+            cooldown_duration: Duration::from_secs(10),
+        };
+        assert_eq!(closed.consecutive_failures(), 2);
+
+        let open = BreakerStatusSnapshot {
+            state: BreakerState::Open {
+                opened_at: MonotonicMillis::new(100),
+            },
+            failure_threshold: 5,
+            cooldown_duration: Duration::from_secs(10),
+        };
+        assert_eq!(open.consecutive_failures(), 5);
+
+        let half_open = BreakerStatusSnapshot {
+            state: BreakerState::HalfOpen {
+                probe_in_flight: true,
+            },
+            failure_threshold: 5,
+            cooldown_duration: Duration::from_secs(10),
+        };
+        assert_eq!(half_open.consecutive_failures(), 5);
     }
 }
