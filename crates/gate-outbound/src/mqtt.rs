@@ -1163,6 +1163,12 @@ mod tests {
         MqttQos, WorkerCommand, WorkerState, fail_map, perform_handshake, resolve_ack,
     };
 
+    async fn await_2s<F: Future>(fut: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("timed out awaiting future")
+    }
+
     async fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1813,7 +1819,7 @@ mod tests {
         let wait_stop =
             super::wait_backoff_or_command(&mut rx, Duration::from_secs(1), &allow_b, &cache_b);
         assert!(!wait_stop.await);
-        assert!(ack_rx.await.unwrap().is_err());
+        assert!(await_2s(ack_rx).await.unwrap().is_err());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1911,7 +1917,7 @@ mod tests {
                 }))
                 .await
         );
-        assert!(ack_rx.await.unwrap().is_err());
+        assert!(await_2s(ack_rx).await.unwrap().is_err());
 
         let (qos2_tx, qos2_rx) = oneshot::channel();
         drop(w_err.pending_qos2_rec.insert(10, qos2_tx));
@@ -2166,7 +2172,7 @@ mod tests {
             super::wait_backoff_or_command(&mut rx, Duration::from_millis(50), &allow, &cache)
                 .await
         );
-        ack_rx.await.unwrap().unwrap();
+        await_2s(ack_rx).await.unwrap().unwrap();
         assert!(allow.read().unwrap().is_empty());
         assert!(cache.read().unwrap().is_empty());
 
@@ -2248,7 +2254,7 @@ mod tests {
             )
             .await;
 
-            let (mut s2, _) = listener.accept().await.unwrap();
+            let (mut s2, _) = await_2s(listener.accept()).await.unwrap();
             let mut sb2 = BytesMut::new();
             let _conn2 = read_v4(&mut s2, &mut sb2).await;
             write_v4(
@@ -2316,13 +2322,8 @@ mod tests {
             .unwrap();
         release_sub1_tx.send(()).unwrap();
 
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3), reconn)
-                .await
-                .unwrap()
-                .unwrap()
-        );
+        assert!(await_2s(reconn).await.unwrap());
         assert!(cache.read().unwrap().get("plant/old").is_none());
-        srv.await.unwrap();
+        await_2s(srv).await.unwrap();
     }
 }
