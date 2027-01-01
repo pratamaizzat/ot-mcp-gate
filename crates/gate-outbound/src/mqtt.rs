@@ -2326,4 +2326,371 @@ mod tests {
         assert!(cache.read().unwrap().get("plant/old").is_none());
         await_2s(srv).await.unwrap();
     }
+
+    fn poisoned_allowlist() -> super::TopicAllowlist {
+        let lock = Arc::new(RwLock::new(BTreeSet::from(["plant/a".to_owned()])));
+        let lock_clone = Arc::clone(&lock);
+        let _err = std::thread::spawn(move || {
+            let _guard = lock_clone.write().unwrap();
+            panic!("intentional lock poison for test");
+        })
+        .join()
+        .unwrap_err();
+        lock
+    }
+
+    fn poisoned_cache() -> super::PayloadCache {
+        let lock = Arc::new(RwLock::new(BTreeMap::new()));
+        let lock_clone = Arc::clone(&lock);
+        let _err = std::thread::spawn(move || {
+            let _guard = lock_clone.write().unwrap();
+            panic!("intentional cache poison for test");
+        })
+        .join()
+        .unwrap_err();
+        lock
+    }
+
+    async fn closed_write_stream() -> TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = loopback_pair().await;
+        drop(server);
+        client.shutdown().await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn update_topics_noop_fail_all_pending_stale_ack_and_write_errors() {
+        let (client, server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let allow = Arc::new(RwLock::new(BTreeSet::from(["plant/keep".to_owned()])));
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let mut worker = WorkerState::new(
+            framed,
+            Arc::clone(&allow),
+            Arc::clone(&cache),
+            Duration::from_secs(10),
+        );
+
+        let (noop_tx, mut noop_rx) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: BTreeSet::from(["plant/keep".to_owned()]),
+                    ack: noop_tx,
+                })
+                .await
+        );
+        noop_rx.try_recv().unwrap().unwrap();
+
+        let (stale_tx, mut stale_rx) = oneshot::channel();
+        drop(worker.pending_topic_updates.insert(
+            77,
+            super::PendingTopicUpdate {
+                remaining: 1,
+                failed: None,
+                ack: Some(stale_tx),
+            },
+        ));
+        let _prev = worker.pending_subacks.insert(50, 999);
+        assert!(worker.handle_topic_ack(50, true, "SUBACK", "ok", true));
+        worker.fail_all_pending("disconnect");
+        assert!(matches!(
+            stale_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        drop(server);
+        drop(worker);
+        let mut w_unsub = WorkerState::new(
+            MqttFramed::new(
+                MqttStream::Plain(closed_write_stream().await),
+                MqttProtocolVersion::V311,
+            ),
+            Arc::new(RwLock::new(BTreeSet::from(["plant/keep".to_owned()]))),
+            Arc::new(RwLock::new(BTreeMap::new())),
+            Duration::from_secs(10),
+        );
+        let (unsub_tx, mut unsub_rx) = oneshot::channel();
+        assert!(
+            !w_unsub
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: BTreeSet::from(["plant/other".to_owned()]),
+                    ack: unsub_tx,
+                })
+                .await
+        );
+        assert!(matches!(
+            unsub_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut w2 = WorkerState::new(
+            MqttFramed::new(
+                MqttStream::Plain(closed_write_stream().await),
+                MqttProtocolVersion::V311,
+            ),
+            Arc::new(RwLock::new(BTreeSet::from(["plant/keep".to_owned()]))),
+            Arc::new(RwLock::new(BTreeMap::new())),
+            Duration::from_secs(10),
+        );
+        let (sub_tx, mut sub_rx) = oneshot::channel();
+        assert!(
+            !w2.handle_command(WorkerCommand::UpdateTopics {
+                topics: BTreeSet::from(["plant/keep".to_owned(), "plant/added".to_owned()]),
+                ack: sub_tx,
+            })
+            .await
+        );
+        assert!(matches!(
+            sub_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn await_suback_handles_interleaved_publish_and_pubrel() {
+        let (client, mut server) = loopback_pair().await;
+        let allow = Arc::new(RwLock::new(BTreeSet::from(["plant/a".to_owned()])));
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let srv = tokio::spawn(async move {
+            let mut sb = BytesMut::new();
+            let mut p0 = v4::Publish::new("plant/a", V4QoS::AtMostOnce, b"1".to_vec());
+            p0.pkid = 0;
+            write_v4(&mut server, &v4::Packet::Publish(p0)).await;
+            let mut p1 = v4::Publish::new("plant/a", V4QoS::AtLeastOnce, b"2".to_vec());
+            p1.pkid = 11;
+            write_v4(&mut server, &v4::Packet::Publish(p1)).await;
+            let _puback = read_v4(&mut server, &mut sb).await;
+            let mut p2 = v4::Publish::new("plant/a", V4QoS::ExactlyOnce, b"3".to_vec());
+            p2.pkid = 12;
+            write_v4(&mut server, &v4::Packet::Publish(p2)).await;
+            let _pubrec = read_v4(&mut server, &mut sb).await;
+            write_v4(&mut server, &v4::Packet::PubRel(v4::PubRel::new(12))).await;
+            let _pubcomp = read_v4(&mut server, &mut sb).await;
+            write_v4(
+                &mut server,
+                &v4::Packet::SubAck(v4::SubAck::new(
+                    1,
+                    vec![v4::SubscribeReasonCode::Success(V4QoS::AtLeastOnce)],
+                )),
+            )
+            .await;
+        });
+
+        let mut framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        super::await_suback(&mut framed, 1, &allow, &cache)
+            .await
+            .unwrap();
+        assert_eq!(cache.read().unwrap().get("plant/a").unwrap().bytes, b"3");
+        await_2s(srv).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_fails_closed_on_poisoned_locks() {
+        let p_allow = poisoned_allowlist();
+        let p_cache = poisoned_cache();
+        let ok_allow = Arc::new(RwLock::new(BTreeSet::from(["plant/a".to_owned()])));
+        let ok_cache = Arc::new(RwLock::new(BTreeMap::new()));
+
+        assert!(matches!(
+            super::cache_payload_if_allowlisted(&p_allow, &ok_cache, "plant/a".to_owned(), vec![]),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_allowlist"
+            })
+        ));
+        assert!(matches!(
+            super::cache_payload_if_allowlisted(&ok_allow, &p_cache, "plant/a".to_owned(), vec![]),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_cache"
+            })
+        ));
+        assert!(matches!(
+            super::apply_topic_update(&p_allow, &ok_cache, BTreeSet::new()),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_allowlist"
+            })
+        ));
+        assert!(matches!(
+            super::apply_topic_update(&ok_allow, &p_cache, BTreeSet::new()),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_cache"
+            })
+        ));
+        assert!(matches!(
+            super::snapshot_allowlist(&p_allow),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_allowlist"
+            })
+        ));
+
+        let (client, _server) = loopback_pair().await;
+        let mut worker = WorkerState::new(
+            MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311),
+            Arc::clone(&p_allow),
+            Arc::clone(&ok_cache),
+            Duration::from_secs(10),
+        );
+        let (upd_tx, mut upd_rx) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: BTreeSet::new(),
+                    ack: upd_tx,
+                })
+                .await
+        );
+        assert!(matches!(
+            upd_rx.try_recv().unwrap(),
+            Err(GateError::InternalLockPoisoned { .. })
+        ));
+        let (pub_tx, mut pub_rx) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::Publish {
+                    topic: "plant/a".to_owned(),
+                    payload: vec![],
+                    qos: MqttQos::AtMostOnce,
+                    retain: false,
+                    ack: pub_tx,
+                })
+                .await
+        );
+        assert!(matches!(
+            pub_rx.try_recv().unwrap(),
+            Err(GateError::InternalLockPoisoned { .. })
+        ));
+        assert!(
+            !worker
+                .handle_inbound_publish("plant/a".to_owned(), MqttQos::AtMostOnce, 0, vec![])
+                .await
+        );
+        let (_no_reconn_tx, mut no_reconn_rx) = mpsc::channel(2);
+        assert!(!worker.reconnect_loop(&mut no_reconn_rx).await);
+    }
+
+    #[tokio::test]
+    async fn connector_and_reconnect_fail_closed_on_poison_drop_and_timeout() {
+        let p_allow = poisoned_allowlist();
+        let p_cache = poisoned_cache();
+        let ok_allow = Arc::new(RwLock::new(BTreeSet::from(["plant/a".to_owned()])));
+        let ok_cache = Arc::new(RwLock::new(BTreeMap::new()));
+        let ep = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let mut cfg = make_config(ep.clone());
+        cfg.request_timeout = Duration::from_millis(40);
+        let (spec_is_tls, spec_host, spec_port, spec_ka) = cfg.validate().unwrap();
+        let (reconn_tx, mut reconn_rx) = mpsc::channel(2);
+        drop(reconn_tx);
+        let (rc, _rs) = loopback_pair().await;
+        let mut pw = WorkerState::new(
+            MqttFramed::new(MqttStream::Plain(rc), MqttProtocolVersion::V311),
+            Arc::clone(&p_allow),
+            Arc::clone(&ok_cache),
+            Duration::from_secs(10),
+        )
+        .with_reconnect(super::MqttReconnectSpec {
+            config: cfg.clone(),
+            is_tls: spec_is_tls,
+            host: spec_host,
+            port: spec_port,
+            keep_alive_secs: spec_ka,
+        });
+        assert!(!pw.reconnect_loop(&mut reconn_rx).await);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
+        let conn = MqttConnector {
+            config: cfg,
+            allowlisted_topics: p_allow,
+            cache: p_cache,
+            cmd_tx,
+            task: std::sync::Mutex::new(None),
+        };
+        assert!(matches!(
+            conn.cached_payload("plant/a"),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_cache"
+            })
+        ));
+        assert!(matches!(
+            conn.verify_endpoint_and_topic(&ep, "plant/a"),
+            Err(GateError::InternalLockPoisoned {
+                context: "mqtt_allowlist"
+            })
+        ));
+        let drop_task = tokio::spawn(async move {
+            let cmd = cmd_rx.recv().await.unwrap();
+            drop(cmd);
+        });
+        assert!(matches!(
+            conn.update_topics(BTreeSet::new()).await,
+            Err(GateError::ConnectorError { reason }) if reason.contains("channel dropped")
+        ));
+        await_2s(drop_task).await.unwrap();
+
+        let (slow_tx, slow_rx) = mpsc::channel(2);
+        let mut slow_cfg = conn.config.clone();
+        slow_cfg.request_timeout = Duration::from_millis(25);
+        let slow_conn = MqttConnector {
+            config: slow_cfg,
+            allowlisted_topics: ok_allow,
+            cache: ok_cache,
+            cmd_tx: slow_tx,
+            task: std::sync::Mutex::new(None),
+        };
+        assert!(matches!(
+            slow_conn.update_topics(BTreeSet::new()).await,
+            Err(GateError::ConnectorError { reason }) if reason.contains("timed out")
+        ));
+        drop(slow_rx);
+    }
+
+    #[tokio::test]
+    async fn closed_socket_write_errors_fail_pending_cleanly() {
+        let mut worker = WorkerState::new(
+            MqttFramed::new(
+                MqttStream::Plain(closed_write_stream().await),
+                MqttProtocolVersion::V311,
+            ),
+            Arc::new(RwLock::new(BTreeSet::from(["plant/a".to_owned()]))),
+            Arc::new(RwLock::new(BTreeMap::new())),
+            Duration::from_secs(10),
+        );
+
+        let (pub_tx, mut pub_rx) = oneshot::channel();
+        assert!(
+            !worker
+                .handle_publish_command(
+                    "plant/a".to_owned(),
+                    b"1".to_vec(),
+                    MqttQos::AtLeastOnce,
+                    false,
+                    pub_tx,
+                )
+                .await
+        );
+        assert!(matches!(
+            pub_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let (q2_tx, mut q2_rx) = oneshot::channel();
+        drop(worker.pending_qos2_rec.insert(7, q2_tx));
+        assert!(!worker.handle_pubrec(7, true, "ok").await);
+        assert!(matches!(
+            q2_rx.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::PubRel { pkid: 9 }))
+                .await
+        );
+        assert!(
+            !worker
+                .handle_inbound_publish("plant/a".to_owned(), MqttQos::AtLeastOnce, 10, vec![])
+                .await
+        );
+    }
 }
