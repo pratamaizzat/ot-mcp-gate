@@ -454,7 +454,15 @@ mod tests {
         assert_eq!(overview["recent_audit"].as_array().unwrap().len(), 3);
         assert_eq!(overview["assets"][0]["breaker_state"], "closed");
         assert_eq!(overview["assets"][0]["consecutive_failures"], 1);
+        assert_eq!(overview["assets"][0]["health_status"], "degraded");
+        assert_eq!(
+            overview["assets"][0]["last_success_at_utc_ms"],
+            1_700_000_000_000_u64
+        );
+        assert_eq!(overview["assets"][0]["healthy"], true);
         assert_eq!(overview["assets"][1]["breaker_state"], "open");
+        assert_eq!(overview["assets"][1]["health_status"], "unhealthy");
+        assert!(overview["assets"][1]["last_success_at_utc_ms"].is_null());
         assert_eq!(overview["assets"][1]["healthy"], false);
 
         let (assets_status, assets) = send_json(
@@ -469,6 +477,13 @@ mod tests {
         assert_eq!(assets_status, StatusCode::OK);
         assert_eq!(assets["items"].as_array().unwrap().len(), 1);
         assert_eq!(assets["items"][0]["path"], "acme/plant1/line1");
+        assert_eq!(assets["items"][0]["health_status"], "degraded");
+        assert_eq!(assets["items"][0]["consecutive_failures"], 1);
+        assert_eq!(
+            assets["items"][0]["last_success_at_utc_ms"],
+            1_700_000_000_000_u64
+        );
+        assert_eq!(assets["items"][0]["healthy"], true);
 
         let (bad_prefix_status, _) = send_json(
             router.clone(),

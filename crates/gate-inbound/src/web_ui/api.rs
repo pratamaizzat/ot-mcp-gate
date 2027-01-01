@@ -90,6 +90,8 @@ struct AssetHealthDto {
     probe_in_flight: bool,
     read_only_tag_count: usize,
     writable_tag_count: usize,
+    health_status: &'static str,
+    last_success_at_utc_ms: Option<u64>,
     healthy: bool,
 }
 
@@ -165,6 +167,9 @@ struct AssetSummaryDto {
     read_only_tag_count: usize,
     writable_tag_count: usize,
     breaker_state: String,
+    consecutive_failures: u32,
+    health_status: &'static str,
+    last_success_at_utc_ms: Option<u64>,
     healthy: bool,
 }
 
@@ -869,14 +874,9 @@ fn matches_audit_search(entry: &AuditRecordView, needle_lower: Option<&str>) -> 
 }
 
 fn asset_health_dto(health: &AssetHealth) -> AssetHealthDto {
-    let (consecutive_failures, probe_in_flight) = match health.breaker.state {
-        BreakerState::Closed {
-            consecutive_failures,
-        } => (consecutive_failures, false),
-        BreakerState::Open { .. } => (health.breaker.failure_threshold, false),
-        BreakerState::HalfOpen { probe_in_flight } => {
-            (health.breaker.failure_threshold, probe_in_flight)
-        }
+    let probe_in_flight = match health.breaker.state {
+        BreakerState::Closed { .. } | BreakerState::Open { .. } => false,
+        BreakerState::HalfOpen { probe_in_flight } => probe_in_flight,
     };
     AssetHealthDto {
         path: health.path.as_str().to_owned(),
@@ -891,12 +891,14 @@ fn asset_health_dto(health: &AssetHealth) -> AssetHealthDto {
         burst: health.burst,
         coalesce_window_ms: health.coalesce_window_ms,
         breaker_state: health.breaker.state.as_str(),
-        consecutive_failures,
+        consecutive_failures: health.breaker.consecutive_failures(),
         failure_threshold: health.breaker.failure_threshold,
         cooldown_secs: health.breaker.cooldown_duration.as_secs(),
         probe_in_flight,
         read_only_tag_count: health.read_only_tag_count,
         writable_tag_count: health.writable_tag_count,
+        health_status: health.health_status.as_str(),
+        last_success_at_utc_ms: health.last_success_at_utc_ms,
         healthy: health.healthy,
     }
 }
@@ -914,6 +916,9 @@ fn asset_summary_dto(summary: AssetSummary) -> AssetSummaryDto {
         read_only_tag_count: summary.read_only_tag_count,
         writable_tag_count: summary.writable_tag_count,
         breaker_state: summary.breaker_state,
+        consecutive_failures: summary.consecutive_failures,
+        health_status: summary.health_status.as_str(),
+        last_success_at_utc_ms: summary.last_success_at_utc_ms,
         healthy: summary.healthy,
     }
 }
@@ -1398,6 +1403,9 @@ mod tests {
         assert_eq!(health_dto.breaker_state, "half_open");
         assert!(health_dto.probe_in_flight);
         assert_eq!(health_dto.consecutive_failures, 3);
+        assert_eq!(health_dto.health_status, "unhealthy");
+        assert_eq!(health_dto.last_success_at_utc_ms, Some(1_000));
+        assert!(!health_dto.healthy);
 
         let make_req = || {
             HitlRequest::new(NewHitlRequest {
