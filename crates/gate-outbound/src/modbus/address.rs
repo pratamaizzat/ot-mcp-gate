@@ -145,6 +145,15 @@ pub const DEFAULT_MODBUS_PORT: u16 = 502;
 /// Default Modbus/TCP Security (MBAPS TLS) port (`802`).
 pub const DEFAULT_MODBUSS_PORT: u16 = 802;
 
+/// First Modbus unit identifier reserved by the Modbus specification (`248..=255`).
+pub const MODBUS_RESERVED_UNIT_ID_START: u8 = 248;
+
+/// Returns `true` when `unit_id` falls in the reserved Modbus range (`248..=255`).
+#[must_use]
+pub const fn is_reserved_unit_id(unit_id: u8) -> bool {
+    unit_id >= MODBUS_RESERVED_UNIT_ID_START
+}
+
 /// Parsed Modbus TCP or MBAPS TLS endpoint components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedModbusEndpoint {
@@ -622,5 +631,16 @@ mod tests {
             super::parse_port("modbus://host:/1", ""),
             Err(GateError::InvalidEndpointUri { reason }) if reason.contains("has invalid port")
         ));
+    }
+
+    #[test]
+    fn classifies_reserved_unit_id_boundaries() {
+        assert_eq!(super::MODBUS_RESERVED_UNIT_ID_START, 248);
+        assert!(!super::is_reserved_unit_id(0));
+        assert!(!super::is_reserved_unit_id(1));
+        assert!(!super::is_reserved_unit_id(247));
+        assert!(super::is_reserved_unit_id(248));
+        assert!(super::is_reserved_unit_id(254));
+        assert!(super::is_reserved_unit_id(255));
     }
 }

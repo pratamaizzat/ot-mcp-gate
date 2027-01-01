@@ -15,7 +15,9 @@ use ot_mcp_gate_core::ports::ot_connector::OtConnector;
 use tokio_modbus::client::{Context, Reader, Writer, tcp};
 use tokio_modbus::{ExceptionCode, Slave};
 
-use self::address::{ModbusNode, RegisterKind, parse_modbus_endpoint_full, parse_modbus_node};
+use self::address::{
+    ModbusNode, RegisterKind, is_reserved_unit_id, parse_modbus_endpoint_full, parse_modbus_node,
+};
 use self::codec::{decode_registers, encode_registers};
 use self::tls::connect_modbus_tls;
 
@@ -32,6 +34,8 @@ pub struct ModbusConfig {
     pub request_timeout: Duration,
     /// Explicitly allow Modbus unit ID `0` (broadcast address). Defaults to `false`.
     pub allow_broadcast_unit_id: bool,
+    /// Explicitly allow reserved Modbus unit IDs `248..=255`. Defaults to `false`.
+    pub allow_reserved_unit_ids: bool,
     /// Optional MBAPS TLS parameters required for `modbuss://` / `modbus+tls://`.
     pub tls: Option<ModbusTlsConfig>,
 }
@@ -41,6 +45,7 @@ impl Default for ModbusConfig {
         Self {
             request_timeout: DEFAULT_MODBUS_TIMEOUT,
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: None,
         }
     }
@@ -71,6 +76,14 @@ impl ModbusConnector {
             return Err(GateError::ConnectorError {
                 reason: format!(
                     "refusing Modbus broadcast unit ID 0 on `{endpoint}` unless allow_broadcast_unit_id is enabled"
+                ),
+            });
+        }
+        if is_reserved_unit_id(parsed.unit_id) && !self.config.allow_reserved_unit_ids {
+            return Err(GateError::ConnectorError {
+                reason: format!(
+                    "refusing Modbus reserved unit ID {} on `{endpoint}` unless allow_reserved_unit_ids is enabled",
+                    parsed.unit_id
                 ),
             });
         }
@@ -432,6 +445,7 @@ mod tests {
         let mismatched_tls = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(1),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: Some(super::ModbusTlsConfig {
                 ca_cert_pem: b"dummy".to_vec(),
                 client_cert_pem: None,
@@ -457,6 +471,7 @@ mod tests {
         let connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_millis(150),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: None,
         });
         let ep_bad = EndpointUri::parse("modbus://127.0.0.1:502/1").unwrap();
@@ -476,6 +491,7 @@ mod tests {
         let closed_connector = ModbusConnector::new(ModbusConfig {
             request_timeout: Duration::from_secs(5),
             allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: false,
             tls: None,
         });
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -546,5 +562,55 @@ mod tests {
         );
         let _live_sent = live_done_tx.send(());
         accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validates_reserved_unit_ids_fail_closed_by_default_and_allow_opt_in() {
+        let default_connector = ModbusConnector::new(ModbusConfig::default());
+        let ep_247 = EndpointUri::parse("modbus://127.0.0.1:502/247").unwrap();
+        assert_eq!(
+            default_connector.validate_target(&ep_247).unwrap().unit_id,
+            247
+        );
+
+        for unit_id in [248_u8, 255_u8] {
+            let ep = EndpointUri::parse(&format!("modbus://127.0.0.1:502/{unit_id}")).unwrap();
+            let read_err = default_connector
+                .read(&ep, "holding:0:u16", DataType::Int64)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&read_err, GateError::ConnectorError { reason }
+                    if reason.contains("reserved unit ID") && reason.contains("allow_reserved_unit_ids")),
+                "unexpected read error for unit {unit_id}: {read_err:?}"
+            );
+            let write_err = default_connector
+                .write(&ep, "holding:0:u16", &TagValue::Int64(1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&write_err, GateError::ConnectorError { reason }
+                    if reason.contains("reserved unit ID") && reason.contains("allow_reserved_unit_ids")),
+                "unexpected write error for unit {unit_id}: {write_err:?}"
+            );
+        }
+
+        let opt_in_connector = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(1),
+            allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: true,
+            tls: None,
+        });
+        for unit_id in [248_u8, 255_u8] {
+            let ep = EndpointUri::parse(&format!("modbus://127.0.0.1:502/{unit_id}")).unwrap();
+            assert_eq!(
+                opt_in_connector.validate_target(&ep).unwrap().unit_id,
+                unit_id
+            );
+        }
+
+        let broadcast_ep = EndpointUri::parse("modbus://127.0.0.1:502/0").unwrap();
+        let broadcast_err = opt_in_connector.validate_target(&broadcast_ep).unwrap_err();
+        assert!(broadcast_err.to_string().contains("broadcast unit ID 0"));
     }
 }

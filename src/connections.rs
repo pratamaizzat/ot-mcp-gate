@@ -12,7 +12,7 @@ use ot_mcp_gate_core::domain::error::GateError;
 use ot_mcp_gate_core::domain::policy::{
     ConnectionProfileName, EndpointUri, Policy, ProtocolScheme,
 };
-use ot_mcp_gate_outbound::modbus::address::parse_modbus_endpoint_full;
+use ot_mcp_gate_outbound::modbus::address::{is_reserved_unit_id, parse_modbus_endpoint_full};
 use ot_mcp_gate_outbound::modbus::{ModbusConfig, ModbusTlsConfig};
 use ot_mcp_gate_outbound::mqtt::{
     MqttAuth, MqttMinTlsVersion, MqttProtocolVersion, parse_mqtt_endpoint,
@@ -57,7 +57,7 @@ const MQTT_EXTRA_KEYS: &[&str] = &[
     "tls",
     "auth",
 ];
-const MODBUS_EXTRA_KEYS: &[&str] = &["tls", "allow_broadcast_unit_id"];
+const MODBUS_EXTRA_KEYS: &[&str] = &["tls", "allow_broadcast_unit_id", "allow_reserved_unit_ids"];
 const OPCUA_AUTH_KEYS: &[&str] = &["type", "username", "password_env"];
 const MQTT_AUTH_KEYS: &[&str] = &["type", "username", "password_env"];
 const MQTT_TLS_KEYS: &[&str] = &[
@@ -324,6 +324,7 @@ pub(crate) struct ModbusProfileSettings {
     pub(crate) is_tls: bool,
     pub(crate) request_timeout: Duration,
     pub(crate) allow_broadcast_unit_id: bool,
+    pub(crate) allow_reserved_unit_ids: bool,
     pub(crate) ca_cert_pem: Option<Vec<u8>>,
     pub(crate) client_cert_pem: Option<Vec<u8>>,
     pub(crate) client_key_pem: Option<Zeroizing<Vec<u8>>>,
@@ -350,6 +351,7 @@ impl ModbusProfileSettings {
         Ok(ModbusConfig {
             request_timeout: self.request_timeout,
             allow_broadcast_unit_id: self.allow_broadcast_unit_id,
+            allow_reserved_unit_ids: self.allow_reserved_unit_ids,
             tls,
         })
     }
@@ -361,6 +363,7 @@ impl fmt::Debug for ModbusProfileSettings {
             .field("is_tls", &self.is_tls)
             .field("request_timeout", &self.request_timeout)
             .field("allow_broadcast_unit_id", &self.allow_broadcast_unit_id)
+            .field("allow_reserved_unit_ids", &self.allow_reserved_unit_ids)
             .field("has_ca_cert", &self.ca_cert_pem.is_some())
             .field("has_client_cert", &self.client_cert_pem.is_some())
             .field("has_client_key", &self.client_key_pem.is_some())
@@ -483,6 +486,7 @@ impl ConnectionsConfig {
             if asset.endpoint.scheme() == ProtocolScheme::Sim {
                 continue;
             }
+            let mut resolved_profile: Option<&ConnectionProfile> = None;
             if let Some(profile_name) = &asset.connection.profile {
                 let profile = self.profiles.get(profile_name).ok_or_else(|| {
                     GateError::PolicyInvalid {
@@ -510,7 +514,9 @@ impl ConnectionsConfig {
                         ),
                     });
                 }
+                resolved_profile = Some(profile);
             }
+            validate_modbus_unit_id(&asset.path, &asset.endpoint, resolved_profile)?;
             let host = extract_host_for_egress(&asset.endpoint)?;
             self.egress
                 .validate_literal_host(&host)
@@ -553,6 +559,36 @@ impl ConnectionsConfig {
         }
         Ok(profile)
     }
+}
+
+fn validate_modbus_unit_id(
+    asset_path: &impl fmt::Display,
+    endpoint: &EndpointUri,
+    profile: Option<&ConnectionProfile>,
+) -> Result<(), GateError> {
+    if !matches!(
+        endpoint.scheme(),
+        ProtocolScheme::Modbus | ProtocolScheme::Modbuss
+    ) {
+        return Ok(());
+    }
+    let parsed = parse_modbus_endpoint_full(endpoint)?;
+    if !is_reserved_unit_id(parsed.unit_id) {
+        return Ok(());
+    }
+    let opted_in = matches!(
+        profile.map(|p| &p.settings),
+        Some(ProtocolProfile::Modbus(cfg)) if cfg.allow_reserved_unit_ids
+    );
+    if opted_in {
+        return Ok(());
+    }
+    Err(GateError::PolicyInvalid {
+        reason: format!(
+            "asset `{asset_path}` endpoint `{endpoint}` uses reserved unit ID {} without allow_reserved_unit_ids enabled in connection_profile",
+            parsed.unit_id
+        ),
+    })
 }
 
 fn extract_host_for_egress(endpoint: &EndpointUri) -> Result<String, GateError> {
@@ -1123,6 +1159,10 @@ fn parse_modbus_profile(
         Some(raw) => expect_bool(raw, &format!("{ctx}.allow_broadcast_unit_id"))?,
         None => false,
     };
+    let allow_reserved_unit_ids = match get_field(map, "allow_reserved_unit_ids") {
+        Some(raw) => expect_bool(raw, &format!("{ctx}.allow_reserved_unit_ids"))?,
+        None => false,
+    };
 
     let (ca_cert_pem, client_cert_pem, client_key_pem) = if is_tls {
         let tls_ctx = format!("{ctx}.tls");
@@ -1156,6 +1196,7 @@ fn parse_modbus_profile(
         is_tls,
         request_timeout,
         allow_broadcast_unit_id,
+        allow_reserved_unit_ids,
         ca_cert_pem,
         client_cert_pem,
         client_key_pem,
@@ -1911,6 +1952,102 @@ profiles:
                 ConnectionsConfig::parse_for_test(sym_yaml, Some(&certs_dir), BTreeMap::new())
                     .unwrap_err();
             assert!(sym_err.contains("escapes --certs-dir"));
+        }
+    }
+
+    #[test]
+    fn validates_modbus_reserved_unit_ids_and_strict_opt_in_key() {
+        let dir = tempdir().unwrap();
+        let certs_dir = dir.path().join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        fs::write(certs_dir.join("ca.pem"), b"CA").unwrap();
+
+        let bad_type_yaml = "profiles:\n  p:\n    protocol: modbus\n    allowed_endpoints: [\"modbus://10.0.0.1:502/248\"]\n    allow_insecure_plaintext: true\n    allow_reserved_unit_ids: \"yes\"\n";
+        let bad_type_err =
+            ConnectionsConfig::parse_for_test(bad_type_yaml, Some(&certs_dir), BTreeMap::new())
+                .unwrap_err();
+        assert!(bad_type_err.contains("allow_reserved_unit_ids"));
+
+        let cfg = ConnectionsConfig::parse_for_test(
+            "\
+egress:
+  allow_loopback: true
+profiles:
+  mb-default:
+    protocol: modbus
+    allowed_endpoints:
+      - \"modbus://10.0.0.1:502/0\"
+      - \"modbus://10.0.0.1:502/247\"
+      - \"modbus://10.0.0.1:502/248\"
+      - \"modbus://10.0.0.1:502/255\"
+    allow_insecure_plaintext: true
+  mb-reserved:
+    protocol: modbus
+    allowed_endpoints:
+      - \"modbus://10.0.0.2:502/248\"
+      - \"modbus://10.0.0.2:502/255\"
+    allow_insecure_plaintext: true
+    allow_reserved_unit_ids: true
+  mbs-default:
+    protocol: modbuss
+    allowed_endpoints:
+      - \"modbuss://10.0.0.3:802/248\"
+    tls:
+      ca_cert_path: \"ca.pem\"
+  mbs-reserved:
+    protocol: modbuss
+    allowed_endpoints:
+      - \"modbuss://10.0.0.4:802/255\"
+    allow_reserved_unit_ids: true
+    tls:
+      ca_cert_path: \"ca.pem\"
+",
+            Some(&certs_dir),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("allow_reserved_unit_ids: false"));
+        assert!(dbg.contains("allow_reserved_unit_ids: true"));
+
+        let default_prof = &cfg.profiles[&ConnectionProfileName::parse("mb-default").unwrap()];
+        let reserved_prof = &cfg.profiles[&ConnectionProfileName::parse("mb-reserved").unwrap()];
+        match (&default_prof.settings, &reserved_prof.settings) {
+            (super::ProtocolProfile::Modbus(d), super::ProtocolProfile::Modbus(r)) => {
+                assert!(!d.to_connector_config().unwrap().allow_reserved_unit_ids);
+                assert!(r.to_connector_config().unwrap().allow_reserved_unit_ids);
+            }
+            _ => panic!("expected Modbus profiles"),
+        }
+
+        for ok_policy in [
+            "assets:\n  - path: acme/p247\n    endpoint: modbus://10.0.0.1:502/247\n    connection_profile: mb-default\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p247-plain\n    endpoint: modbus://10.0.0.9:502/247\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p0-default\n    endpoint: modbus://10.0.0.1:502/0\n    connection_profile: mb-default\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p0-plain\n    endpoint: modbus://10.0.0.9:502/0\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p248-opt\n    endpoint: modbus://10.0.0.2:502/248\n    connection_profile: mb-reserved\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p255-opt\n    endpoint: modbus://10.0.0.2:502/255\n    connection_profile: mb-reserved\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/mbs255-opt\n    endpoint: modbuss://10.0.0.4:802/255\n    connection_profile: mbs-reserved\n    max_polls_per_second: 1\n    tags: []\n",
+        ] {
+            let p = parse_policy_yaml(ok_policy).unwrap();
+            cfg.validate_against_policy(&p).unwrap();
+        }
+
+        for bad_policy in [
+            "assets:\n  - path: acme/p248-def\n    endpoint: modbus://10.0.0.1:502/248\n    connection_profile: mb-default\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p255-def\n    endpoint: modbus://10.0.0.1:502/255\n    connection_profile: mb-default\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/mbs248-def\n    endpoint: modbuss://10.0.0.3:802/248\n    connection_profile: mbs-default\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p248-plain\n    endpoint: modbus://10.0.0.9:502/248\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+            "assets:\n  - path: acme/p255-plain\n    endpoint: modbus://10.0.0.9:502/255\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
+        ] {
+            let p = parse_policy_yaml(bad_policy).unwrap();
+            let err = cfg.validate_against_policy(&p).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved unit ID")
+                    && err.to_string().contains("allow_reserved_unit_ids"),
+                "unexpected error for policy {bad_policy}: {err}"
+            );
         }
     }
 }
