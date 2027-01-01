@@ -17,7 +17,8 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use super::codec::{
-    ByteCursor, ByteWriter, DataValue, OpcuaScalarType, StatusCode, UaNodeId, Variant, codec_err,
+    ByteCursor, ByteWriter, DataValue, NamespaceTable, OpcuaScalarType, StatusCode, UaNodeId,
+    UaNodeTarget, Variant, codec_err,
 };
 use super::protocol::{
     ATTRIBUTE_ID_DATA_TYPE, AckMessage, AsymmetricSecurityHeader, CHUNK_ABORT, CHUNK_FINAL,
@@ -27,13 +28,13 @@ use super::protocol::{
     NODE_CLOSE_SECURE_CHANNEL_REQUEST, NODE_CLOSE_SESSION_REQUEST, NODE_CREATE_SESSION_REQUEST,
     NODE_CREATE_SESSION_RESPONSE, NODE_GET_ENDPOINTS_REQUEST, NODE_GET_ENDPOINTS_RESPONSE,
     NODE_OPEN_SECURE_CHANNEL_REQUEST, NODE_OPEN_SECURE_CHANNEL_RESPONSE, NODE_READ_REQUEST,
-    NODE_READ_RESPONSE, NODE_SERVICE_FAULT, NODE_USERNAME_IDENTITY_TOKEN, NODE_WRITE_REQUEST,
-    NODE_WRITE_RESPONSE, NODE_X509_IDENTITY_TOKEN, OpenSecureChannelParams,
-    OpenSecureChannelResponse, PROTOCOL_VERSION, RequestHeader, ResponseHeader, SignatureData,
-    SymmetricHeader, TOKEN_REQUEST_TYPE_ISSUE, TOKEN_REQUEST_TYPE_RENEW, UserTokenPolicy,
-    UserTokenType, decode_activate_session_response, decode_err_frame,
-    decode_get_endpoints_response, decode_opn_prefix, decode_read_response, decode_service_fault,
-    decode_write_response, encode_activate_session_request_with_signatures,
+    NODE_READ_RESPONSE, NODE_SERVER_NAMESPACE_ARRAY, NODE_SERVICE_FAULT,
+    NODE_USERNAME_IDENTITY_TOKEN, NODE_WRITE_REQUEST, NODE_WRITE_RESPONSE,
+    NODE_X509_IDENTITY_TOKEN, OpenSecureChannelParams, OpenSecureChannelResponse, PROTOCOL_VERSION,
+    RequestHeader, ResponseHeader, SignatureData, SymmetricHeader, TOKEN_REQUEST_TYPE_ISSUE,
+    TOKEN_REQUEST_TYPE_RENEW, UserTokenPolicy, UserTokenType, decode_activate_session_response,
+    decode_err_frame, decode_get_endpoints_response, decode_opn_prefix, decode_read_response,
+    decode_service_fault, decode_write_response, encode_activate_session_request_with_signatures,
     encode_anonymous_identity_token, encode_close_session_request,
     encode_create_session_request_secure, encode_encrypted_username_identity_token,
     encode_get_endpoints_request, encode_open_secure_channel_request_with_params, encode_opn_frame,
@@ -312,7 +313,7 @@ impl OpcuaConnector {
         host: &str,
         port: u16,
         endpoint_url: &str,
-        node_id: &UaNodeId,
+        target: &UaNodeTarget,
         expected_type: DataType,
     ) -> Result<TagValue, GateError> {
         let slot_arc = self.session_slot(endpoint_url).await;
@@ -320,7 +321,7 @@ impl OpcuaConnector {
         let (mut session, was_cached) = self
             .ensure_ready_session(&mut guard, host, port, endpoint_url)
             .await?;
-        match session.read_value(node_id, expected_type).await {
+        match session.read_value(target, expected_type).await {
             Ok(val) => {
                 *guard = Some(session);
                 Ok(val)
@@ -334,7 +335,7 @@ impl OpcuaConnector {
                 let mut fresh =
                     OpcuaSession::open(host, port, endpoint_url, &self.config, self.timeout_ms())
                         .await?;
-                match fresh.read_value(node_id, expected_type).await {
+                match fresh.read_value(target, expected_type).await {
                     Ok(val) => {
                         *guard = Some(fresh);
                         Ok(val)
@@ -359,7 +360,7 @@ impl OpcuaConnector {
     async fn execute_write(
         &self,
         target: &OpcuaTarget<'_>,
-        node_id: &UaNodeId,
+        node_target: &UaNodeTarget,
         value: &TagValue,
         write_dispatched: &Arc<AtomicBool>,
     ) -> Result<(), GateError> {
@@ -368,7 +369,10 @@ impl OpcuaConnector {
         let (mut session, was_cached) = self
             .ensure_ready_session(&mut guard, target.host, target.port, target.endpoint_url)
             .await?;
-        match session.write_value(node_id, value, write_dispatched).await {
+        match session
+            .write_value(node_target, value, write_dispatched)
+            .await
+        {
             Ok(()) => {
                 *guard = Some(session);
                 Ok(())
@@ -390,7 +394,10 @@ impl OpcuaConnector {
                     self.timeout_ms(),
                 )
                 .await?;
-                match fresh.write_value(node_id, value, write_dispatched).await {
+                match fresh
+                    .write_value(node_target, value, write_dispatched)
+                    .await
+                {
                     Ok(()) => {
                         *guard = Some(fresh);
                         Ok(())
@@ -537,6 +544,15 @@ fn classify_gate_error(err: GateError) -> OpcuaCallError {
     }
 }
 
+fn demote_post_send_to_pre_send(err: OpcuaCallError) -> OpcuaCallError {
+    match err {
+        OpcuaCallError::PostSendTransport(inner) => OpcuaCallError::PreSendTransport(inner),
+        other @ (OpcuaCallError::DeadSession(_)
+        | OpcuaCallError::SessionHealthy(_)
+        | OpcuaCallError::PreSendTransport(_)) => other,
+    }
+}
+
 fn contains_dead_session_status_code(reason: &str) -> bool {
     reason.as_bytes().windows(10).any(|window| {
         let [b'0', b'x' | b'X', hex @ ..] = window else {
@@ -625,11 +641,11 @@ impl OtConnector for OpcuaConnector {
     ) -> BoxFuture<'a, Result<TagValue, GateError>> {
         Box::pin(async move {
             let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
-            let node_id = UaNodeId::parse(node)?;
+            let node_target = UaNodeTarget::parse(node)?;
             let timeout = self.config.request_timeout;
             tokio::time::timeout(
                 timeout,
-                self.execute_read(&host, port, &wire_url, &node_id, expected_type),
+                self.execute_read(&host, port, &wire_url, &node_target, expected_type),
             )
             .await
             .map_err(|elapsed| {
@@ -649,7 +665,7 @@ impl OtConnector for OpcuaConnector {
     ) -> BoxFuture<'a, Result<(), GateError>> {
         Box::pin(async move {
             let (host, port, wire_url) = parse_opcua_endpoint_parts(endpoint)?;
-            let node_id = UaNodeId::parse(node)?;
+            let node_target = UaNodeTarget::parse(node)?;
             let timeout = self.config.request_timeout;
             let write_dispatched = Arc::new(AtomicBool::new(false));
             let target = OpcuaTarget {
@@ -659,7 +675,7 @@ impl OtConnector for OpcuaConnector {
             };
             tokio::time::timeout(
                 timeout,
-                self.execute_write(&target, &node_id, value, &write_dispatched),
+                self.execute_write(&target, &node_target, value, &write_dispatched),
             )
             .await
             .map_err(|elapsed| {
@@ -694,6 +710,7 @@ struct OpcuaSession {
     token_renew_at: Instant,
     idle_replace_after: Duration,
     last_activity: Instant,
+    namespace_table: Option<NamespaceTable>,
     node_types: BTreeMap<UaNodeId, OpcuaScalarType>,
 }
 
@@ -758,6 +775,7 @@ impl OpcuaSession {
             token_renew_at: opn_result.renew_at,
             idle_replace_after: session_idle_replace_delay(DEFAULT_SESSION_TIMEOUT_MS),
             last_activity: Instant::now(),
+            namespace_table: None,
             node_types: BTreeMap::new(),
         };
         let create_outcome = session.create_session(endpoint_url).await?;
@@ -1221,14 +1239,74 @@ impl OpcuaSession {
         resp_header.verify_service_result()
     }
 
+    async fn read_namespace_array(&mut self) -> Result<NamespaceTable, OpcuaCallError> {
+        let req_header = RequestHeader::new(self.auth_token.clone(), 4, self.timeout_ms);
+        let node_id = UaNodeId::numeric(0, NODE_SERVER_NAMESPACE_ARRAY);
+        let payload =
+            encode_read_request(&req_header, &node_id).map_err(OpcuaCallError::PreSendTransport)?;
+        let resp_bytes = self
+            .exchange_msg(NODE_READ_REQUEST, NODE_READ_RESPONSE, &payload)
+            .await?;
+        let mut cursor = ByteCursor::new(&resp_bytes);
+        let (resp_header, results) =
+            decode_read_response(&mut cursor).map_err(OpcuaCallError::PostSendTransport)?;
+        verify_service_result_for_call(&resp_header)?;
+        let [data_value] = results.as_slice() else {
+            return Err(OpcuaCallError::PostSendTransport(codec_err(format!(
+                "OPC-UA NamespaceArray ReadResponse returned {} values, expected 1",
+                results.len()
+            ))));
+        };
+        if let Some(status) = data_value.status
+            && !status.is_good()
+        {
+            return Err(classify_status_error(
+                status,
+                codec_err(format!(
+                    "OPC-UA NamespaceArray read failed with status {status}"
+                )),
+            ));
+        }
+        let Some(variant) = &data_value.value else {
+            return Err(OpcuaCallError::SessionHealthy(codec_err(
+                "OPC-UA NamespaceArray read returned no value",
+            )));
+        };
+        NamespaceTable::from_variant(variant).map_err(OpcuaCallError::SessionHealthy)
+    }
+
+    async fn resolve_node_target(
+        &mut self,
+        target: &UaNodeTarget,
+    ) -> Result<UaNodeId, OpcuaCallError> {
+        match target {
+            UaNodeTarget::Indexed(node_id) => Ok(node_id.clone()),
+            UaNodeTarget::NamespaceUri { .. } => {
+                if self.namespace_table.is_none() {
+                    let table = self.read_namespace_array().await?;
+                    self.namespace_table = Some(table);
+                }
+                let Some(table) = self.namespace_table.as_ref() else {
+                    return Err(OpcuaCallError::SessionHealthy(codec_err(
+                        "OPC-UA NamespaceArray unavailable for target resolution",
+                    )));
+                };
+                table
+                    .resolve_target(target)
+                    .map_err(OpcuaCallError::SessionHealthy)
+            }
+        }
+    }
+
     async fn read_value(
         &mut self,
-        node_id: &UaNodeId,
+        target: &UaNodeTarget,
         expected_type: DataType,
     ) -> Result<TagValue, OpcuaCallError> {
+        let node_id = self.resolve_node_target(target).await?;
         let req_header = RequestHeader::new(self.auth_token.clone(), 4, self.timeout_ms);
         let payload =
-            encode_read_request(&req_header, node_id).map_err(OpcuaCallError::PreSendTransport)?;
+            encode_read_request(&req_header, &node_id).map_err(OpcuaCallError::PreSendTransport)?;
         let resp_bytes = self
             .exchange_msg(NODE_READ_REQUEST, NODE_READ_RESPONSE, &payload)
             .await?;
@@ -1265,7 +1343,7 @@ impl OpcuaSession {
             }));
         }
         if let Some(scalar_type) = variant.scalar_type() {
-            self.cache_node_type(node_id, scalar_type);
+            self.cache_node_type(&node_id, scalar_type);
         }
         Ok(tag_value)
     }
@@ -1326,26 +1404,23 @@ impl OpcuaSession {
 
     async fn write_value(
         &mut self,
-        node_id: &UaNodeId,
+        target: &UaNodeTarget,
         value: &TagValue,
         write_dispatched: &Arc<AtomicBool>,
     ) -> Result<(), OpcuaCallError> {
-        let target_type =
-            self.resolve_target_scalar_type(node_id)
-                .await
-                .map_err(|err| match err {
-                    OpcuaCallError::PostSendTransport(inner) => {
-                        OpcuaCallError::PreSendTransport(inner)
-                    }
-                    other @ (OpcuaCallError::DeadSession(_)
-                    | OpcuaCallError::SessionHealthy(_)
-                    | OpcuaCallError::PreSendTransport(_)) => other,
-                })?;
+        let node_id = self
+            .resolve_node_target(target)
+            .await
+            .map_err(demote_post_send_to_pre_send)?;
+        let target_type = self
+            .resolve_target_scalar_type(&node_id)
+            .await
+            .map_err(demote_post_send_to_pre_send)?;
         let variant =
             Variant::from_tag_value_for_type(value, target_type).map_err(classify_gate_error)?;
         let req_header = RequestHeader::new(self.auth_token.clone(), 4, self.timeout_ms);
         let data_value = DataValue::from_variant(variant);
-        let payload = encode_write_request(&req_header, node_id, &data_value)
+        let payload = encode_write_request(&req_header, &node_id, &data_value)
             .map_err(OpcuaCallError::PreSendTransport)?;
         let resp_bytes = self
             .exchange_msg_tracked(
@@ -2032,6 +2107,7 @@ mod tests {
                 .unwrap(),
             idle_replace_after: std::time::Duration::from_secs(45),
             last_activity: std::time::Instant::now(),
+            namespace_table: None,
             node_types: std::collections::BTreeMap::new(),
         }
     }
@@ -3711,6 +3787,7 @@ mod tests {
             token_renew_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
             idle_replace_after: std::time::Duration::from_secs(45),
             last_activity: std::time::Instant::now(),
+            namespace_table: None,
             node_types: std::collections::BTreeMap::new(),
         };
         let connector = super::OpcuaConnector::default();
@@ -4874,6 +4951,341 @@ mod tests {
             "expected WriteOutcomeUnknown on retried post-send drop, got {err:?}"
         );
         assert_eq!(write_count.load(Ordering::SeqCst), 2);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    async fn read_decoded_read_node_ids(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (super::SymmetricHeader, Vec<super::UaNodeId>) {
+        let (sym, svc, payload) = read_sym_request(stream).await.unwrap();
+        assert_eq!(svc, super::NODE_READ_REQUEST);
+        let mut cur = super::ByteCursor::new(&payload);
+        let (_hdr, items) = super::super::protocol::decode_read_request(&mut cur).unwrap();
+        (sym, items.into_iter().map(|i| i.node_id).collect())
+    }
+
+    async fn reply_sym_read_variant(
+        stream: &mut tokio::net::TcpStream,
+        sym: super::SymmetricHeader,
+        variant: Option<super::Variant>,
+        status: super::StatusCode,
+    ) {
+        let dv = super::DataValue::with_status(variant, status);
+        let payload = super::super::protocol::encode_read_response(
+            &super::ResponseHeader::ok(sym.request_id),
+            &[dv],
+        )
+        .unwrap();
+        write_sym_msg(stream, sym, super::NODE_READ_RESPONSE, &payload).await;
+    }
+
+    fn ns_array_variant(entries: &[&str]) -> super::Variant {
+        super::Variant::StringArray(entries.iter().map(|s| Some((*s).to_owned())).collect())
+    }
+
+    async fn serve_nsu_session_one(
+        stream: &mut tokio::net::TcpStream,
+        ns_reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        mock_serve_handshake_and_session(stream).await;
+        let (s1, ids1) = read_decoded_read_node_ids(stream).await;
+        assert_eq!(ids1, vec![super::UaNodeId::numeric(0, 2255)]);
+        ns_reads.fetch_add(1, Ordering::SeqCst);
+        reply_sym_read_variant(
+            stream,
+            s1,
+            Some(ns_array_variant(&[
+                "http://opcfoundation.org/UA/",
+                "urn:server",
+                "urn:plant:filler",
+            ])),
+            super::StatusCode::GOOD,
+        )
+        .await;
+
+        let (s2, ids2) = read_decoded_read_node_ids(stream).await;
+        assert_eq!(ids2, vec![super::UaNodeId::parse("ns=2;s=Temp").unwrap()]);
+        reply_sym_read_double(
+            stream,
+            s2,
+            super::StatusCode::GOOD,
+            super::StatusCode::GOOD,
+            10.0,
+        )
+        .await;
+
+        let (s3, ids3) = read_decoded_read_node_ids(stream).await;
+        assert_eq!(ids3, vec![super::UaNodeId::parse("ns=2;s=Temp").unwrap()]);
+        reply_sym_read_double(
+            stream,
+            s3,
+            super::StatusCode::GOOD,
+            super::StatusCode::GOOD,
+            11.0,
+        )
+        .await;
+
+        let (s4, w4_svc, _) = read_sym_request(stream).await.unwrap();
+        assert_eq!(w4_svc, super::NODE_WRITE_REQUEST);
+        reply_sym_service_fault(stream, s4, super::StatusCode::BAD_SESSION_ID_INVALID).await;
+        reply_if_close_session(stream).await;
+    }
+
+    async fn serve_nsu_session_two(
+        stream: &mut tokio::net::TcpStream,
+        ns_reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        mock_serve_handshake_and_session(stream).await;
+        let (s1, ids1) = read_decoded_read_node_ids(stream).await;
+        assert_eq!(ids1, vec![super::UaNodeId::numeric(0, 2255)]);
+        ns_reads.fetch_add(1, Ordering::SeqCst);
+        reply_sym_read_variant(
+            stream,
+            s1,
+            Some(ns_array_variant(&[
+                "http://opcfoundation.org/UA/",
+                "urn:server",
+                "urn:other",
+                "urn:plant:filler",
+            ])),
+            super::StatusCode::GOOD,
+        )
+        .await;
+
+        let (s2, ids2) = read_decoded_read_node_ids(stream).await;
+        assert_eq!(ids2, vec![super::UaNodeId::parse("ns=3;s=Temp").unwrap()]);
+        reply_sym_read_datatype(stream, s2, 10).await;
+
+        let (ws, wsvc, wpayload) = read_sym_request(stream).await.unwrap();
+        assert_eq!(wsvc, super::NODE_WRITE_REQUEST);
+        let mut cur = super::ByteCursor::new(&wpayload);
+        let (_wh, items) = super::super::protocol::decode_write_request(&mut cur).unwrap();
+        let [item] = items.as_slice() else {
+            panic!("expected 1 write item, got {}", items.len());
+        };
+        assert_eq!(item.node_id, super::UaNodeId::parse("ns=3;s=Temp").unwrap());
+        assert_eq!(item.value.value, Some(super::Variant::Float(25.5)));
+        reply_sym_write_ok(stream, ws).await;
+        reply_if_close_session(stream).await;
+    }
+
+    #[tokio::test]
+    async fn nsu_caches_per_session_and_rereads_namespace_and_types_on_reconnect() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri =
+            EndpointUri::parse(&format!("opcua://{}", listener.local_addr().unwrap())).unwrap();
+        let ns_reads = Arc::new(AtomicUsize::new(0));
+        let ns_reads_srv = Arc::clone(&ns_reads);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            serve_nsu_session_one(&mut s1, &ns_reads_srv).await;
+            let (mut s2, _) = listener.accept().await.unwrap();
+            serve_nsu_session_two(&mut s2, &ns_reads_srv).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=Temp", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(10.0).unwrap()
+        );
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=Temp", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(11.0).unwrap()
+        );
+        assert_eq!(ns_reads.load(Ordering::SeqCst), 1);
+
+        connector
+            .write(
+                &uri,
+                "nsu=urn:plant:filler;s=Temp",
+                &TagValue::float64(25.5).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ns_reads.load(Ordering::SeqCst), 2);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nsu_write_pre_send_drop_retries_and_post_send_drop_is_unknown() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri =
+            EndpointUri::parse(&format!("opcua://{}", listener.local_addr().unwrap())).unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_srv = Arc::clone(&writes);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            mock_serve_handshake_and_session(&mut s1).await;
+            let (sym_ns_read, _) = read_decoded_read_node_ids(&mut s1).await;
+            reply_sym_read_double(
+                &mut s1,
+                sym_ns_read,
+                super::StatusCode::GOOD,
+                super::StatusCode::GOOD,
+                1.0,
+            )
+            .await;
+            let (_sym_2255, ids) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids, vec![super::UaNodeId::numeric(0, 2255)]);
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            mock_serve_handshake_and_session(&mut s2).await;
+            let (sym_ns, _) = read_decoded_read_node_ids(&mut s2).await;
+            reply_sym_read_variant(
+                &mut s2,
+                sym_ns,
+                Some(ns_array_variant(&[
+                    "http://opcfoundation.org/UA/",
+                    "urn:server",
+                    "urn:plant:filler",
+                ])),
+                super::StatusCode::GOOD,
+            )
+            .await;
+            let (sym_dt, _) = read_decoded_read_node_ids(&mut s2).await;
+            reply_sym_read_datatype(&mut s2, sym_dt, 11).await;
+            let (_ws, wsvc, _) = read_sym_request(&mut s2).await.unwrap();
+            assert_eq!(wsvc, super::NODE_WRITE_REQUEST);
+            writes_srv.fetch_add(1, Ordering::SeqCst);
+            drop(s2);
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        connector
+            .read(&uri, "ns=2;s=Warm", DataType::Float64)
+            .await
+            .unwrap();
+        let err = connector
+            .write(
+                &uri,
+                "nsu=urn:plant:filler;s=SP",
+                &TagValue::float64(9.0).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GateError::WriteOutcomeUnknown { .. }));
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        connector.shutdown().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nsu_invalid_namespace_array_fails_closed_without_caching_or_dropping_session() {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri =
+            EndpointUri::parse(&format!("opcua://{}", listener.local_addr().unwrap())).unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            mock_serve_handshake_and_session(&mut s1).await;
+
+            let (r1, ids1) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids1, vec![super::UaNodeId::numeric(0, 2255)]);
+            reply_sym_read_variant(&mut s1, r1, None, super::StatusCode::BAD_NODE_ID_UNKNOWN).await;
+
+            let (r2, ids2) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids2, vec![super::UaNodeId::numeric(0, 2255)]);
+            reply_sym_read_variant(&mut s1, r2, None, super::StatusCode::GOOD).await;
+
+            let (r3, ids3) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids3, vec![super::UaNodeId::numeric(0, 2255)]);
+            reply_sym_read_variant(
+                &mut s1,
+                r3,
+                Some(super::Variant::StringArray(vec![
+                    Some("http://opcfoundation.org/UA/".to_owned()),
+                    Some("urn:dup".to_owned()),
+                    Some("urn:dup".to_owned()),
+                ])),
+                super::StatusCode::GOOD,
+            )
+            .await;
+
+            let (r4, ids4) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids4, vec![super::UaNodeId::numeric(0, 2255)]);
+            reply_sym_read_variant(
+                &mut s1,
+                r4,
+                Some(ns_array_variant(&["http://opcfoundation.org/UA/"])),
+                super::StatusCode::GOOD,
+            )
+            .await;
+
+            let (r5, ids5) = read_decoded_read_node_ids(&mut s1).await;
+            assert_eq!(ids5, vec![super::UaNodeId::parse("ns=2;s=Ok").unwrap()]);
+            reply_sym_read_double(
+                &mut s1,
+                r5,
+                super::StatusCode::GOOD,
+                super::StatusCode::GOOD,
+                55.0,
+            )
+            .await;
+            reply_if_close_session(&mut s1).await;
+        });
+
+        let connector = super::OpcuaConnector::new(super::OpcuaConfig::default());
+        let expected_fragments = [
+            "0x80340000",
+            "returned no value",
+            "ambiguous duplicate URI",
+            "not found",
+        ];
+        for expected in expected_fragments {
+            let err = connector
+                .write(
+                    &uri,
+                    "nsu=urn:missing;s=SP",
+                    &TagValue::float64(1.0).unwrap(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, GateError::ConnectorError { ref reason } if reason.contains(expected)),
+                "expected error containing `{expected}`, got {err:?}"
+            );
+        }
+        assert_eq!(
+            connector
+                .read(&uri, "ns=2;s=Ok", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(55.0).unwrap()
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
         connector.shutdown().await;
         srv.await.unwrap();
     }
