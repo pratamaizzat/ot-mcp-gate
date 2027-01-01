@@ -106,6 +106,7 @@ struct BrokerBehavior {
 #[derive(Debug)]
 struct MockBroker {
     addr: SocketAddr,
+    client_ids: Arc<Mutex<Vec<String>>>,
     published: Arc<Mutex<Vec<RecordedPublish>>>,
     subscribed: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
@@ -135,13 +136,16 @@ impl MockBroker {
     async fn start_with_behavior(behavior: BrokerBehavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
+        let client_ids = Arc::new(Mutex::new(Vec::new()));
         let published = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(Vec::new()));
+        let cid_clone = Arc::clone(&client_ids);
         let pub_clone = Arc::clone(&published);
         let sub_clone = Arc::clone(&subscribed);
         let acceptor = behavior.use_tls.then(|| build_server_acceptor(&behavior));
 
         let task = tokio::spawn(async move {
+            let mut handlers = Vec::new();
             for idx in 0..behavior.connections {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;
@@ -153,38 +157,48 @@ impl MockBroker {
                     .unwrap_or_default();
                 let expected_login = behavior.expected_login.clone();
                 let drop_early = behavior.drop_after_first_subscribe && idx == 0;
+                let cid_conn = Arc::clone(&cid_clone);
                 let pub_conn = Arc::clone(&pub_clone);
                 let sub_conn = Arc::clone(&sub_clone);
-                if let Some(tls_acceptor) = acceptor.as_ref() {
-                    if let Ok(tls_stream) = tls_acceptor.accept(tcp).await {
+                let acceptor_conn = acceptor.clone();
+                handlers.push(tokio::spawn(async move {
+                    if let Some(tls_acceptor) = acceptor_conn.as_ref() {
+                        if let Ok(tls_stream) = tls_acceptor.accept(tcp).await {
+                            run_broker_conn(BrokerConnArgs {
+                                stream: tls_stream,
+                                protocol: behavior.protocol,
+                                expected_login,
+                                initial,
+                                drop_early,
+                                client_ids: cid_conn,
+                                published: pub_conn,
+                                subscribed: sub_conn,
+                            })
+                            .await;
+                        }
+                    } else {
                         run_broker_conn(BrokerConnArgs {
-                            stream: tls_stream,
+                            stream: tcp,
                             protocol: behavior.protocol,
                             expected_login,
                             initial,
                             drop_early,
+                            client_ids: cid_conn,
                             published: pub_conn,
                             subscribed: sub_conn,
                         })
                         .await;
                     }
-                } else {
-                    run_broker_conn(BrokerConnArgs {
-                        stream: tcp,
-                        protocol: behavior.protocol,
-                        expected_login,
-                        initial,
-                        drop_early,
-                        published: pub_conn,
-                        subscribed: sub_conn,
-                    })
-                    .await;
-                }
+                }));
+            }
+            for handler in handlers {
+                drop(handler.await);
             }
         });
 
         Self {
             addr,
+            client_ids,
             published,
             subscribed,
             task,
@@ -193,6 +207,10 @@ impl MockBroker {
 
     fn endpoint(&self, scheme: &str) -> EndpointUri {
         EndpointUri::parse(&format!("{scheme}://{}", self.addr)).expect("endpoint")
+    }
+
+    fn client_ids(&self) -> Vec<String> {
+        self.client_ids.lock().expect("lock").clone()
     }
 
     fn published(&self) -> Vec<RecordedPublish> {
@@ -216,6 +234,7 @@ struct BrokerConnArgs<S> {
     expected_login: Option<(String, String)>,
     initial: Vec<InitialMessage>,
     drop_early: bool,
+    client_ids: Arc<Mutex<Vec<String>>>,
     published: Arc<Mutex<Vec<RecordedPublish>>>,
     subscribed: Arc<Mutex<Vec<String>>>,
 }
@@ -288,6 +307,10 @@ where
     while let Some(pkt) = read_v4_packet(&mut stream, &mut read_buf).await {
         match pkt {
             v4::Packet::Connect(conn) => {
+                args.client_ids
+                    .lock()
+                    .expect("lock")
+                    .push(conn.client_id.clone());
                 let auth_ok = match &args.expected_login {
                     None => true,
                     Some((exp_u, exp_p)) => conn
@@ -387,7 +410,11 @@ where
     let mut write_buf = BytesMut::with_capacity(1024);
     while let Some(pkt) = read_v5_packet(&mut stream, &mut read_buf).await {
         match pkt {
-            v5::Packet::Connect(_, _, login) => {
+            v5::Packet::Connect(conn, _, login) => {
+                args.client_ids
+                    .lock()
+                    .expect("lock")
+                    .push(conn.client_id.clone());
                 let auth_ok = match &args.expected_login {
                     None => true,
                     Some((exp_u, exp_p)) => login
@@ -1260,5 +1287,207 @@ mod tests {
         assert_eq!(broker.subscribed().len(), 2);
         assert_eq!(broker.published().len(), 1);
         connector.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_client_id_is_sent_verbatim_on_v311_and_v5_connect() {
+        for version in [MqttProtocolVersion::V311, MqttProtocolVersion::V5] {
+            let broker = MockBroker::start(version, false, Vec::new()).await;
+            let cfg = base_config(broker.endpoint("mqtt"), version, &["plant/temp"]);
+            let connector = MqttConnector::connect(cfg).await.expect("connect");
+            assert_eq!(broker.client_ids(), vec!["gate-test-client".to_owned()]);
+            connector.shutdown().await;
+        }
+    }
+
+    struct ProcessGuard(std::process::Child);
+
+    impl Drop for ProcessGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    fn spawn_gate_run(
+        policy_path: &std::path::Path,
+        connections_path: &std::path::Path,
+        audit_path: &std::path::Path,
+    ) -> (ProcessGuard, String) {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ot-mcp-gate"))
+            .args([
+                "run",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--connections",
+                connections_path.to_str().unwrap(),
+                "--audit-log",
+                audit_path.to_str().unwrap(),
+                "--ui-bind",
+                "127.0.0.1:0",
+                "--mcp-bind",
+                "127.0.0.1:0",
+            ])
+            .env("NO_COLOR", "1")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let guard = ProcessGuard(child);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_reader = std::sync::Arc::clone(&captured);
+        let _reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(mut buf) = captured_reader.lock() {
+                    buf.push_str(&line);
+                }
+                if line.contains("ot-mcp-gate listening") {
+                    drop(tx.send(line));
+                    break;
+                }
+                line.clear();
+            }
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| {
+                let stderr_text = captured.lock().map_or_default(|buf| buf.clone());
+                panic!("ot-mcp-gate run exited or timed out ({err}); stderr:\n{stderr_text}");
+            });
+        let start = line
+            .find("mcp_bind=")
+            .expect("missing mcp_bind")
+            .saturating_add("mcp_bind=".len());
+        let mcp = line
+            .get(start..)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        (guard, mcp)
+    }
+
+    async fn read_tag_until_cached(mcp_addr: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_tag",
+                "arguments": {
+                    "asset_path": "acme/plant-1/uns-01",
+                    "tag": "temp"
+                }
+            }
+        })
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nOrigin: http://{mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let mut last_body = String::new();
+        let res = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let mut stream = TcpStream::connect(mcp_addr).await.unwrap();
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut body = String::new();
+                let _read = stream.read_to_string(&mut body).await.unwrap();
+                if body.contains("72.5") {
+                    return body;
+                }
+                last_body = body;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        res.unwrap_or_else(|err| {
+            panic!("timed out waiting for cached MQTT read_tag response ({err}); last body:\n{last_body}")
+        })
+    }
+
+    #[tokio::test]
+    async fn two_gate_processes_present_distinct_default_mqtt_client_ids_on_connect() {
+        let initial = vec![InitialMessage {
+            topic: "plant/temp".to_owned(),
+            payload: b"72.5".to_vec(),
+            qos: 0,
+            retain: true,
+        }];
+        let broker = MockBroker::start_with_behavior(BrokerBehavior {
+            protocol: MqttProtocolVersion::V311,
+            use_tls: false,
+            expected_login: None,
+            client_ca_pem: None,
+            tls13_only: false,
+            server_cert_pem: None,
+            server_key_pem: None,
+            drop_after_first_subscribe: false,
+            connections: 2,
+            per_conn_initial: vec![initial.clone(), initial],
+        })
+        .await;
+        let endpoint = broker.endpoint("mqtt");
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        let conn_path = dir.path().join("connections.yaml");
+        std::fs::write(
+            &policy_path,
+            format!(
+                "default_mode: read_only\ncircuit_breaker:\n  max_polls_per_second: 5\n  burst: 5\n  failure_threshold: 3\n  cooldown_ms: 1000\n  coalesce_window_ms: 0\nassets:\n  - path: acme/plant-1/uns-01\n    endpoint: {endpoint}\n    connection_profile: mq-default\n    tags:\n      - name: temp\n        node: plant/temp\n        data_type: float64\n        access: read\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &conn_path,
+            format!(
+                "egress:\n  allow_loopback: true\nprofiles:\n  mq-default:\n    protocol: mqtt\n    protocol_version: v311\n    allow_insecure_plaintext: true\n    allowed_endpoints: [\"{endpoint}\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let (_g1, mcp1) =
+            spawn_gate_run(&policy_path, &conn_path, &dir.path().join("audit1.jsonl"));
+        let (_g2, mcp2) =
+            spawn_gate_run(&policy_path, &conn_path, &dir.path().join("audit2.jsonl"));
+
+        let body1 = read_tag_until_cached(&mcp1).await;
+        let body2 = read_tag_until_cached(&mcp2).await;
+        assert!(body1.contains("72.5"));
+        assert!(body2.contains("72.5"));
+
+        let client_ids = broker.client_ids();
+        assert_eq!(
+            client_ids.len(),
+            2,
+            "expected 2 CONNECTs, got {client_ids:?}"
+        );
+        assert_ne!(client_ids[0], client_ids[1]);
+        for id in client_ids {
+            assert_eq!(id.len(), 22, "unexpected default client_id length: {id}");
+            assert!(
+                id.len() <= ot_mcp_gate_outbound::mqtt::DEFAULT_MQTT_CLIENT_ID_MAX_BYTES,
+                "default client_id exceeds 23-byte limit: {id}"
+            );
+            let hex = id
+                .strip_prefix("otmg")
+                .expect("default client_id must start with otmg");
+            assert_eq!(hex.len(), 18);
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "default client_id must use lowercase hex suffix: {id}"
+            );
+        }
     }
 }
