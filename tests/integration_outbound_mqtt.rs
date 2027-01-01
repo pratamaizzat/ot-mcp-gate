@@ -1528,7 +1528,7 @@ mod tests {
                     run_refresh_v4(stream, sub_c, unsub_c, hold_publish_acks, seen_c, rel_c).await;
                 }
                 MqttProtocolVersion::V5 => {
-                    run_refresh_v5(stream, sub_c, unsub_c, hold_publish_acks, seen_c, rel_c).await;
+                    run_refresh_v5(stream, sub_c, unsub_c).await;
                 }
             }
         });
@@ -1715,9 +1715,6 @@ mod tests {
         mut stream: tokio::net::TcpStream,
         subscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         unsubscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        _hold_publish_acks: bool,
-        _pub_seen: std::sync::Arc<tokio::sync::Notify>,
-        _release_acks: std::sync::Arc<tokio::sync::Notify>,
     ) {
         use bytes::BytesMut;
         use rumqttc::v5::mqttbytes::v5;
@@ -1836,6 +1833,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err_removed.to_string().contains("allowlist"));
+            let err_removed_write = connector
+                .write(&endpoint, "plant/a", &TagValue::float64(1.0).unwrap())
+                .await
+                .unwrap_err();
+            assert!(err_removed_write.to_string().contains("allowlist"));
 
             wait_for_cached(&connector, "plant/b").await;
             assert_eq!(
@@ -1896,6 +1898,16 @@ mod tests {
                 ]))
                 .await
                 .unwrap();
+            let err_old_read = connector
+                .read(&endpoint, "plant/old", DataType::Int64)
+                .await
+                .unwrap_err();
+            assert!(err_old_read.to_string().contains("allowlist"));
+            let err_old_write = connector
+                .write(&endpoint, "plant/old", &TagValue::Int64(1))
+                .await
+                .unwrap_err();
+            assert!(err_old_write.to_string().contains("allowlist"));
             assert!(!write_task.is_finished());
             assert!(
                 broker

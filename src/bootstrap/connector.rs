@@ -103,17 +103,29 @@ impl CompositeOtConnector {
             *topics_guard = next_topics.clone();
         }
         let mut evicted_keys = Vec::new();
+        let mut join_set = tokio::task::JoinSet::new();
         for (key, client) in guard.iter() {
             let desired = next_topics.get(&key.0).cloned().unwrap_or_default();
             if desired.is_empty() {
                 evicted_keys.push(key.clone());
             }
-            if let Err(err) = client.update_topics(desired).await {
-                tracing::warn!(
-                    endpoint = %key.0,
-                    error = %err,
-                    "live MQTT topic refresh failed; policy remains persisted and removed topics evicted"
-                );
+            let endpoint = key.0.clone();
+            let client = Arc::clone(client);
+            drop(join_set.spawn(async move { (endpoint, client.update_topics(desired).await) }));
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_endpoint, Ok(()))) => {}
+                Ok((endpoint, Err(err))) => {
+                    tracing::warn!(
+                        endpoint = %endpoint,
+                        error = %err,
+                        "live MQTT topic refresh failed; policy remains persisted and removed topics evicted"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "live MQTT topic refresh task failed");
+                }
             }
         }
         for key in evicted_keys {
