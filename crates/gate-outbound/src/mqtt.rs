@@ -42,6 +42,19 @@ pub struct CachedPayload {
 
 type AckSender = oneshot::Sender<Result<(), GateError>>;
 type PayloadCache = Arc<RwLock<BTreeMap<String, CachedPayload>>>;
+type TopicAllowlist = Arc<RwLock<BTreeSet<String>>>;
+
+#[derive(Debug)]
+struct PendingTopicUpdate {
+    remaining: u8,
+    failed: Option<String>,
+    ack: Option<AckSender>,
+}
+
+struct TopicDiff {
+    added: BTreeSet<String>,
+    removed: BTreeSet<String>,
+}
 
 #[derive(Debug)]
 enum WorkerCommand {
@@ -50,6 +63,10 @@ enum WorkerCommand {
         payload: Vec<u8>,
         qos: MqttQos,
         retain: bool,
+        ack: AckSender,
+    },
+    UpdateTopics {
+        topics: BTreeSet<String>,
         ack: AckSender,
     },
     Shutdown,
@@ -74,20 +91,24 @@ struct MqttReconnectSpec {
 #[derive(Debug)]
 struct WorkerState {
     framed: MqttFramed,
-    allowlisted_topics: BTreeSet<String>,
+    allowlisted_topics: TopicAllowlist,
     cache: PayloadCache,
     keep_alive: Duration,
     reconnect: Option<MqttReconnectSpec>,
     next_pkid: u16,
+    next_update_id: u64,
     pending_qos1: BTreeMap<u16, AckSender>,
     pending_qos2_rec: BTreeMap<u16, AckSender>,
     pending_qos2_comp: BTreeMap<u16, AckSender>,
+    pending_topic_updates: BTreeMap<u64, PendingTopicUpdate>,
+    pending_subacks: BTreeMap<u16, u64>,
+    pending_unsubacks: BTreeMap<u16, u64>,
 }
 
 impl WorkerState {
     fn new(
         framed: MqttFramed,
-        allowlisted_topics: BTreeSet<String>,
+        allowlisted_topics: TopicAllowlist,
         cache: PayloadCache,
         keep_alive: Duration,
     ) -> Self {
@@ -98,9 +119,13 @@ impl WorkerState {
             keep_alive,
             reconnect: None,
             next_pkid: 2,
+            next_update_id: 1,
             pending_qos1: BTreeMap::new(),
             pending_qos2_rec: BTreeMap::new(),
             pending_qos2_comp: BTreeMap::new(),
+            pending_topic_updates: BTreeMap::new(),
+            pending_subacks: BTreeMap::new(),
+            pending_unsubacks: BTreeMap::new(),
         }
     }
 
@@ -116,10 +141,30 @@ impl WorkerState {
         pkid
     }
 
+    fn alloc_update_id(&mut self) -> u64 {
+        let id = self.next_update_id;
+        let next = id.wrapping_add(1);
+        self.next_update_id = if next == 0 { 1 } else { next };
+        id
+    }
+
     fn fail_all_pending(&mut self, reason: &str) {
         fail_map(&mut self.pending_qos1, reason);
         fail_map(&mut self.pending_qos2_rec, reason);
         fail_map(&mut self.pending_qos2_comp, reason);
+        self.pending_subacks.clear();
+        self.pending_unsubacks.clear();
+        let updates = std::mem::take(&mut self.pending_topic_updates);
+        for (_, mut entry) in updates {
+            if let Some(ack) = entry.ack.take() {
+                send_ack(
+                    ack,
+                    Err(GateError::ConnectorError {
+                        reason: reason.to_owned(),
+                    }),
+                );
+            }
+        }
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<WorkerCommand>) {
@@ -207,6 +252,9 @@ impl WorkerState {
                 self.handle_publish_command(topic, payload, qos, retain, ack)
                     .await
             }
+            WorkerCommand::UpdateTopics { topics, ack } => {
+                self.handle_update_topics_command(topics, ack).await
+            }
             WorkerCommand::Shutdown => {
                 let _res =
                     tokio::time::timeout(Duration::from_millis(250), self.framed.send_disconnect())
@@ -217,18 +265,92 @@ impl WorkerState {
         }
     }
 
-    async fn reconnect_loop(&mut self, cmd_rx: &mut mpsc::Receiver<WorkerCommand>) -> bool {
-        let Some(spec) = self.reconnect.clone() else {
-            return false;
+    async fn handle_update_topics_command(
+        &mut self,
+        topics: BTreeSet<String>,
+        ack: AckSender,
+    ) -> bool {
+        let diff = match apply_topic_update(&self.allowlisted_topics, &self.cache, topics.clone()) {
+            Ok(diff) => diff,
+            Err(err) => {
+                send_ack(ack, Err(err));
+                return true;
+            }
         };
+        if let Some(spec) = &mut self.reconnect {
+            spec.config.allowlisted_topics = topics;
+        }
+        if diff.removed.is_empty() && diff.added.is_empty() {
+            send_ack(ack, Ok(()));
+            return true;
+        }
+        let unsub_pkid = if diff.removed.is_empty() {
+            None
+        } else {
+            let pkid = self.alloc_pkid();
+            if let Err(err) = self.framed.send_unsubscribe(pkid, &diff.removed).await {
+                let msg = err.to_string();
+                send_ack(ack, Err(err));
+                self.fail_all_pending(&msg);
+                return false;
+            }
+            Some(pkid)
+        };
+        let sub_pkid = if diff.added.is_empty() {
+            None
+        } else {
+            let pkid = self.alloc_pkid();
+            if let Err(err) = self
+                .framed
+                .send_subscribe(pkid, &diff.added, MqttQos::AtLeastOnce)
+                .await
+            {
+                let msg = err.to_string();
+                send_ack(ack, Err(err));
+                self.fail_all_pending(&msg);
+                return false;
+            }
+            Some(pkid)
+        };
+        let remaining = u8::from(unsub_pkid.is_some()).saturating_add(u8::from(sub_pkid.is_some()));
+        let update_id = self.alloc_update_id();
+        drop(self.pending_topic_updates.insert(
+            update_id,
+            PendingTopicUpdate {
+                remaining,
+                failed: None,
+                ack: Some(ack),
+            },
+        ));
+        if let Some(pkid) = unsub_pkid {
+            let _prev = self.pending_unsubacks.insert(pkid, update_id);
+        }
+        if let Some(pkid) = sub_pkid {
+            let _prev = self.pending_subacks.insert(pkid, update_id);
+        }
+        true
+    }
+
+    async fn reconnect_loop(&mut self, cmd_rx: &mut mpsc::Receiver<WorkerCommand>) -> bool {
+        if self.reconnect.is_none() {
+            return false;
+        }
         let mut backoff = INITIAL_RECONNECT_BACKOFF;
         loop {
-            if !wait_backoff_or_command(cmd_rx, backoff).await {
+            if !wait_backoff_or_command(cmd_rx, backoff, &self.allowlisted_topics, &self.cache)
+                .await
+            {
                 return false;
+            }
+            let Some(mut spec) = self.reconnect.clone() else {
+                return false;
+            };
+            if let Ok(snapshot) = snapshot_allowlist(&self.allowlisted_topics) {
+                spec.config.allowlisted_topics = snapshot;
             }
             let connect_res = tokio::select! {
                 res = connect_and_handshake(&spec, &self.cache) => Some(res),
-                () = wait_shutdown_command(cmd_rx) => None,
+                () = wait_shutdown_command(cmd_rx, &self.allowlisted_topics, &self.cache) => None,
             };
             let Some(res) = connect_res else {
                 return false;
@@ -321,15 +443,57 @@ impl WorkerState {
                 self.fail_all_pending("unexpected MQTT CONNACK received");
                 false
             }
-            InboundPacket::SubAck { .. } => {
-                self.fail_all_pending("unexpected MQTT SUBACK received");
-                false
-            }
+            InboundPacket::SubAck {
+                pkid,
+                all_ok,
+                detail,
+            } => self.handle_topic_ack(pkid, all_ok, "SUBACK", &detail, true),
+            InboundPacket::UnsubAck {
+                pkid,
+                all_ok,
+                detail,
+            } => self.handle_topic_ack(pkid, all_ok, "UNSUBACK", &detail, false),
             InboundPacket::Unexpected { kind } => {
                 self.fail_all_pending(&format!("unexpected MQTT {kind} packet received"));
                 false
             }
         }
+    }
+
+    fn handle_topic_ack(
+        &mut self,
+        pkid: u16,
+        ok: bool,
+        kind: &str,
+        detail: &str,
+        is_sub: bool,
+    ) -> bool {
+        let update_id = if is_sub {
+            self.pending_subacks.remove(&pkid)
+        } else {
+            self.pending_unsubacks.remove(&pkid)
+        };
+        let Some(update_id) = update_id else {
+            self.fail_all_pending(&format!("unexpected MQTT {kind} received"));
+            return false;
+        };
+        let Some(entry) = self.pending_topic_updates.get_mut(&update_id) else {
+            return true;
+        };
+        if !ok && entry.failed.is_none() {
+            entry.failed = Some(format!("MQTT broker rejected {kind} pkid {pkid}: {detail}"));
+        }
+        entry.remaining = entry.remaining.saturating_sub(1);
+        if entry.remaining == 0
+            && let Some(mut done) = self.pending_topic_updates.remove(&update_id)
+            && let Some(ack) = done.ack.take()
+        {
+            match done.failed {
+                Some(reason) => send_ack(ack, Err(GateError::ConnectorError { reason })),
+                None => send_ack(ack, Ok(())),
+            }
+        }
+        true
     }
 
     async fn handle_inbound_publish(
@@ -339,8 +503,8 @@ impl WorkerState {
         pkid: u16,
         payload: Vec<u8>,
     ) -> bool {
-        if self.allowlisted_topics.contains(&topic)
-            && let Err(err) = cache_payload(&self.cache, topic, payload)
+        if let Err(err) =
+            cache_payload_if_allowlisted(&self.allowlisted_topics, &self.cache, topic, payload)
         {
             self.fail_all_pending(&err.to_string());
             return false;
@@ -391,6 +555,8 @@ enum WorkerStep {
 async fn wait_backoff_or_command(
     cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
     delay: Duration,
+    allowlisted: &TopicAllowlist,
+    cache: &PayloadCache,
 ) -> bool {
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -407,12 +573,20 @@ async fn wait_backoff_or_command(
                         }),
                     );
                 }
+                Some(WorkerCommand::UpdateTopics { topics, ack }) => {
+                    let res = apply_topic_update(allowlisted, cache, topics).map(|_diff| ());
+                    send_ack(ack, res);
+                }
             }
         }
     }
 }
 
-async fn wait_shutdown_command(cmd_rx: &mut mpsc::Receiver<WorkerCommand>) {
+async fn wait_shutdown_command(
+    cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
+    allowlisted: &TopicAllowlist,
+    cache: &PayloadCache,
+) {
     loop {
         match cmd_rx.recv().await {
             Some(WorkerCommand::Shutdown) | None => return,
@@ -423,6 +597,10 @@ async fn wait_shutdown_command(cmd_rx: &mut mpsc::Receiver<WorkerCommand>) {
                         reason: "MQTT broker disconnected; reconnect in progress".to_owned(),
                     }),
                 );
+            }
+            Some(WorkerCommand::UpdateTopics { topics, ack }) => {
+                let res = apply_topic_update(allowlisted, cache, topics).map(|_diff| ());
+                send_ack(ack, res);
             }
         }
     }
@@ -504,6 +682,68 @@ fn cache_payload(cache: &PayloadCache, topic: String, bytes: Vec<u8>) -> Result<
     Ok(())
 }
 
+fn cache_payload_if_allowlisted(
+    allowlisted: &TopicAllowlist,
+    cache: &PayloadCache,
+    topic: String,
+    bytes: Vec<u8>,
+) -> Result<(), GateError> {
+    let allow_guard = allowlisted
+        .read()
+        .map_err(|_poison| GateError::InternalLockPoisoned {
+            context: "mqtt_allowlist",
+        })?;
+    if !allow_guard.contains(&topic) {
+        return Ok(());
+    }
+    let received_utc_ms = now_utc_ms()?;
+    let mut cache_guard = cache
+        .write()
+        .map_err(|_poison| GateError::InternalLockPoisoned {
+            context: "mqtt_cache",
+        })?;
+    drop(cache_guard.insert(
+        topic,
+        CachedPayload {
+            bytes,
+            received_utc_ms,
+        },
+    ));
+    Ok(())
+}
+
+fn apply_topic_update(
+    allowlisted: &TopicAllowlist,
+    cache: &PayloadCache,
+    new_topics: BTreeSet<String>,
+) -> Result<TopicDiff, GateError> {
+    let mut allow_guard =
+        allowlisted
+            .write()
+            .map_err(|_poison| GateError::InternalLockPoisoned {
+                context: "mqtt_allowlist",
+            })?;
+    let added = new_topics.difference(&*allow_guard).cloned().collect();
+    let removed = allow_guard.difference(&new_topics).cloned().collect();
+    *allow_guard = new_topics;
+    let mut cache_guard = cache
+        .write()
+        .map_err(|_poison| GateError::InternalLockPoisoned {
+            context: "mqtt_cache",
+        })?;
+    cache_guard.retain(|topic, _| allow_guard.contains(topic));
+    Ok(TopicDiff { added, removed })
+}
+
+fn snapshot_allowlist(allowlisted: &TopicAllowlist) -> Result<BTreeSet<String>, GateError> {
+    let guard = allowlisted
+        .read()
+        .map_err(|_poison| GateError::InternalLockPoisoned {
+            context: "mqtt_allowlist",
+        })?;
+    Ok(guard.clone())
+}
+
 fn now_utc_ms() -> Result<u64, GateError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -533,6 +773,7 @@ async fn perform_handshake(
                 });
             }
             other @ (InboundPacket::SubAck { .. }
+            | InboundPacket::UnsubAck { .. }
             | InboundPacket::Publish { .. }
             | InboundPacket::PubAck { .. }
             | InboundPacket::PubRec { .. }
@@ -546,15 +787,18 @@ async fn perform_handshake(
                 });
             }
         }
-        let subscribe_pkid = 1_u16;
-        framed
-            .send_subscribe(
-                subscribe_pkid,
-                &config.allowlisted_topics,
-                MqttQos::AtLeastOnce,
-            )
-            .await?;
-        await_suback(framed, subscribe_pkid, &config.allowlisted_topics, cache).await
+        if !config.allowlisted_topics.is_empty() {
+            let subscribe_pkid = 1_u16;
+            framed
+                .send_subscribe(
+                    subscribe_pkid,
+                    &config.allowlisted_topics,
+                    MqttQos::AtLeastOnce,
+                )
+                .await?;
+            await_suback(framed, subscribe_pkid, &config.allowlisted_topics, cache).await?;
+        }
+        Ok(())
     })
     .await
     .map_err(|err| GateError::ConnectorError {
@@ -604,6 +848,7 @@ async fn await_suback(
             }
             other @ (InboundPacket::ConnAck { .. }
             | InboundPacket::SubAck { .. }
+            | InboundPacket::UnsubAck { .. }
             | InboundPacket::PubAck { .. }
             | InboundPacket::PubRec { .. }
             | InboundPacket::PubComp { .. }
@@ -622,6 +867,7 @@ async fn await_suback(
 #[derive(Debug)]
 pub struct MqttConnector {
     config: MqttConnectorConfig,
+    allowlisted_topics: TopicAllowlist,
     cache: PayloadCache,
     cmd_tx: mpsc::Sender<WorkerCommand>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -644,13 +890,15 @@ impl MqttConnector {
             port,
             keep_alive_secs,
         };
+        let allowlisted_topics: TopicAllowlist =
+            Arc::new(RwLock::new(config.allowlisted_topics.clone()));
         let cache: PayloadCache = Arc::new(RwLock::new(BTreeMap::new()));
         let framed = connect_and_handshake(&spec, &cache).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let worker = WorkerState::new(
             framed,
-            config.allowlisted_topics.clone(),
+            Arc::clone(&allowlisted_topics),
             Arc::clone(&cache),
             config.keep_alive,
         )
@@ -658,10 +906,42 @@ impl MqttConnector {
         let handle = tokio::spawn(worker.run(cmd_rx));
         Ok(Self {
             config,
+            allowlisted_topics,
             cache,
             cmd_tx,
             task: Mutex::new(Some(handle)),
         })
+    }
+
+    /// Atomically replaces the allowlisted topic set and evicts removed topics from the payload
+    /// cache, sending `UNSUBSCRIBE` for removed topics and `SUBSCRIBE` for added topics on the
+    /// live broker session without disrupting in-flight `QoS` 1/2 acknowledgements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if the background worker is stopped, the update
+    /// times out, or the broker rejects `SUBSCRIBE` / `UNSUBSCRIBE`.
+    pub async fn update_topics(&self, new_topics: BTreeSet<String>) -> Result<(), GateError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let command = WorkerCommand::UpdateTopics {
+            topics: new_topics,
+            ack: ack_tx,
+        };
+        tokio::time::timeout(self.config.request_timeout, async {
+            self.cmd_tx
+                .send(command)
+                .await
+                .map_err(|err| GateError::ConnectorError {
+                    reason: format!("MQTT connector background task is no longer running: {err}"),
+                })?;
+            ack_rx.await.map_err(|err| GateError::ConnectorError {
+                reason: format!("MQTT topic update acknowledgment channel dropped: {err}"),
+            })?
+        })
+        .await
+        .map_err(|err| GateError::ConnectorError {
+            reason: format!("MQTT topic update timed out: {err}"),
+        })?
     }
 
     /// Requests graceful broker disconnection and awaits background task exit.
@@ -710,7 +990,13 @@ impl MqttConnector {
                 ),
             });
         }
-        if !self.config.allowlisted_topics.contains(node) {
+        let allow_guard =
+            self.allowlisted_topics
+                .read()
+                .map_err(|_poison| GateError::InternalLockPoisoned {
+                    context: "mqtt_allowlist",
+                })?;
+        if !allow_guard.contains(node) {
             return Err(GateError::ConnectorError {
                 reason: format!("MQTT topic `{node}` is not in connector allowlist"),
             });
@@ -926,6 +1212,7 @@ mod tests {
         let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
         let mut allow = BTreeSet::new();
         allow.insert("plant/t".to_owned());
+        let allow = Arc::new(RwLock::new(allow));
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
         let mut worker =
             WorkerState::new(framed, allow, Arc::clone(&cache), Duration::from_secs(10));
@@ -988,6 +1275,7 @@ mod tests {
         let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
         let mut allow = BTreeSet::new();
         allow.insert("plant/t".to_owned());
+        let allow = Arc::new(RwLock::new(allow));
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
         let mut worker =
             WorkerState::new(framed, allow, Arc::clone(&cache), Duration::from_secs(10));
@@ -1080,7 +1368,12 @@ mod tests {
         let (client, _server) = loopback_pair().await;
         let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
-        let mut worker = WorkerState::new(framed, BTreeSet::new(), cache, Duration::from_secs(10));
+        let mut worker = WorkerState::new(
+            framed,
+            Arc::new(RwLock::new(BTreeSet::new())),
+            cache,
+            Duration::from_secs(10),
+        );
 
         let (q1_tx, mut q1_rx) = oneshot::channel();
         let (q2r_tx, mut q2r_rx) = oneshot::channel();
@@ -1143,7 +1436,12 @@ mod tests {
         let (client, mut server) = loopback_pair().await;
         let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
-        let worker = WorkerState::new(framed, BTreeSet::new(), cache, Duration::from_millis(100));
+        let worker = WorkerState::new(
+            framed,
+            Arc::new(RwLock::new(BTreeSet::new())),
+            cache,
+            Duration::from_millis(100),
+        );
         let (tx, rx) = mpsc::channel(4);
         let task = tokio::spawn(worker.run(rx));
 
@@ -1427,6 +1725,7 @@ mod tests {
         let (abort_tx, abort_rx) = oneshot::channel::<()>();
         let (dummy_tx, _dummy_rx) = mpsc::channel(1);
         let dummy = MqttConnector {
+            allowlisted_topics: Arc::new(RwLock::new(BTreeSet::new())),
             config: make_config(endpoint),
             cache: Arc::new(RwLock::new(BTreeMap::new())),
             cmd_tx: dummy_tx,
@@ -1447,7 +1746,13 @@ mod tests {
     #[tokio::test]
     async fn wait_backoff_and_reconnect_loop_handle_recovery_and_shutdown() {
         let (tx, mut rx) = mpsc::channel(4);
-        assert!(super::wait_backoff_or_command(&mut rx, Duration::from_millis(5)).await);
+        let (allow_b, cache_b) = (
+            Arc::new(RwLock::new(BTreeSet::new())),
+            Arc::new(RwLock::new(BTreeMap::new())),
+        );
+        let wait_ok =
+            super::wait_backoff_or_command(&mut rx, Duration::from_millis(5), &allow_b, &cache_b);
+        assert!(wait_ok.await);
 
         let (ack_tx, ack_rx) = oneshot::channel();
         tx.send(WorkerCommand::Publish {
@@ -1460,7 +1765,9 @@ mod tests {
         .await
         .unwrap();
         tx.send(WorkerCommand::Shutdown).await.unwrap();
-        assert!(!super::wait_backoff_or_command(&mut rx, Duration::from_secs(1)).await);
+        let wait_stop =
+            super::wait_backoff_or_command(&mut rx, Duration::from_secs(1), &allow_b, &cache_b);
+        assert!(!wait_stop.await);
         assert!(ack_rx.await.unwrap().is_err());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1500,9 +1807,13 @@ mod tests {
             config: cfg.clone(),
         };
         let cache = Arc::new(RwLock::new(BTreeMap::new()));
-        let mut worker =
-            WorkerState::new(dead_framed, cfg.allowlisted_topics, cache, cfg.keep_alive)
-                .with_reconnect(spec);
+        let mut worker = WorkerState::new(
+            dead_framed,
+            Arc::new(RwLock::new(cfg.allowlisted_topics)),
+            cache,
+            cfg.keep_alive,
+        )
+        .with_reconnect(spec);
         let (_tx2, mut rx2) = mpsc::channel(2);
         let reconnected =
             tokio::time::timeout(Duration::from_secs(3), worker.reconnect_loop(&mut rx2))
@@ -1514,7 +1825,7 @@ mod tests {
         let none_framed = MqttFramed::new(MqttStream::Plain(c_none), MqttProtocolVersion::V311);
         let mut no_rec_worker = WorkerState::new(
             none_framed,
-            BTreeSet::new(),
+            Arc::new(RwLock::new(BTreeSet::new())),
             Arc::new(RwLock::new(BTreeMap::new())),
             Duration::from_secs(5),
         );
@@ -1525,7 +1836,7 @@ mod tests {
         let run_framed = MqttFramed::new(MqttStream::Plain(c_run), MqttProtocolVersion::V311);
         let run_worker = WorkerState::new(
             run_framed,
-            BTreeSet::new(),
+            Arc::new(RwLock::new(BTreeSet::new())),
             Arc::new(RwLock::new(BTreeMap::new())),
             Duration::from_secs(5),
         );
@@ -1542,7 +1853,7 @@ mod tests {
         let framed_err = MqttFramed::new(MqttStream::Plain(c_err), MqttProtocolVersion::V311);
         let mut w_err = WorkerState::new(
             framed_err,
-            BTreeSet::new(),
+            Arc::new(RwLock::new(BTreeSet::new())),
             Arc::new(RwLock::new(BTreeMap::new())),
             Duration::from_secs(5),
         );
@@ -1587,9 +1898,10 @@ mod tests {
             port,
             keep_alive_secs,
         };
+        let allow_stalled = Arc::new(RwLock::new(cfg.allowlisted_topics.clone()));
         let worker = WorkerState::new(
             dead_framed,
-            cfg.allowlisted_topics.clone(),
+            Arc::clone(&allow_stalled),
             Arc::clone(&cache),
             cfg.keep_alive,
         )
@@ -1598,6 +1910,7 @@ mod tests {
         let handle = tokio::spawn(worker.run(cmd_rx));
         let connector = MqttConnector {
             config: cfg,
+            allowlisted_topics: allow_stalled,
             cache,
             cmd_tx,
             task: std::sync::Mutex::new(Some(handle)),
@@ -1607,5 +1920,192 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), connector.shutdown())
             .await
             .expect("MQTT shutdown should interrupt stalled reconnect promptly");
+    }
+
+    #[tokio::test]
+    async fn update_topics_tracks_acks_evicts_cache_and_rejects_unsolicited_unsuback() {
+        let (client, mut server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let initial = BTreeSet::from(["plant/old".to_owned(), "plant/keep".to_owned()]);
+        let allow = Arc::new(RwLock::new(initial));
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        super::cache_payload_if_allowlisted(&allow, &cache, "plant/old".to_owned(), b"1".to_vec())
+            .unwrap();
+        super::cache_payload_if_allowlisted(&allow, &cache, "plant/keep".to_owned(), b"2".to_vec())
+            .unwrap();
+        let mut worker = WorkerState::new(
+            framed,
+            Arc::clone(&allow),
+            Arc::clone(&cache),
+            Duration::from_secs(10),
+        );
+
+        let (tx_upd, mut rx_upd) = oneshot::channel();
+        let next = BTreeSet::from(["plant/keep".to_owned(), "plant/new".to_owned()]);
+        assert!(
+            worker
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: next,
+                    ack: tx_upd,
+                })
+                .await
+        );
+        assert!(cache.read().unwrap().get("plant/old").is_none());
+        assert!(cache.read().unwrap().get("plant/keep").is_some());
+        assert!(!allow.read().unwrap().contains("plant/old"));
+        assert!(allow.read().unwrap().contains("plant/new"));
+
+        let mut sbuf = BytesMut::new();
+        let unsub_pkt = read_v4(&mut server, &mut sbuf).await;
+        let sub_pkt = read_v4(&mut server, &mut sbuf).await;
+        let v4::Packet::Unsubscribe(unsub) = unsub_pkt else {
+            panic!("expected UNSUBSCRIBE, got {unsub_pkt:?}");
+        };
+        let v4::Packet::Subscribe(sub) = sub_pkt else {
+            panic!("expected SUBSCRIBE, got {sub_pkt:?}");
+        };
+        assert_eq!(unsub.topics, vec!["plant/old".to_owned()]);
+        assert_eq!(sub.filters[0].path, "plant/new");
+
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::UnsubAck {
+                    pkid: unsub.pkid,
+                    all_ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        let _pending = rx_upd.try_recv().unwrap_err();
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::SubAck {
+                    pkid: sub.pkid,
+                    all_ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        rx_upd.try_recv().unwrap().unwrap();
+
+        super::cache_payload_if_allowlisted(&allow, &cache, "plant/old".to_owned(), b"9".to_vec())
+            .unwrap();
+        assert!(cache.read().unwrap().get("plant/old").is_none());
+    }
+
+    #[tokio::test]
+    async fn update_topics_reports_broker_rejection_and_disconnects_on_unknown_unsuback() {
+        let (client, mut server) = loopback_pair().await;
+        let framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        let allow = Arc::new(RwLock::new(BTreeSet::from([
+            "plant/keep".to_owned(),
+            "plant/old".to_owned(),
+        ])));
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        super::cache_payload_if_allowlisted(&allow, &cache, "plant/old".to_owned(), b"1".to_vec())
+            .unwrap();
+        let mut worker = WorkerState::new(
+            framed,
+            Arc::clone(&allow),
+            Arc::clone(&cache),
+            Duration::from_secs(10),
+        );
+        let mut sbuf = BytesMut::new();
+
+        let (tx_rej, mut rx_rej) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: BTreeSet::from(["plant/keep".to_owned(), "plant/denied".to_owned()]),
+                    ack: tx_rej,
+                })
+                .await
+        );
+        let unsub_rej = read_v4(&mut server, &mut sbuf).await;
+        let sub_rej = read_v4(&mut server, &mut sbuf).await;
+        let v4::Packet::Unsubscribe(u2) = unsub_rej else {
+            panic!("expected UNSUBSCRIBE, got {unsub_rej:?}");
+        };
+        let v4::Packet::Subscribe(s2) = sub_rej else {
+            panic!("expected SUBSCRIBE, got {sub_rej:?}");
+        };
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::UnsubAck {
+                    pkid: u2.pkid,
+                    all_ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::SubAck {
+                    pkid: s2.pkid,
+                    all_ok: false,
+                    detail: "Failure".to_owned(),
+                }))
+                .await
+        );
+        assert!(matches!(
+            rx_rej.try_recv().unwrap(),
+            Err(GateError::ConnectorError { .. })
+        ));
+        assert!(cache.read().unwrap().get("plant/old").is_none());
+
+        assert!(
+            !worker
+                .handle_packet_result(Ok(InboundPacket::UnsubAck {
+                    pkid: 999,
+                    all_ok: true,
+                    detail: "dup".to_owned(),
+                }))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn update_topics_during_backoff_and_empty_reconnect_skips_subscribe() {
+        let allow = Arc::new(RwLock::new(BTreeSet::from(["plant/old".to_owned()])));
+        let cache = Arc::new(RwLock::new(BTreeMap::new()));
+        super::cache_payload_if_allowlisted(&allow, &cache, "plant/old".to_owned(), b"1".to_vec())
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(WorkerCommand::UpdateTopics {
+            topics: BTreeSet::new(),
+            ack: ack_tx,
+        })
+        .await
+        .unwrap();
+        assert!(
+            super::wait_backoff_or_command(&mut rx, Duration::from_millis(50), &allow, &cache)
+                .await
+        );
+        ack_rx.await.unwrap().unwrap();
+        assert!(allow.read().unwrap().is_empty());
+        assert!(cache.read().unwrap().is_empty());
+
+        let (client, mut server) = loopback_pair().await;
+        let endpoint = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let mut cfg = make_config(endpoint);
+        cfg.allowlisted_topics = BTreeSet::new();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let mut sb = BytesMut::new();
+            let _conn = read_v4(&mut server, &mut sb).await;
+            write_v4(
+                &mut server,
+                &v4::Packet::ConnAck(v4::ConnAck::new(v4::ConnectReturnCode::Success, false)),
+            )
+            .await;
+            drop(done_rx.await);
+        });
+        let mut framed = MqttFramed::new(MqttStream::Plain(client), MqttProtocolVersion::V311);
+        perform_handshake(&mut framed, &cfg, 1, &cache)
+            .await
+            .unwrap();
+        done_tx.send(()).unwrap();
+        srv.await.unwrap();
     }
 }

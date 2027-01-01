@@ -222,6 +222,11 @@ pub(crate) enum InboundPacket {
         all_ok: bool,
         detail: String,
     },
+    UnsubAck {
+        pkid: u16,
+        all_ok: bool,
+        detail: String,
+    },
     Publish {
         topic: String,
         qos: MqttQos,
@@ -381,6 +386,30 @@ impl MqttFramed {
                 let mut subscribe = v5::Subscribe::new_many(filters, None);
                 subscribe.pkid = pkid;
                 self.write_v5(&v5::Packet::Subscribe(subscribe)).await
+            }
+        }
+    }
+
+    pub(crate) async fn send_unsubscribe(
+        &mut self,
+        pkid: u16,
+        topics: &BTreeSet<String>,
+    ) -> Result<(), GateError> {
+        match self.protocol {
+            MqttProtocolVersion::V311 => {
+                let unsubscribe = v4::Unsubscribe {
+                    pkid,
+                    topics: topics.iter().cloned().collect(),
+                };
+                self.write_v4(&v4::Packet::Unsubscribe(unsubscribe)).await
+            }
+            MqttProtocolVersion::V5 => {
+                let unsubscribe = v5::Unsubscribe {
+                    pkid,
+                    filters: topics.iter().cloned().collect(),
+                    properties: None,
+                };
+                self.write_v5(&v5::Packet::Unsubscribe(unsubscribe)).await
             }
         }
     }
@@ -558,7 +587,11 @@ fn map_v4_packet(packet: v4::Packet) -> InboundPacket {
         v4::Packet::Unsubscribe(_) => InboundPacket::Unexpected {
             kind: "UNSUBSCRIBE",
         },
-        v4::Packet::UnsubAck(_) => InboundPacket::Unexpected { kind: "UNSUBACK" },
+        v4::Packet::UnsubAck(ack) => InboundPacket::UnsubAck {
+            pkid: ack.pkid,
+            all_ok: true,
+            detail: "ok".to_owned(),
+        },
         v4::Packet::PingReq => InboundPacket::Unexpected { kind: "PINGREQ" },
     }
 }
@@ -626,7 +659,20 @@ fn map_v5_packet(packet: v5::Packet) -> Result<InboundPacket, GateError> {
         v5::Packet::Unsubscribe(_) => InboundPacket::Unexpected {
             kind: "UNSUBSCRIBE",
         },
-        v5::Packet::UnsubAck(_) => InboundPacket::Unexpected { kind: "UNSUBACK" },
+        v5::Packet::UnsubAck(ack) => {
+            let all_ok = !ack.reasons.is_empty()
+                && ack.reasons.iter().all(|code| {
+                    matches!(
+                        code,
+                        v5::UnsubAckReason::Success | v5::UnsubAckReason::NoSubscriptionExisted
+                    )
+                });
+            InboundPacket::UnsubAck {
+                pkid: ack.pkid,
+                all_ok,
+                detail: format!("{:?}", ack.reasons),
+            }
+        }
         v5::Packet::PingReq(_) => InboundPacket::Unexpected { kind: "PINGREQ" },
     };
     Ok(mapped)
@@ -763,7 +809,11 @@ mod tests {
         ));
         assert!(matches!(
             map_v4_packet(v4::Packet::UnsubAck(v4::UnsubAck::new(7))),
-            InboundPacket::Unexpected { kind: "UNSUBACK" }
+            InboundPacket::UnsubAck {
+                pkid: 7,
+                all_ok: true,
+                ..
+            }
         ));
         assert!(matches!(
             map_v4_packet(v4::Packet::PingReq),
@@ -951,7 +1001,40 @@ mod tests {
                 properties: None,
             }))
             .unwrap(),
-            InboundPacket::Unexpected { kind: "UNSUBACK" }
+            InboundPacket::UnsubAck {
+                pkid: 16,
+                all_ok: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::UnsubAck(v5::UnsubAck {
+                pkid: 17,
+                reasons: vec![
+                    v5::UnsubAckReason::Success,
+                    v5::UnsubAckReason::NoSubscriptionExisted,
+                ],
+                properties: None,
+            }))
+            .unwrap(),
+            InboundPacket::UnsubAck {
+                pkid: 17,
+                all_ok: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_v5_packet(v5::Packet::UnsubAck(v5::UnsubAck {
+                pkid: 18,
+                reasons: vec![v5::UnsubAckReason::NotAuthorized],
+                properties: None,
+            }))
+            .unwrap(),
+            InboundPacket::UnsubAck {
+                pkid: 18,
+                all_ok: false,
+                ..
+            }
         ));
         assert!(matches!(
             map_v5_packet(v5::Packet::PingReq(v5::PingReq)).unwrap(),
@@ -1193,6 +1276,85 @@ mod tests {
             matches!(&err_conn, GateError::ConnectorError { reason } if reason.contains("TCP connect")),
             "unexpected connect error: {err_conn:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn framed_stream_encodes_v4_and_v5_unsubscribe() {
+        use std::collections::BTreeSet;
+        use tokio::io::AsyncReadExt;
+
+        let mut topics = BTreeSet::new();
+        topics.insert("plant/a".to_owned());
+        topics.insert("plant/b".to_owned());
+
+        let listener_v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_v4 = listener_v4.local_addr().unwrap();
+        let accept_v4 = tokio::spawn(async move {
+            let (mut server, _) = listener_v4.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            loop {
+                match v4::Packet::read(&mut sbuf, MAX_PACKET_SIZE) {
+                    Ok(pkt) => {
+                        assert!(matches!(
+                            pkt,
+                            v4::Packet::Unsubscribe(ref u)
+                                if u.pkid == 42 && u.topics == vec!["plant/a", "plant/b"]
+                        ));
+                        break;
+                    }
+                    Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v4 unsubscribe decode error: {err}"),
+                }
+            }
+        });
+        let client_v4 = TcpStream::connect(addr_v4).await.unwrap();
+        let mut framed_v4 =
+            MqttFramed::new(MqttStream::Plain(client_v4), MqttProtocolVersion::V311);
+        framed_v4.send_unsubscribe(42, &topics).await.unwrap();
+        accept_v4.await.unwrap();
+
+        let listener_v5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_v5 = listener_v5.local_addr().unwrap();
+        let accept_v5 = tokio::spawn(async move {
+            let (mut server, _) = listener_v5.accept().await.unwrap();
+            let mut sbuf = bytes::BytesMut::new();
+            loop {
+                match v5::Packet::read(&mut sbuf, Some(super::MAX_PACKET_SIZE_U32)) {
+                    Ok(pkt) => {
+                        assert!(matches!(
+                            pkt,
+                            v5::Packet::Unsubscribe(ref u)
+                                if u.pkid == 43 && u.filters == vec!["plant/a", "plant/b"]
+                        ));
+                        break;
+                    }
+                    Err(rumqttc::v5::mqttbytes::Error::InsufficientBytes(_)) => {
+                        let n = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            server.read_buf(&mut sbuf),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(n > 0);
+                    }
+                    Err(err) => panic!("unexpected v5 unsubscribe decode error: {err}"),
+                }
+            }
+        });
+        let client_v5 = TcpStream::connect(addr_v5).await.unwrap();
+        let mut framed_v5 = MqttFramed::new(MqttStream::Plain(client_v5), MqttProtocolVersion::V5);
+        framed_v5.send_unsubscribe(43, &topics).await.unwrap();
+        accept_v5.await.unwrap();
     }
 
     #[test]
