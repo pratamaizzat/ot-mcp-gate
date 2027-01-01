@@ -1,7 +1,9 @@
 //! Stateful HITL approval coordinator and pure-`std` oneshot channel.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +13,7 @@ use std::time::Duration;
 use crate::domain::circuit_breaker::MonotonicMillis;
 use crate::domain::error::GateError;
 use crate::domain::hitl::{
-    ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest, OperatorId,
+    ApprovalBootId, ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest, OperatorId,
 };
 use crate::domain::isa95::Isa95Path;
 use crate::domain::tag::{TagName, TagValue, ValueBounds};
@@ -132,28 +134,52 @@ pub enum PendingCheckOutcome {
     Expired(Box<HitlRequest>, Option<OneshotSender<Resolution>>),
 }
 
+fn generate_boot_id() -> ApprovalBootId {
+    let hi = RandomState::new().hash_one(0_u8);
+    let lo = RandomState::new().hash_one(1_u8);
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = hi.to_be_bytes();
+    let [b8, b9, b10, b11, b12, b13, b14, b15] = lo.to_be_bytes();
+    ApprovalBootId::from_bytes([
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+    ])
+}
+
 /// Coordinates HITL request storage, monotonic transitions, and waiter wakeups.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HitlCoordinator {
+    boot_id: ApprovalBootId,
     next_id: AtomicU64,
     entries: Mutex<BTreeMap<ApprovalId, HitlEntry>>,
 }
 
+impl Default for HitlCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HitlCoordinator {
-    /// Creates an empty [`HitlCoordinator`].
+    /// Creates an empty [`HitlCoordinator`] with a fresh per-instance [`ApprovalBootId`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_boot_id(generate_boot_id())
+    }
+
+    /// Creates an empty [`HitlCoordinator`] scoped to the provided [`ApprovalBootId`].
+    #[must_use]
+    pub fn with_boot_id(boot_id: ApprovalBootId) -> Self {
         Self {
+            boot_id,
             next_id: AtomicU64::new(1),
             entries: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Reserves the next monotonic [`ApprovalId`].
+    /// Reserves the next monotonic [`ApprovalId`] scoped to this coordinator's boot ID.
     #[must_use]
     pub fn next_approval_id(&self) -> ApprovalId {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        ApprovalId::new(format!("req_{seq}"))
+        ApprovalId::new(format!("req_{}_{seq}", self.boot_id))
     }
 
     /// Stores a new `Pending` request with a pre-allocated [`ApprovalId`] and returns its waiter.
@@ -468,7 +494,7 @@ mod tests {
     use super::{EnqueueParams, ExpireOutcome, HitlCoordinator, PendingCheckOutcome};
     use crate::domain::circuit_breaker::MonotonicMillis;
     use crate::domain::error::GateError;
-    use crate::domain::hitl::{ClientMetadata, OperatorId};
+    use crate::domain::hitl::{ApprovalBootId, ClientMetadata, OperatorId};
     use crate::domain::isa95::Isa95Path;
     use crate::domain::tag::{TagName, TagValue, ValueBounds};
 
@@ -489,11 +515,29 @@ mod tests {
         }
     }
 
+    fn assert_scoped_approval_id<'a>(id: &'a str, expected_seq: &str) -> &'a str {
+        let rest = id
+            .strip_prefix("req_")
+            .expect("approval ID must start with req_");
+        let (boot_hex, seq) = rest
+            .split_once('_')
+            .expect("approval ID must include boot ID and sequence separator");
+        assert_eq!(boot_hex.len(), 32, "boot ID must be 32 hex chars: {id}");
+        assert!(
+            boot_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "boot ID must be lowercase hex: {id}"
+        );
+        assert_eq!(seq, expected_seq);
+        boot_hex
+    }
+
     #[test]
     fn enqueue_status_expire_and_single_use_transitions() {
         let coord = HitlCoordinator::new();
         let id = coord.next_approval_id();
-        assert_eq!(id.as_str(), "req_1");
+        let _ = assert_scoped_approval_id(id.as_str(), "1");
 
         let (req, _rx) = coord.enqueue(id.clone(), params()).unwrap();
         assert_eq!(req.expires_at_mono, MonotonicMillis::new(31_000));
@@ -576,5 +620,42 @@ mod tests {
                 .0,
             PendingCheckOutcome::Expired(_, Some(_))
         ));
+    }
+
+    #[test]
+    fn boot_id_scoping_defaults_and_distinct_instances() {
+        let fixed = ApprovalBootId::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ]);
+        let fixed_coord = HitlCoordinator::with_boot_id(fixed);
+        assert_eq!(
+            fixed_coord.next_approval_id().as_str(),
+            "req_0123456789abcdef1032547698badcfe_1"
+        );
+        assert_eq!(
+            fixed_coord.next_approval_id().as_str(),
+            "req_0123456789abcdef1032547698badcfe_2"
+        );
+
+        let default_coord = HitlCoordinator::default();
+        let default_id = default_coord.next_approval_id();
+        let default_boot = assert_scoped_approval_id(default_id.as_str(), "1");
+        let (hi, lo) = default_boot.split_at(16);
+        assert_ne!(hi, lo);
+
+        let first = HitlCoordinator::new();
+        let second = HitlCoordinator::new();
+        let first_id = first.next_approval_id();
+        let second_id = second.next_approval_id();
+        let boot_a = assert_scoped_approval_id(first_id.as_str(), "1");
+        let boot_b = assert_scoped_approval_id(second_id.as_str(), "1");
+        assert_ne!(boot_a, boot_b);
+        let (a_hi, a_lo) = boot_a.split_at(16);
+        let (b_hi, b_lo) = boot_b.split_at(16);
+        assert_ne!(a_hi, b_hi);
+        assert_ne!(a_lo, b_lo);
+        assert_ne!(a_hi, a_lo);
+        assert_ne!(b_hi, b_lo);
     }
 }

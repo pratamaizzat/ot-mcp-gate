@@ -15,7 +15,7 @@ use crate::domain::circuit_breaker::{
     MonotonicMillis, RateLimiter,
 };
 use crate::domain::error::GateError;
-use crate::domain::hitl::{ApprovalId, HitlRequest, OperatorId};
+use crate::domain::hitl::{ApprovalBootId, ApprovalId, HitlRequest, OperatorId};
 use crate::domain::isa95::{Isa95Path, Isa95Prefix};
 use crate::domain::policy::{
     AssetConnectionPolicy, AssetHealth, AssetSummary, EndpointUri, Policy, PolicyMode, TagSummary,
@@ -38,6 +38,8 @@ use crate::ports::policy_store::PolicyStore;
 pub struct GateConfig {
     /// Time-to-live duration for pending HITL write approvals.
     pub hitl_timeout: Duration,
+    /// Optional explicit boot ID scoping generated HITL approval identifiers.
+    pub approval_boot_id: Option<ApprovalBootId>,
 }
 
 impl GateConfig {
@@ -52,7 +54,17 @@ impl GateConfig {
                 reason: "hitl_timeout must be non-zero".to_owned(),
             });
         }
-        Ok(Self { hitl_timeout })
+        Ok(Self {
+            hitl_timeout,
+            approval_boot_id: None,
+        })
+    }
+
+    /// Configures an explicit [`ApprovalBootId`] for generated HITL approval identifiers.
+    #[must_use]
+    pub const fn with_approval_boot_id(mut self, boot_id: ApprovalBootId) -> Self {
+        self.approval_boot_id = Some(boot_id);
+        self
     }
 }
 
@@ -136,6 +148,9 @@ impl GateService {
                 },
             );
         }
+        let hitl = config
+            .approval_boot_id
+            .map_or_else(HitlCoordinator::new, HitlCoordinator::with_boot_id);
         Ok(Self {
             connector: deps.connector,
             policy_store: deps.policy_store,
@@ -146,7 +161,7 @@ impl GateService {
             policy: RwLock::new(initial_policy),
             runtimes: Mutex::new(runtimes),
             coalescer: ReadCoalescer::new(),
-            hitl: HitlCoordinator::new(),
+            hitl,
         })
     }
 

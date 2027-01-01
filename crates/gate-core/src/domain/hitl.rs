@@ -7,6 +7,24 @@ use super::error::GateError;
 use super::isa95::Isa95Path;
 use super::tag::{TagName, TagValue, ValueBounds};
 
+/// Fixed 128-bit per-process or per-instance identifier scoping generated [`ApprovalId`] values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApprovalBootId(u128);
+
+impl ApprovalBootId {
+    /// Constructs an [`ApprovalBootId`] from 16 raw bytes in big-endian order.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_be_bytes(bytes))
+    }
+}
+
+impl fmt::Display for ApprovalBootId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
 /// Unique identifier for a HITL write approval request.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ApprovalId(String);
@@ -374,7 +392,10 @@ impl HitlRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest, OperatorId};
+    use super::{
+        ApprovalBootId, ApprovalId, ClientMetadata, HitlRequest, HitlState, NewHitlRequest,
+        OperatorId,
+    };
     use crate::domain::circuit_breaker::MonotonicMillis;
     use crate::domain::error::GateError;
     use crate::domain::isa95::Isa95Path;
@@ -503,5 +524,19 @@ mod tests {
             failed_pre.approve(op, None, MonotonicMillis::new(2_001), 2_001),
             Err(GateError::ApprovalInvalidState { .. })
         ));
+    }
+
+    #[test]
+    fn approval_boot_id_formats_fixed_width_lowercase_hex() {
+        let zero = ApprovalBootId::from_bytes([0_u8; 16]);
+        assert_eq!(zero.to_string(), "00000000000000000000000000000000");
+
+        let leading = ApprovalBootId::from_bytes([
+            0x00, 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6,
+            0xd7, 0xef,
+        ]);
+        assert_eq!(leading.to_string(), "000a1b2c3d4e5f60718293a4b5c6d7ef");
+        assert_eq!(leading.to_string().len(), 32);
+        assert_ne!(zero, leading);
     }
 }
