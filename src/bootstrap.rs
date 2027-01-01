@@ -31,7 +31,7 @@ use self::adapters::{
     YamlCodecAdapter,
 };
 use self::audit_query::JsonlAuditQueryAdapter;
-use self::connector::CompositeOtConnector;
+use self::connector::{CompositeOtConnector, MQTT_INSTANCE_ID_BYTES};
 use crate::config::{PolicySource, RuntimeConfig, demo_policy};
 use crate::connections::ConnectionsConfig;
 
@@ -66,16 +66,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
 
     let (initial_policy, base_policy_store, demo_sim) =
         load_policy_and_sim(&config.policy_source).await?;
-    let connections = match &config.connections_path {
-        Some(path) => Arc::new(ConnectionsConfig::load_file(
-            path,
-            config.certs_dir.as_deref(),
-        )?),
-        None => Arc::new(ConnectionsConfig::default()),
-    };
-    connections
-        .validate_against_policy(&initial_policy)
-        .map_err(|err| format!("policy failed connection validation: {err}"))?;
+    let connections = load_and_validate_connections(&config, &initial_policy)?;
     let raw_audit = JsonlAuditLog::open(&config.audit_log_path).map_err(|err| {
         format!(
             "audit log startup check failed for `{}`: {err}",
@@ -83,6 +74,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         )
     })?;
 
+    let mqtt_instance_id = generate_mqtt_instance_id()?;
     let (ui_listener, ui_addr, mcp_listener) =
         bind_all_listeners(&config.ui_config, &config.mcp_http_config, config.stdio).await?;
     config.ui_config.bind_addr = ui_addr;
@@ -97,6 +89,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         sim_for_connector,
         &initial_policy,
         Arc::clone(&connections),
+        mqtt_instance_id,
     ));
     let event_hub = Arc::new(WebUiEventHub::default());
     let policy_store: Arc<dyn PolicyStore> = Arc::new(SyncingPolicyStore::new(
@@ -161,6 +154,23 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
     })
 }
 
+fn load_and_validate_connections(
+    config: &RuntimeConfig,
+    policy: &Policy,
+) -> Result<Arc<ConnectionsConfig>, String> {
+    let connections = match &config.connections_path {
+        Some(path) => Arc::new(ConnectionsConfig::load_file(
+            path,
+            config.certs_dir.as_deref(),
+        )?),
+        None => Arc::new(ConnectionsConfig::default()),
+    };
+    connections
+        .validate_against_policy(policy)
+        .map_err(|err| format!("policy failed connection validation: {err}"))?;
+    Ok(connections)
+}
+
 fn build_gate_config(hitl_timeout: Duration) -> Result<GateConfig, String> {
     let approval_boot_id = generate_approval_boot_id()?;
     Ok(GateConfig::new(hitl_timeout)
@@ -173,6 +183,20 @@ fn generate_approval_boot_id() -> Result<ApprovalBootId, String> {
     getrandom::fill(&mut bytes)
         .map_err(|err| format!("failed to generate HITL approval boot ID: {err}"))?;
     Ok(ApprovalBootId::from_bytes(bytes))
+}
+
+fn generate_mqtt_instance_id() -> Result<[u8; MQTT_INSTANCE_ID_BYTES], String> {
+    generate_mqtt_instance_id_with(getrandom::fill)
+}
+
+fn generate_mqtt_instance_id_with<F, E>(fill: F) -> Result<[u8; MQTT_INSTANCE_ID_BYTES], String>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    let mut bytes = [0_u8; MQTT_INSTANCE_ID_BYTES];
+    fill(&mut bytes).map_err(|err| format!("failed to generate MQTT client instance ID: {err}"))?;
+    Ok(bytes)
 }
 
 /// Runs the composition root end-to-end until `shutdown` resolves or stdio hits EOF.
@@ -742,5 +766,17 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.to_string().len(), 32);
         assert_eq!(second.to_string().len(), 32);
+    }
+
+    #[test]
+    fn generate_mqtt_instance_id_returns_distinct_values_and_fails_closed_on_rng_error() {
+        let first = super::generate_mqtt_instance_id().unwrap();
+        let second = super::generate_mqtt_instance_id().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), super::MQTT_INSTANCE_ID_BYTES);
+
+        let err = super::generate_mqtt_instance_id_with(|_buf| Err("rng unavailable")).unwrap_err();
+        assert!(err.contains("MQTT client instance ID"));
+        assert!(err.contains("rng unavailable"));
     }
 }

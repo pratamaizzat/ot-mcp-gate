@@ -19,9 +19,13 @@ use ot_mcp_gate_outbound::mqtt::{
 };
 use ot_mcp_gate_outbound::opcua::{OpcuaConnector, parse_opcua_endpoint};
 use ot_mcp_gate_outbound::sim::SimConnector;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::connections::{ConnectionsConfig, ProtocolProfile};
+
+/// Byte length of the per-process CSPRNG MQTT instance ID (40 bits, 10 hex chars).
+pub(crate) const MQTT_INSTANCE_ID_BYTES: usize = 5;
 
 const DEFAULT_MQTT_KEEP_ALIVE: Duration = Duration::from_secs(30);
 const DEFAULT_MQTT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,22 +39,26 @@ type MqttClientKey = (EndpointUri, Option<ConnectionProfileName>);
 pub(crate) struct CompositeOtConnector {
     sim: Arc<SimConnector>,
     connections: Arc<ConnectionsConfig>,
+    mqtt_instance_id: [u8; MQTT_INSTANCE_ID_BYTES],
     mqtt_clients: Mutex<BTreeMap<MqttClientKey, Arc<MqttConnector>>>,
     opcua_clients: Mutex<BTreeMap<Option<ConnectionProfileName>, Arc<OpcuaConnector>>>,
     policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
 }
 
 impl CompositeOtConnector {
-    /// Creates a new [`CompositeOtConnector`] seeded with allowlisted MQTT topics.
+    /// Creates a new [`CompositeOtConnector`] seeded with allowlisted MQTT topics
+    /// and a per-process CSPRNG MQTT instance ID.
     #[must_use]
     pub(crate) fn new(
         sim: Arc<SimConnector>,
         initial_policy: &Policy,
         connections: Arc<ConnectionsConfig>,
+        mqtt_instance_id: [u8; MQTT_INSTANCE_ID_BYTES],
     ) -> Self {
         Self {
             sim,
             connections,
+            mqtt_instance_id,
             mqtt_clients: Mutex::new(BTreeMap::new()),
             opcua_clients: Mutex::new(BTreeMap::new()),
             policy_topics: Arc::new(RwLock::new(extract_mqtt_topics(initial_policy))),
@@ -220,7 +228,13 @@ impl CompositeOtConnector {
                 reason: format!("no allowlisted MQTT topics configured for `{endpoint}`"),
             });
         }
-        let config = build_mqtt_config(endpoint, allowlisted_topics, profile)?;
+        let config = build_mqtt_config(
+            endpoint,
+            allowlisted_topics,
+            profile_name,
+            profile,
+            self.mqtt_instance_id,
+        )?;
         let connector = Arc::new(MqttConnector::connect(config).await?);
         drop(guard.insert(key, Arc::clone(&connector)));
         Ok(connector)
@@ -258,12 +272,15 @@ fn build_opcua_connector(
 fn build_mqtt_config(
     endpoint: &EndpointUri,
     allowlisted_topics: BTreeSet<String>,
+    profile_name: Option<&ConnectionProfileName>,
     profile: Option<&crate::connections::ConnectionProfile>,
+    mqtt_instance_id: [u8; MQTT_INSTANCE_ID_BYTES],
 ) -> Result<MqttConnectorConfig, GateError> {
+    let default_client_id = || default_mqtt_client_id(mqtt_instance_id, endpoint, profile_name);
     let Some(prof) = profile else {
         return Ok(MqttConnectorConfig {
             endpoint: endpoint.clone(),
-            client_id: format!("ot-mcp-gate-{}", endpoint.scheme().as_str()),
+            client_id: default_client_id(),
             protocol_version: MqttProtocolVersion::V311,
             allowlisted_topics,
             publish_qos: MqttQos::AtLeastOnce,
@@ -286,10 +303,7 @@ fn build_mqtt_config(
     };
     Ok(MqttConnectorConfig {
         endpoint: endpoint.clone(),
-        client_id: cfg
-            .client_id
-            .clone()
-            .unwrap_or_else(|| format!("ot-mcp-gate-{}", endpoint.scheme().as_str())),
+        client_id: cfg.client_id.clone().unwrap_or_else(default_client_id),
         protocol_version: cfg.protocol_version,
         allowlisted_topics,
         publish_qos: MqttQos::AtLeastOnce,
@@ -304,6 +318,45 @@ fn build_mqtt_config(
         tls_min_version: cfg.min_tls_version.to_mqtt_min_version(),
         auth: cfg.auth.to_connector_auth(),
     })
+}
+
+fn default_mqtt_client_id(
+    instance_id: [u8; MQTT_INSTANCE_ID_BYTES],
+    endpoint: &EndpointUri,
+    profile_name: Option<&ConnectionProfileName>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(endpoint.as_str().as_bytes());
+    hasher.update([0_u8]);
+    match profile_name {
+        Some(name) => {
+            hasher.update([1_u8]);
+            hasher.update(name.as_str().as_bytes());
+        }
+        None => {
+            hasher.update([0_u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let target_hash = digest.get(..4).unwrap_or(digest.as_slice());
+    format!(
+        "otmg{}{}",
+        encode_lower_hex(&instance_id),
+        encode_lower_hex(target_hash)
+    )
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        if let Some(high) = char::from_digit(u32::from(byte >> 4), 16) {
+            out.push(high);
+        }
+        if let Some(low) = char::from_digit(u32::from(byte & 0x0f), 16) {
+            out.push(low);
+        }
+    }
+    out
 }
 
 fn resolve_host_port(endpoint: &EndpointUri) -> Result<(String, u16), GateError> {
@@ -452,7 +505,12 @@ mod tests {
     async fn routes_sim_read_and_write_and_fails_closed_on_missing_mqtt_topics() {
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
         let policy = demo_policy().unwrap();
-        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
+        let composite = CompositeOtConnector::new(
+            sim,
+            &policy,
+            loopback_connections(),
+            [0x01, 0x23, 0x45, 0x67, 0x89],
+        );
 
         let sim_ep = EndpointUri::parse("sim://reactor-1").unwrap();
         let pv = composite
@@ -567,7 +625,12 @@ mod tests {
         .unwrap();
         let policy = Policy::from_assets(PolicyMode::HitlWrites, None, vec![mqtt_asset]).unwrap();
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
-        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
+        let composite = CompositeOtConnector::new(
+            sim,
+            &policy,
+            loopback_connections(),
+            [0x01, 0x23, 0x45, 0x67, 0x89],
+        );
         let topics_handle = composite.policy_topics();
         let mqtt_ep = EndpointUri::parse("mqtt://127.0.0.1:1").unwrap();
         assert!(topics_handle.read().unwrap().contains_key(&mqtt_ep));
@@ -671,7 +734,12 @@ mod tests {
         .unwrap();
         let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
         let sim = Arc::new(SimConnector::new());
-        let composite = CompositeOtConnector::new(sim, &policy, loopback_connections());
+        let composite = CompositeOtConnector::new(
+            sim,
+            &policy,
+            loopback_connections(),
+            [0x01, 0x23, 0x45, 0x67, 0x89],
+        );
         let target = AssetTarget {
             asset_path: &path,
             endpoint: &mqtt_ep,
@@ -739,7 +807,8 @@ profiles:
         .unwrap();
         let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
         let sim = Arc::new(SimConnector::new());
-        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+        let composite =
+            CompositeOtConnector::new(sim, &policy, cfg, [0x01, 0x23, 0x45, 0x67, 0x89]);
         let target = AssetTarget {
             asset_path: &path,
             endpoint: &mqtt_ep,
@@ -797,7 +866,8 @@ profiles:
         );
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
         let policy = demo_policy().unwrap();
-        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+        let composite =
+            CompositeOtConnector::new(sim, &policy, cfg, [0x01, 0x23, 0x45, 0x67, 0x89]);
 
         let path = Isa95Path::parse("acme/site-1").unwrap();
         let sim_ep = EndpointUri::parse("sim://reactor-1").unwrap();
@@ -890,7 +960,8 @@ profiles:
         );
         let sim = Arc::new(SimConnector::demo_plant().unwrap());
         let policy = demo_policy().unwrap();
-        let composite = CompositeOtConnector::new(sim, &policy, cfg);
+        let composite =
+            CompositeOtConnector::new(sim, &policy, cfg, [0x01, 0x23, 0x45, 0x67, 0x89]);
 
         let opc_ep = EndpointUri::parse("opc.tcp://127.0.0.1:4840").unwrap();
         let opc_prof_ref = composite
@@ -923,5 +994,111 @@ profiles:
         assert!(mb_built.config().tls.is_some());
         drop(super::build_modbus_connector(Some(opc_prof_ref)).unwrap_err());
         drop(super::build_opcua_connector(Some(mb_prof_ref)).unwrap_err());
+    }
+
+    #[test]
+    fn build_mqtt_config_assigns_unique_default_client_ids_and_preserves_explicit() {
+        use std::collections::BTreeSet;
+
+        let conn_yaml = r#"
+egress:
+  allow_loopback: true
+profiles:
+  mq-a:
+    protocol: mqtt
+    allow_insecure_plaintext: true
+    allowed_endpoints: ["mqtt://127.0.0.1:1883"]
+  mq-b:
+    protocol: mqtt
+    allow_insecure_plaintext: true
+    allowed_endpoints: ["mqtt://127.0.0.1:1883"]
+  mq-explicit:
+    protocol: mqtt
+    allow_insecure_plaintext: true
+    allowed_endpoints: ["mqtt://127.0.0.1:1883"]
+    client_id: "custom-mq"
+"#;
+        let cfg = ConnectionsConfig::parse_for_test(conn_yaml, None, BTreeMap::new()).unwrap();
+        let ep1 = EndpointUri::parse("mqtt://127.0.0.1:1883").unwrap();
+        let ep2 = EndpointUri::parse("mqtt://127.0.0.1:1884").unwrap();
+        let topics = BTreeSet::from(["plant/temp".to_owned()]);
+
+        let alpha_name = ConnectionProfileName::parse("mq-a").unwrap();
+        let beta_name = ConnectionProfileName::parse("mq-b").unwrap();
+        let explicit_name = ConnectionProfileName::parse("mq-explicit").unwrap();
+        let alpha_prof = cfg.resolve_profile(&alpha_name, &ep1).unwrap();
+        let beta_prof = cfg.resolve_profile(&beta_name, &ep1).unwrap();
+        let explicit_prof = cfg.resolve_profile(&explicit_name, &ep1).unwrap();
+
+        let instance_a = [0x01, 0x23, 0x45, 0x67, 0x89];
+        let instance_b = [0xab, 0xcd, 0xef, 0x01, 0x23];
+
+        let id_no_prof_ep1 = super::build_mqtt_config(&ep1, topics.clone(), None, None, instance_a)
+            .unwrap()
+            .client_id;
+        let id_no_prof_ep1_repeat =
+            super::build_mqtt_config(&ep1, topics.clone(), None, None, instance_a)
+                .unwrap()
+                .client_id;
+        let id_no_prof_ep1_other_proc =
+            super::build_mqtt_config(&ep1, topics.clone(), None, None, instance_b)
+                .unwrap()
+                .client_id;
+        let id_no_prof_ep2 = super::build_mqtt_config(&ep2, topics.clone(), None, None, instance_a)
+            .unwrap()
+            .client_id;
+        let id_prof_alpha = super::build_mqtt_config(
+            &ep1,
+            topics.clone(),
+            Some(&alpha_name),
+            Some(alpha_prof),
+            instance_a,
+        )
+        .unwrap()
+        .client_id;
+        let id_prof_beta = super::build_mqtt_config(
+            &ep1,
+            topics.clone(),
+            Some(&beta_name),
+            Some(beta_prof),
+            instance_a,
+        )
+        .unwrap()
+        .client_id;
+        let id_explicit = super::build_mqtt_config(
+            &ep1,
+            topics,
+            Some(&explicit_name),
+            Some(explicit_prof),
+            instance_a,
+        )
+        .unwrap()
+        .client_id;
+
+        assert_eq!(id_no_prof_ep1, id_no_prof_ep1_repeat);
+        assert_ne!(id_no_prof_ep1, id_no_prof_ep1_other_proc);
+        assert_ne!(id_no_prof_ep1, id_no_prof_ep2);
+        assert_ne!(id_prof_alpha, id_prof_beta);
+        assert_ne!(id_no_prof_ep1, id_prof_alpha);
+        assert_eq!(id_explicit, "custom-mq");
+        for id in [
+            id_no_prof_ep1,
+            id_no_prof_ep1_other_proc,
+            id_no_prof_ep2,
+            id_prof_alpha,
+            id_prof_beta,
+        ] {
+            assert_eq!(id.len(), 22);
+            assert!(id.len() <= ot_mcp_gate_outbound::mqtt::DEFAULT_MQTT_CLIENT_ID_MAX_BYTES);
+            let hex = id
+                .strip_prefix("otmg")
+                .expect("default id must start with otmg");
+            assert_eq!(hex.len(), 18);
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "expected lowercase hex suffix, got `{id}`"
+            );
+        }
     }
 }
