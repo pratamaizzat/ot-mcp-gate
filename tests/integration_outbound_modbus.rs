@@ -776,4 +776,83 @@ mod tests {
 
         server.stop().await;
     }
+
+    #[tokio::test]
+    async fn modbus_reserved_unit_ids_reject_without_tcp_connect_and_allow_opt_in() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_counter = Arc::clone(&accepted);
+        let (tx, mut rx) = oneshot::channel::<()>();
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        if res.is_ok() {
+                            let _prev = accepted_counter.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = &mut rx => break,
+                }
+            }
+        });
+
+        let default_conn = ModbusConnector::default();
+        for unit_id in [248_u8, 255_u8] {
+            let ep = EndpointUri::parse(&format!("modbus://{addr}/{unit_id}")).unwrap();
+            let read_err = default_conn
+                .read(&ep, "holding:0:u16", DataType::Int64)
+                .await
+                .unwrap_err();
+            assert!(
+                read_err.to_string().contains("reserved unit ID")
+                    && read_err.to_string().contains("allow_reserved_unit_ids"),
+                "unexpected read error for unit {unit_id}: {read_err}"
+            );
+            let write_err = default_conn
+                .write(&ep, "holding:0:u16", &TagValue::Int64(1))
+                .await
+                .unwrap_err();
+            assert!(
+                write_err.to_string().contains("reserved unit ID")
+                    && write_err.to_string().contains("allow_reserved_unit_ids"),
+                "unexpected write error for unit {unit_id}: {write_err}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _stopped = tx.send(());
+        accept_task.await.unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "reserved unit IDs must be rejected before any TCP connection is attempted"
+        );
+
+        let server = spawn_mock_server().await;
+        let opt_in_conn = ModbusConnector::new(ModbusConfig {
+            request_timeout: Duration::from_secs(2),
+            allow_broadcast_unit_id: false,
+            allow_reserved_unit_ids: true,
+            tls: None,
+        });
+        for unit_id in [248_u8, 255_u8] {
+            let ep = EndpointUri::parse(&format!("modbus://{}/{unit_id}", server.addr)).unwrap();
+            let srv_err = opt_in_conn
+                .read(&ep, "holding:0:u16", DataType::Int64)
+                .await
+                .unwrap_err();
+            assert!(
+                srv_err.to_string().contains("server returned exception"),
+                "expected mock server exception for opted-in unit {unit_id}, got: {srv_err}"
+            );
+        }
+        server.stop().await;
+    }
 }
