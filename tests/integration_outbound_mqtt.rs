@@ -1490,4 +1490,435 @@ mod tests {
             );
         }
     }
+
+    struct RefreshBrokerHandle {
+        addr: std::net::SocketAddr,
+        subscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        unsubscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        pub_seen: std::sync::Arc<tokio::sync::Notify>,
+        release_acks: std::sync::Arc<tokio::sync::Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RefreshBrokerHandle {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_refresh_broker(
+        protocol: MqttProtocolVersion,
+        hold_publish_acks: bool,
+    ) -> RefreshBrokerHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let subscribed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unsubscribed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pub_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_acks = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sub_c = std::sync::Arc::clone(&subscribed);
+        let unsub_c = std::sync::Arc::clone(&unsubscribed);
+        let seen_c = std::sync::Arc::clone(&pub_seen);
+        let rel_c = std::sync::Arc::clone(&release_acks);
+
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            match protocol {
+                MqttProtocolVersion::V311 => {
+                    run_refresh_v4(stream, sub_c, unsub_c, hold_publish_acks, seen_c, rel_c).await;
+                }
+                MqttProtocolVersion::V5 => {
+                    run_refresh_v5(stream, sub_c, unsub_c, hold_publish_acks, seen_c, rel_c).await;
+                }
+            }
+        });
+
+        RefreshBrokerHandle {
+            addr,
+            subscribed,
+            unsubscribed,
+            pub_seen,
+            release_acks,
+            task,
+        }
+    }
+
+    async fn run_refresh_v4(
+        mut stream: tokio::net::TcpStream,
+        subscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        unsubscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        hold_publish_acks: bool,
+        pub_seen: std::sync::Arc<tokio::sync::Notify>,
+        release_acks: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        use bytes::BytesMut;
+        use rumqttc::mqttbytes::{QoS as V4QoS, v4};
+
+        let (mut read_buf, mut write_buf) = (BytesMut::with_capacity(4096), BytesMut::new());
+        while let Some(pkt) = super::read_v4_packet(&mut stream, &mut read_buf).await {
+            match pkt {
+                v4::Packet::Connect(_) => {
+                    let ack = v4::Packet::ConnAck(v4::ConnAck::new(
+                        v4::ConnectReturnCode::Success,
+                        false,
+                    ));
+                    super::write_v4_packet(&mut stream, &mut write_buf, &ack).await;
+                }
+                v4::Packet::Subscribe(sub) => {
+                    let mut codes = Vec::new();
+                    let mut has_b = false;
+                    let mut has_a = false;
+                    for filter in &sub.filters {
+                        has_a |= filter.path == "plant/a";
+                        has_b |= filter.path == "plant/b";
+                        subscribed.lock().unwrap().push(filter.path.clone());
+                        codes.push(v4::SubscribeReasonCode::Success(filter.qos));
+                    }
+                    let ack = v4::Packet::SubAck(v4::SubAck::new(sub.pkid, codes));
+                    super::write_v4_packet(&mut stream, &mut write_buf, &ack).await;
+                    let mut msgs = Vec::new();
+                    if has_a {
+                        msgs.push(InitialMessage {
+                            topic: "plant/a".to_owned(),
+                            payload: b"10.0".to_vec(),
+                            qos: 0,
+                            retain: false,
+                        });
+                    }
+                    if has_b {
+                        msgs.push(InitialMessage {
+                            topic: "plant/a".to_owned(),
+                            payload: b"99.0".to_vec(),
+                            qos: 0,
+                            retain: false,
+                        });
+                        msgs.push(InitialMessage {
+                            topic: "plant/b".to_owned(),
+                            payload: b"42.5".to_vec(),
+                            qos: 1,
+                            retain: false,
+                        });
+                    }
+                    super::send_v4_initial(&mut stream, &mut write_buf, &msgs).await;
+                }
+                v4::Packet::Unsubscribe(unsub) => {
+                    unsubscribed.lock().unwrap().extend(unsub.topics);
+                    let ack = v4::Packet::UnsubAck(v4::UnsubAck::new(unsub.pkid));
+                    super::write_v4_packet(&mut stream, &mut write_buf, &ack).await;
+                }
+                v4::Packet::Publish(p) => {
+                    if hold_publish_acks {
+                        pub_seen.notify_waiters();
+                        if !matches!(p.qos, V4QoS::AtMostOnce) {
+                            let mut pending = vec![(p.pkid, p.qos)];
+                            handle_held_v4(
+                                &mut stream,
+                                &mut read_buf,
+                                &mut write_buf,
+                                &subscribed,
+                                &unsubscribed,
+                                &release_acks,
+                                &mut pending,
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+                v4::Packet::Disconnect => break,
+                v4::Packet::PubRel(rel) => {
+                    let comp = v4::Packet::PubComp(v4::PubComp::new(rel.pkid));
+                    super::write_v4_packet(&mut stream, &mut write_buf, &comp).await;
+                }
+                v4::Packet::ConnAck(_)
+                | v4::Packet::SubAck(_)
+                | v4::Packet::UnsubAck(_)
+                | v4::Packet::PubAck(_)
+                | v4::Packet::PubRec(_)
+                | v4::Packet::PubComp(_)
+                | v4::Packet::PingReq
+                | v4::Packet::PingResp => {}
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test broker loop helper keeps held-ack test state explicit"
+    )]
+    async fn handle_held_v4(
+        stream: &mut tokio::net::TcpStream,
+        read_buf: &mut bytes::BytesMut,
+        write_buf: &mut bytes::BytesMut,
+        subscribed: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        unsubscribed: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        release_acks: &std::sync::Arc<tokio::sync::Notify>,
+        pending: &mut Vec<(u16, rumqttc::mqttbytes::QoS)>,
+    ) {
+        use rumqttc::mqttbytes::{QoS as V4QoS, v4};
+
+        loop {
+            tokio::select! {
+                () = release_acks.notified() => {
+                    for (pkid, qos) in pending.drain(..) {
+                        match qos {
+                            V4QoS::AtMostOnce => {}
+                            V4QoS::AtLeastOnce => {
+                                let ack = v4::Packet::PubAck(v4::PubAck::new(pkid));
+                                super::write_v4_packet(stream, write_buf, &ack).await;
+                            }
+                            V4QoS::ExactlyOnce => {
+                                let rec = v4::Packet::PubRec(v4::PubRec::new(pkid));
+                                super::write_v4_packet(stream, write_buf, &rec).await;
+                            }
+                        }
+                    }
+                }
+                pkt_opt = super::read_v4_packet(stream, read_buf) => {
+                    let Some(pkt) = pkt_opt else { break };
+                    match pkt {
+                        v4::Packet::Subscribe(sub) => {
+                            let codes = sub.filters.iter().map(|f| {
+                                subscribed.lock().unwrap().push(f.path.clone());
+                                v4::SubscribeReasonCode::Success(f.qos)
+                            }).collect();
+                            let ack = v4::Packet::SubAck(v4::SubAck::new(sub.pkid, codes));
+                            super::write_v4_packet(stream, write_buf, &ack).await;
+                        }
+                        v4::Packet::Unsubscribe(unsub) => {
+                            unsubscribed.lock().unwrap().extend(unsub.topics);
+                            let ack = v4::Packet::UnsubAck(v4::UnsubAck::new(unsub.pkid));
+                            super::write_v4_packet(stream, write_buf, &ack).await;
+                        }
+                        v4::Packet::PubRel(rel) => {
+                            let comp = v4::Packet::PubComp(v4::PubComp::new(rel.pkid));
+                            super::write_v4_packet(stream, write_buf, &comp).await;
+                        }
+                        v4::Packet::Disconnect => break,
+                        v4::Packet::Connect(_)
+                        | v4::Packet::ConnAck(_)
+                        | v4::Packet::Publish(_)
+                        | v4::Packet::PubAck(_)
+                        | v4::Packet::PubRec(_)
+                        | v4::Packet::PubComp(_)
+                        | v4::Packet::SubAck(_)
+                        | v4::Packet::UnsubAck(_)
+                        | v4::Packet::PingReq
+                        | v4::Packet::PingResp => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_refresh_v5(
+        mut stream: tokio::net::TcpStream,
+        subscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        unsubscribed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        _hold_publish_acks: bool,
+        _pub_seen: std::sync::Arc<tokio::sync::Notify>,
+        _release_acks: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        use bytes::BytesMut;
+        use rumqttc::v5::mqttbytes::v5;
+
+        let (mut read_buf, mut write_buf) = (BytesMut::with_capacity(4096), BytesMut::new());
+        while let Some(pkt) = super::read_v5_packet(&mut stream, &mut read_buf).await {
+            match pkt {
+                v5::Packet::Connect(_, _, _) => {
+                    let ack = v5::Packet::ConnAck(v5::ConnAck {
+                        session_present: false,
+                        code: v5::ConnectReturnCode::Success,
+                        properties: None,
+                    });
+                    super::write_v5_packet(&mut stream, &mut write_buf, &ack).await;
+                }
+                v5::Packet::Subscribe(sub) => {
+                    let mut codes = Vec::new();
+                    let mut has_b = false;
+                    let mut has_a = false;
+                    for filter in &sub.filters {
+                        has_a |= filter.path == "plant/a";
+                        has_b |= filter.path == "plant/b";
+                        subscribed.lock().unwrap().push(filter.path.clone());
+                        codes.push(v5::SubscribeReasonCode::Success(filter.qos));
+                    }
+                    let ack = v5::Packet::SubAck(v5::SubAck {
+                        pkid: sub.pkid,
+                        return_codes: codes,
+                        properties: None,
+                    });
+                    super::write_v5_packet(&mut stream, &mut write_buf, &ack).await;
+                    let mut msgs = Vec::new();
+                    if has_a {
+                        msgs.push(InitialMessage {
+                            topic: "plant/a".to_owned(),
+                            payload: b"10.0".to_vec(),
+                            qos: 0,
+                            retain: false,
+                        });
+                    }
+                    if has_b {
+                        msgs.push(InitialMessage {
+                            topic: "plant/a".to_owned(),
+                            payload: b"99.0".to_vec(),
+                            qos: 0,
+                            retain: false,
+                        });
+                        msgs.push(InitialMessage {
+                            topic: "plant/b".to_owned(),
+                            payload: b"42.5".to_vec(),
+                            qos: 1,
+                            retain: false,
+                        });
+                    }
+                    super::send_v5_initial(&mut stream, &mut write_buf, &msgs).await;
+                }
+                v5::Packet::Unsubscribe(unsub) => {
+                    let reasons = vec![v5::UnsubAckReason::Success; unsub.filters.len()];
+                    unsubscribed.lock().unwrap().extend(unsub.filters);
+                    let ack = v5::Packet::UnsubAck(v5::UnsubAck {
+                        pkid: unsub.pkid,
+                        reasons,
+                        properties: None,
+                    });
+                    super::write_v5_packet(&mut stream, &mut write_buf, &ack).await;
+                }
+                v5::Packet::Disconnect(_) => break,
+                v5::Packet::Auth(_)
+                | v5::Packet::ConnAck(_)
+                | v5::Packet::Publish(_)
+                | v5::Packet::PubAck(_)
+                | v5::Packet::PingReq(_)
+                | v5::Packet::PingResp(_)
+                | v5::Packet::SubAck(_)
+                | v5::Packet::PubRec(_)
+                | v5::Packet::PubRel(_)
+                | v5::Packet::PubComp(_)
+                | v5::Packet::UnsubAck(_) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v311_and_v5_update_topics_adds_subscribes_and_evicts_removed_topics() {
+        use std::collections::BTreeSet;
+
+        for protocol in [MqttProtocolVersion::V311, MqttProtocolVersion::V5] {
+            let broker = spawn_refresh_broker(protocol, false).await;
+            let endpoint = EndpointUri::parse(&format!("mqtt://{}", broker.addr)).unwrap();
+            let config = base_config(endpoint.clone(), protocol, &["plant/a", "plant/sp"]);
+            let connector = MqttConnector::connect(config).await.unwrap();
+            wait_for_cached(&connector, "plant/a").await;
+            assert_eq!(
+                connector
+                    .read(&endpoint, "plant/a", DataType::Float64)
+                    .await
+                    .unwrap(),
+                TagValue::float64(10.0).unwrap()
+            );
+            let err_before = connector
+                .read(&endpoint, "plant/b", DataType::Float64)
+                .await
+                .unwrap_err();
+            assert!(err_before.to_string().contains("allowlist"));
+
+            connector
+                .update_topics(BTreeSet::from([
+                    "plant/b".to_owned(),
+                    "plant/sp".to_owned(),
+                ]))
+                .await
+                .unwrap();
+            assert!(connector.cached_payload("plant/a").unwrap().is_none());
+            let err_removed = connector
+                .read(&endpoint, "plant/a", DataType::Float64)
+                .await
+                .unwrap_err();
+            assert!(err_removed.to_string().contains("allowlist"));
+
+            wait_for_cached(&connector, "plant/b").await;
+            assert_eq!(
+                connector
+                    .read(&endpoint, "plant/b", DataType::Float64)
+                    .await
+                    .unwrap(),
+                TagValue::float64(42.5).unwrap()
+            );
+            assert!(connector.cached_payload("plant/a").unwrap().is_none());
+            assert!(
+                broker
+                    .unsubscribed
+                    .lock()
+                    .unwrap()
+                    .contains(&"plant/a".to_owned())
+            );
+            assert!(
+                broker
+                    .subscribed
+                    .lock()
+                    .unwrap()
+                    .contains(&"plant/b".to_owned())
+            );
+            connector.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn update_topics_preserves_in_flight_qos1_and_qos2_acknowledgements() {
+        use std::collections::BTreeSet;
+
+        for qos in [MqttQos::AtLeastOnce, MqttQos::ExactlyOnce] {
+            let broker = spawn_refresh_broker(MqttProtocolVersion::V311, true).await;
+            let endpoint = EndpointUri::parse(&format!("mqtt://{}", broker.addr)).unwrap();
+            let mut config = base_config(
+                endpoint.clone(),
+                MqttProtocolVersion::V311,
+                &["plant/old", "plant/sp"],
+            );
+            config.publish_qos = qos;
+            let connector = std::sync::Arc::new(MqttConnector::connect(config).await.unwrap());
+
+            let conn_w = std::sync::Arc::clone(&connector);
+            let ep_w = endpoint.clone();
+            let write_task =
+                tokio::spawn(
+                    async move { conn_w.write(&ep_w, "plant/sp", &TagValue::Int64(77)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(2), broker.pub_seen.notified())
+                .await
+                .expect("write should reach broker");
+
+            connector
+                .update_topics(BTreeSet::from([
+                    "plant/new".to_owned(),
+                    "plant/sp".to_owned(),
+                ]))
+                .await
+                .unwrap();
+            assert!(!write_task.is_finished());
+            assert!(
+                broker
+                    .unsubscribed
+                    .lock()
+                    .unwrap()
+                    .contains(&"plant/old".to_owned())
+            );
+            assert!(
+                broker
+                    .subscribed
+                    .lock()
+                    .unwrap()
+                    .contains(&"plant/new".to_owned())
+            );
+
+            broker.release_acks.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(2), write_task)
+                .await
+                .expect("in-flight QoS ack should complete")
+                .unwrap()
+                .unwrap();
+            connector.shutdown().await;
+        }
+    }
 }
