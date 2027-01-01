@@ -53,6 +53,7 @@ const VARIANT_TYPE_STRING: u8 = 12;
 const VARIANT_TYPE_NODE_ID: u8 = 17;
 const VARIANT_TYPE_MASK: u8 = 0x3F;
 const VARIANT_FLAG_ARRAY: u8 = 0x80;
+const VARIANT_ENCODING_STRING_ARRAY: u8 = VARIANT_FLAG_ARRAY | VARIANT_TYPE_STRING;
 
 const STATUS_SEVERITY_MASK: u32 = 0xC000_0000;
 const STATUS_CODE_MASK: u32 = 0xFFFF_0000;
@@ -458,7 +459,7 @@ impl<'a> ByteCursor<'a> {
     /// oversized arrays/strings, unsupported type IDs, or truncated payloads.
     pub fn read_variant(&mut self) -> Result<Variant, GateError> {
         let encoding = self.read_u8()?;
-        if encoding == (VARIANT_FLAG_ARRAY | VARIANT_TYPE_STRING) {
+        if encoding == VARIANT_ENCODING_STRING_ARRAY {
             let count = self.read_array_len(MAX_ARRAY_LEN)?;
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
@@ -1791,7 +1792,7 @@ impl Variant {
             Self::Double(_) => VARIANT_TYPE_DOUBLE,
             Self::String(_) => VARIANT_TYPE_STRING,
             Self::NodeId(_) => VARIANT_TYPE_NODE_ID,
-            Self::StringArray(_) => VARIANT_FLAG_ARRAY | VARIANT_TYPE_STRING,
+            Self::StringArray(_) => VARIANT_ENCODING_STRING_ARRAY,
         }
     }
 
