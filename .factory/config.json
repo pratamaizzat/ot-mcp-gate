@@ -88,7 +88,7 @@
     "preview_command": "cargo run --locked -- demo"
   },
   "approver": {
-    "auto_merge_enabled": false,
+    "auto_merge_enabled": true,
     "merge_method": "squash",
     "require_human_globs": [
       "crates/gate-core/src/domain.rs",
