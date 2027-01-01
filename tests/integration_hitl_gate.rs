@@ -11,7 +11,7 @@ use ot_mcp_gate_core::application::gate_service::{GateConfig, GateDependencies, 
 use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
 use ot_mcp_gate_core::domain::circuit_breaker::MonotonicMillis;
 use ot_mcp_gate_core::domain::error::GateError;
-use ot_mcp_gate_core::domain::hitl::{ClientMetadata, OperatorId};
+use ot_mcp_gate_core::domain::hitl::{ApprovalBootId, ClientMetadata, OperatorId};
 use ot_mcp_gate_core::domain::isa95::Isa95Path;
 use ot_mcp_gate_core::domain::policy::{
     ApprovalMode, AssetPolicy, EndpointUri, Policy, PolicyMode, TagAccess, TagPolicy,
@@ -204,6 +204,10 @@ struct Harness {
 }
 
 fn setup() -> Harness {
+    setup_with_boot_id(None)
+}
+
+fn setup_with_boot_id(boot_id: Option<ApprovalBootId>) -> Harness {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let asset = AssetPolicy {
         path: Isa95Path::parse("acme/plant1").unwrap(),
@@ -268,10 +272,14 @@ fn setup() -> Harness {
     let audit_port: Arc<MockAudit> = Arc::clone(&audit);
     let notifier_port: Arc<MockNotifier> = Arc::clone(&notifier);
     let clock_port: Arc<MockClock> = Arc::clone(&clock);
+    let mut gate_config = GateConfig::new(Duration::from_secs(30)).unwrap();
+    if let Some(id) = boot_id {
+        gate_config = gate_config.with_approval_boot_id(id);
+    }
     let service = Arc::new(
         GateService::new(
             policy,
-            GateConfig::new(Duration::from_secs(30)).unwrap(),
+            gate_config,
             GateDependencies {
                 connector: connector_port,
                 policy_store: Arc::new(MockPolicyStore),
@@ -475,5 +483,46 @@ mod tests {
                 .as_str(),
             "failed"
         );
+    }
+
+    #[test]
+    fn approval_boot_id_propagates_and_isolates_instances_under_identical_clock() {
+        let fixed = ApprovalBootId::from_bytes([
+            0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+            0xee, 0xff,
+        ]);
+        let configured = setup_with_boot_id(Some(fixed));
+        let mut cfg_fut = configured.service.write_tag(write_req(40.0));
+        assert_eq!(poll_once(&mut cfg_fut), Poll::Pending);
+        let cfg_id = block_on(configured.service.list_pending_approvals()).unwrap()[0]
+            .id
+            .clone();
+        assert_eq!(cfg_id.as_str(), "req_aabbccdd00112233445566778899eeff_1");
+
+        let events = configured.audit.events.lock().unwrap();
+        assert!(events.iter().any(|evt| matches!(
+            evt,
+            AuditEvent::HitlRequested { approval_id, .. }
+                if approval_id.as_str() == "req_aabbccdd00112233445566778899eeff_1"
+        )));
+        drop(events);
+
+        let a = setup();
+        let b = setup();
+        let mut fut_a = a.service.write_tag(write_req(50.0));
+        let mut fut_b = b.service.write_tag(write_req(50.0));
+        assert_eq!(poll_once(&mut fut_a), Poll::Pending);
+        assert_eq!(poll_once(&mut fut_b), Poll::Pending);
+        let id_a = block_on(a.service.list_pending_approvals()).unwrap()[0]
+            .id
+            .clone();
+        let id_b = block_on(b.service.list_pending_approvals()).unwrap()[0]
+            .id
+            .clone();
+        assert_ne!(id_a, id_b);
+        assert!(matches!(
+            block_on(b.service.get_approval_status(id_a)),
+            Err(GateError::ApprovalNotFound { .. })
+        ));
     }
 }
