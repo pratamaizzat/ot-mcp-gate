@@ -306,4 +306,96 @@ assets:
             assert!(!res.status.success(), "expected failure for {label}");
         }
     }
+
+    fn run_validate_policy(
+        dir: &Path,
+        conns_path: Option<&Path>,
+        name: &str,
+        yaml: &str,
+    ) -> std::process::Output {
+        let p = dir.join(format!("{name}.yaml"));
+        fs::write(&p, yaml).unwrap();
+        let mut cmd = Command::new(BIN);
+        let _c = cmd.args(["validate", "--policy", p.to_str().unwrap()]);
+        if let Some(cp) = conns_path {
+            let _c2 = cmd.args(["--connections", cp.to_str().unwrap()]);
+        }
+        cmd.output().unwrap()
+    }
+
+    fn modbus_policy(name: &str, unit_id: u8, auth_line: &str) -> String {
+        format!(
+            "default_mode: read_only\nassets:\n  - path: acme/plant-1/{name}\n    endpoint: modbus://10.20.1.12:502/{unit_id}\n    {auth_line}\n    max_polls_per_second: 1\n    tags: []\n"
+        )
+    }
+
+    #[test]
+    fn validate_rejects_reserved_modbus_unit_ids_unless_opted_in() {
+        let dir = tempdir().unwrap();
+        let conns_path = dir.path().join("connections.yaml");
+        fs::write(
+            &conns_path,
+            "\
+egress:
+  allow_loopback: false
+  allowed_cidrs: [\"10.20.0.0/16\"]
+profiles:
+  mb-default:
+    protocol: modbus
+    allowed_endpoints:
+      - \"modbus://10.20.1.12:502/247\"
+      - \"modbus://10.20.1.12:502/248\"
+      - \"modbus://10.20.1.12:502/255\"
+    allow_insecure_plaintext: true
+  mb-reserved:
+    protocol: modbus
+    allowed_endpoints:
+      - \"modbus://10.20.1.12:502/248\"
+      - \"modbus://10.20.1.12:502/255\"
+    allow_insecure_plaintext: true
+    allow_reserved_unit_ids: true
+",
+        )
+        .unwrap();
+
+        for (name, unit_id, auth_line, with_conns) in [
+            ("prof-247", 247, "connection_profile: mb-default", true),
+            ("plain-247", 247, "allow_insecure_plaintext: true", true),
+            ("plain-0", 0, "allow_insecure_plaintext: true", true),
+            ("opt-248", 248, "connection_profile: mb-reserved", true),
+            ("opt-255", 255, "connection_profile: mb-reserved", true),
+        ] {
+            let out = run_validate_policy(
+                dir.path(),
+                with_conns.then_some(conns_path.as_path()),
+                name,
+                &modbus_policy(name, unit_id, auth_line),
+            );
+            assert!(
+                out.status.success(),
+                "expected success for {name}, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        for (name, unit_id, auth_line, with_conns) in [
+            ("def-248", 248, "connection_profile: mb-default", true),
+            ("def-255", 255, "connection_profile: mb-default", true),
+            ("plain-248", 248, "allow_insecure_plaintext: true", false),
+            ("plain-255", 255, "allow_insecure_plaintext: true", false),
+        ] {
+            let out = run_validate_policy(
+                dir.path(),
+                with_conns.then_some(conns_path.as_path()),
+                name,
+                &modbus_policy(name, unit_id, auth_line),
+            );
+            assert!(!out.status.success(), "expected failure for {name}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("reserved unit ID") && stderr.contains("allow_reserved_unit_ids"),
+                "unexpected stderr for {name}: {stderr}"
+            );
+        }
+    }
 }

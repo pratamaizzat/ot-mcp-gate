@@ -132,6 +132,7 @@ profiles:
     protocol: modbuss
     allowed_endpoints: ["modbuss://meter-01.ot.local:802/1"]
     allow_broadcast_unit_id: false # fail-closed guard against unit ID 0 broadcast writes
+    allow_reserved_unit_ids: false # fail-closed guard against reserved unit IDs 248..=255
     tls:
       ca_cert_path: "trusted/modbus-ca.pem"
       client_cert_path: "client/gate.pem"
