@@ -88,4 +88,44 @@ if [[ "${mode}" == "--full" ]]; then
     echo "Error: cargo-llvm-cov is required. Install with: rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked" >&2
     exit 1
   fi
+
+  echo "==> [mutants]"
+  if ! command -v cargo-mutants >/dev/null 2>&1; then
+    echo "Warning: cargo-mutants is not installed; skipping local diff-scoped mutation testing (enforced in CI). Install with: cargo install cargo-mutants --locked" >&2
+  else
+    BASE_REF="${FACTORY_BASE_REF:-origin/main}"
+    if ! git rev-parse --verify --quiet "${BASE_REF}" >/dev/null 2>&1; then
+      BASE_REF="main"
+    fi
+    if ! git rev-parse --verify --quiet "${BASE_REF}" >/dev/null 2>&1; then
+      echo "==> [mutants] base ref '${BASE_REF}' not found; skipping"
+    else
+      mutants_diff="$(mktemp)"
+      trap 'rm -f "${mutants_diff}"' EXIT
+      git diff "${BASE_REF}...HEAD" -- '*.rs' > "${mutants_diff}"
+      if [[ ! -s "${mutants_diff}" ]]; then
+        echo "==> [mutants] no diff against ${BASE_REF}; skipping"
+      else
+        mutant_count="$(cargo mutants --list --in-diff "${mutants_diff}" --workspace --all-features | wc -l | tr -d ' ')"
+        if [[ "${mutant_count}" == "0" ]]; then
+          echo "==> [mutants] no mutants in diff against ${BASE_REF}; skipping"
+        else
+          echo "Running ${mutant_count} mutant(s) from diff against ${BASE_REF}."
+          mutants_args=(
+            --in-diff "${mutants_diff}"
+            --workspace
+            --all-features
+            --jobs 2
+            --cargo-arg=--locked
+          )
+          if cargo nextest --version >/dev/null 2>&1; then
+            mutants_args+=(--test-tool=nextest)
+          fi
+          cargo mutants "${mutants_args[@]}"
+        fi
+      fi
+      rm -f "${mutants_diff}"
+      trap - EXIT
+    fi
+  fi
 fi

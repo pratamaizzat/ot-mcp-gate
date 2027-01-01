@@ -42,15 +42,17 @@
       "doctests",
       "test-integrity-ignored",
       "deny",
-      "coverage"
+      "coverage",
+      "mutants"
     ],
     "ci_only_skipped": [
       "msrv (requires pinned MSRV toolchain 1.101)",
-      "mutants-shard / mutants (4-shard PR-diff mutation testing)",
+      "mutants-shard (4-shard CI matrix; replaced locally by unsharded diff-scoped mutants in --full)",
       "test-matrix (ubuntu-latest, macos-latest, windows-latest)",
       "pr-ratchets (base-vs-head git worktree test-deletion and coverage ratchets)",
       "release (cross-compiled musl/Windows packaging, provenance attestation, crates.io publish)"
-    ]
+    ],
+    "missing_local_tools": []
   },
   "reviews": {
     "always": [
@@ -89,20 +91,31 @@
     "auto_merge_enabled": false,
     "merge_method": "squash",
     "require_human_globs": [
+      "crates/gate-core/src/domain.rs",
       "crates/gate-core/src/domain/**",
+      "crates/gate-core/src/application.rs",
       "crates/gate-core/src/application/**",
       "crates/gate-inbound/src/web_ui/auth.rs",
+      "crates/gate-inbound/src/mcp/http.rs",
+      "crates/gate-outbound/src/policy_store.rs",
       "crates/gate-outbound/src/policy_store/**",
+      "crates/gate-outbound/src/audit_log.rs",
       "crates/gate-outbound/src/audit_log/**",
+      "crates/gate-outbound/src/opcua/security.rs",
+      "crates/gate-outbound/src/modbus/tls.rs",
       "src/pki.rs",
+      "src/connections.rs",
       "src/connections/**",
       "Cargo.toml",
+      "crates/*/Cargo.toml",
       "Cargo.lock",
       "deny.toml",
       "clippy.toml",
+      ".cargo/mutants.toml",
       ".github/workflows/**",
       ".github/scripts/**",
       "AGENTS.md",
+      "crates/*/AGENTS.md",
       "ARCHITECTURE.md",
       "SECURITY.md"
     ]
