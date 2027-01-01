@@ -556,6 +556,14 @@ mod tests {
         assert!(!event.acked());
         assert!(event.confirmed());
         assert!(!event.is_truncated());
+
+        let mut flipped_input = sample_input(false);
+        flipped_input.acked = true;
+        flipped_input.confirmed = false;
+        let flipped = AlarmEvent::new(flipped_input);
+        assert!(!flipped.active());
+        assert!(flipped.acked());
+        assert!(!flipped.confirmed());
     }
 
     #[test]
