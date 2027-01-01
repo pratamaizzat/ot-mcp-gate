@@ -75,12 +75,12 @@ assets:
     connection_profile: plc-filler-01 # resolves PKI/credentials/egress from host-only --connections YAML
     tags:
       - name: line_speed_rpm
-        node: "ns=2;s=Filler01.SpeedRPM"
+        node: "nsu=urn:plant:filler;s=Filler01.SpeedRPM" # preferred: stable across restarts (i=, s=, g=, b=)
         data_type: float64
         access: read
         units: rpm
       - name: target_setpoint_rpm
-        node: "ns=2;s=Filler01.TargetRPM"
+        node: "ns=2;s=Filler01.TargetRPM" # numeric ns= indexes remain supported but can change on restart
         data_type: float64
         access: write
         approval: hitl_required
@@ -89,6 +89,8 @@ assets:
           min: 0.0
           max: 1200.0
 ```
+
+> **OPC-UA Namespace Addressing:** Prefer `nsu=<namespace-uri>;<i|s|g|b>=<id>` in policy `node` fields. When a session first accesses an `nsu=` tag, `ot-mcp-gate` reads `Server_NamespaceArray` (`ns=0;i=2255`) for that session and resolves the URI to its current index—never reusing indexes or cached `DataType` entries across sessions, and failing closed if the URI is missing, null, malformed, or ambiguous. Numeric `ns=<index>;...` addresses remain supported, but aside from namespace `0`, OPC-UA namespace indexes can change across server restarts or configuration changes.
 
 Credentials, certificates, and DMZ IP egress allowlists stay isolated outside Web-UI-editable `policy.yaml` in a host-only `connections.yaml` passed via `--connections ./connections.yaml --certs-dir ./certs`:
 

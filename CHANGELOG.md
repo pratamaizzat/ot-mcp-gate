@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support OPC-UA namespace URI addressing (`nsu=<namespace-uri>;<i|s|g|b>=<id>`) alongside numeric `ns=<index>;...` node IDs. Add `NODE_SERVER_NAMESPACE_ARRAY` (`2255`), bounded `Variant::StringArray` (`0x8C`) decoding/encoding, shared `UaNodeIdentifier` / `UaNodeTarget` parsing (preserving embedded semicolons in string identifiers), and strict fail-closed `NamespaceTable` validation rejecting empty, null, malformed, or ambiguous/duplicate URI entries. Resolve `NamespaceArray` lazily once per `OpcuaSession` without reusing indexes or `node_types` cache entries across sessions, preserve #43 `write_dispatched` no-retry safety on post-send write drops/timeouts, and document `nsu=` usage and `ns=` index instability in `README.md` (#44).
+
 ### Fixed
 
 - Add operational asset health telemetry across core, MCP, and the embedded Web UI while keeping legacy `healthy: bool` backwards-compatible (reflecting only whether the circuit breaker is closed): introduce `BreakerStatusSnapshot::consecutive_failures` and `AssetHealthStatus` (`unknown`, `healthy`, `degraded`, `unhealthy`) in `crates/gate-core`, track `last_success_at_utc_ms` per asset on real OT read/write successes (excluding coalesced cache hits; resetting to `unknown` on new assets or endpoint/connection changes during policy reload), expose additive `health_status`, `consecutive_failures`, and `last_success_at_utc_ms` in MCP `list_assets` (with clarified tool description) and Web UI `/api/overview` + `/api/assets`, and render semantic `HEALTH` badges (with neutral `.pill-neutral` for `UNKNOWN`) and `Last OK` timestamps in the Overview table and Asset Browser (#40).
