@@ -336,15 +336,12 @@ impl WorkerState {
             return false;
         }
         let mut backoff = INITIAL_RECONNECT_BACKOFF;
-        let mut skip_backoff = false;
         loop {
-            if !skip_backoff
-                && !wait_backoff_or_command(cmd_rx, backoff, &self.allowlisted_topics, &self.cache)
-                    .await
+            if !wait_backoff_or_command(cmd_rx, backoff, &self.allowlisted_topics, &self.cache)
+                .await
             {
                 return false;
             }
-            skip_backoff = false;
             let Some(mut spec) = self.reconnect.clone() else {
                 return false;
             };
@@ -375,7 +372,7 @@ impl WorkerState {
                             new_framed.send_disconnect(),
                         )
                         .await;
-                        skip_backoff = true;
+                        backoff = INITIAL_RECONNECT_BACKOFF;
                         continue;
                     }
                     Ok(current) => {
@@ -1968,6 +1965,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), connector.shutdown())
             .await
             .expect("MQTT shutdown should interrupt stalled reconnect promptly");
+        let _closed_err = connector
+            .update_topics(BTreeSet::from(["plant/t".to_owned()]))
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
@@ -1987,6 +1988,11 @@ mod tests {
             Arc::clone(&cache),
             Duration::from_secs(10),
         );
+
+        worker.next_update_id = u64::MAX;
+        assert_eq!(worker.alloc_update_id(), u64::MAX);
+        assert_eq!(worker.alloc_update_id(), 1);
+        assert_eq!(worker.alloc_update_id(), 2);
 
         let (tx_upd, mut rx_upd) = oneshot::channel();
         let next = BTreeSet::from(["plant/keep".to_owned(), "plant/new".to_owned()]);
@@ -2039,6 +2045,36 @@ mod tests {
         super::cache_payload_if_allowlisted(&allow, &cache, "plant/old".to_owned(), b"9".to_vec())
             .unwrap();
         assert!(cache.read().unwrap().get("plant/old").is_none());
+
+        let (tx_add, mut rx_add) = oneshot::channel();
+        assert!(
+            worker
+                .handle_command(WorkerCommand::UpdateTopics {
+                    topics: BTreeSet::from([
+                        "plant/keep".to_owned(),
+                        "plant/new".to_owned(),
+                        "plant/extra".to_owned(),
+                    ]),
+                    ack: tx_add,
+                })
+                .await
+        );
+        let add_sub = read_v4(&mut server, &mut sbuf).await;
+        let v4::Packet::Subscribe(add_pkt) = add_sub else {
+            panic!("expected SUBSCRIBE for add-only update, got {add_sub:?}");
+        };
+        assert_eq!(add_pkt.filters[0].path, "plant/extra");
+        let _pending_add = rx_add.try_recv().unwrap_err();
+        assert!(
+            worker
+                .handle_packet_result(Ok(InboundPacket::SubAck {
+                    pkid: add_pkt.pkid,
+                    all_ok: true,
+                    detail: "ok".to_owned(),
+                }))
+                .await
+        );
+        rx_add.try_recv().unwrap().unwrap();
     }
 
     #[tokio::test]
