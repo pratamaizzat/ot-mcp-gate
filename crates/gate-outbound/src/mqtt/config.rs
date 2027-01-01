@@ -16,6 +16,16 @@ pub const DEFAULT_MQTT_PORT: u16 = 1883;
 /// Default TCP port for TLS-encrypted MQTT (`mqtts://`).
 pub const DEFAULT_MQTTS_PORT: u16 = 8883;
 
+/// Conservative MQTT 3.1.1 guaranteed minimum maximum `client_id` length in UTF-8 bytes
+/// (per MQTT 3.1.1 §3.1.3.1, brokers must accept 1..=23 `[0-9A-Za-z]` bytes).
+/// Generated default client IDs always stay within this bound.
+pub const DEFAULT_MQTT_CLIENT_ID_MAX_BYTES: usize = 23;
+
+/// Upper bound enforced for explicit MQTT `client_id` values in bytes.
+/// Modern brokers accept longer IDs with safe printable ASCII `[0-9A-Za-z._:-]`;
+/// legacy MQTT 3.1.1 brokers may still enforce [`DEFAULT_MQTT_CLIENT_ID_MAX_BYTES`].
+pub const MAX_MQTT_CLIENT_ID_BYTES: usize = 128;
+
 /// Quality of Service (`QoS`) level for MQTT messages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MqttQos {
@@ -187,11 +197,7 @@ impl MqttConnectorConfig {
     /// or [`GateError::ConnectorError`] when any setting is invalid or incomplete.
     pub(crate) fn validate(&self) -> Result<(bool, String, u16, u16), GateError> {
         let (is_tls, host, port) = parse_mqtt_endpoint(&self.endpoint)?;
-        if self.client_id.trim().is_empty() {
-            return Err(GateError::ConnectorError {
-                reason: "MQTT client_id must not be empty".to_owned(),
-            });
-        }
+        validate_client_id(&self.client_id)?;
         if self.request_timeout.is_zero() {
             return Err(GateError::ConnectorError {
                 reason: "MQTT request_timeout must be non-zero".to_owned(),
@@ -209,6 +215,33 @@ impl MqttConnectorConfig {
         )?;
         Ok((is_tls, host, port, keep_alive_secs))
     }
+}
+
+fn validate_client_id(client_id: &str) -> Result<(), GateError> {
+    if client_id.trim().is_empty() {
+        return Err(GateError::ConnectorError {
+            reason: "MQTT client_id must not be empty".to_owned(),
+        });
+    }
+    if client_id.len() > MAX_MQTT_CLIENT_ID_BYTES {
+        return Err(GateError::ConnectorError {
+            reason: format!(
+                "MQTT client_id length {} exceeds maximum {MAX_MQTT_CLIENT_ID_BYTES} bytes",
+                client_id.len()
+            ),
+        });
+    }
+    if !client_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(GateError::ConnectorError {
+            reason: format!(
+                "MQTT client_id `{client_id}` contains invalid characters; allowed ASCII charset is [0-9A-Za-z._:-]"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_auth_and_tls(
@@ -419,7 +452,8 @@ mod tests {
     use ot_mcp_gate_core::domain::policy::EndpointUri;
 
     use super::{
-        DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
+        DEFAULT_MQTT_CLIENT_ID_MAX_BYTES, DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT,
+        MAX_MQTT_CLIENT_ID_BYTES, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
         MqttProtocolVersion, MqttQos, parse_mqtt_endpoint,
     };
 
@@ -665,5 +699,46 @@ mod tests {
         assert!(cfg_dbg.contains("broker-user"));
         assert!(!cfg_dbg.contains("super-secret-pw"));
         assert!(!cfg_dbg.contains("secret-key-material"));
+    }
+
+    #[test]
+    fn config_validation_enforces_client_id_bounds_and_charset() {
+        assert_eq!(DEFAULT_MQTT_CLIENT_ID_MAX_BYTES, 23);
+        assert_eq!(MAX_MQTT_CLIENT_ID_BYTES, 128);
+
+        let base = sample_config();
+        for bad_client in [
+            "",
+            "   ",
+            "bad client",
+            "bad\nclient",
+            "bad\x00id",
+            "bad/id",
+            "bad+id",
+            "bad#id",
+            "café",
+            "lead-space ",
+            " lead-space",
+        ] {
+            let mut cfg = base.clone();
+            cfg.client_id = bad_client.to_owned();
+            assert!(
+                matches!(cfg.validate(), Err(GateError::ConnectorError { .. })),
+                "expected error for bad client_id `{bad_client}`"
+            );
+        }
+
+        let mut too_long = base.clone();
+        too_long.client_id = "a".repeat(MAX_MQTT_CLIENT_ID_BYTES + 1);
+        assert!(matches!(
+            too_long.validate(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        let mut max_valid = base;
+        max_valid.client_id = format!("custom-mq_01.node:{}", "a".repeat(110));
+        assert_eq!(max_valid.client_id.len(), MAX_MQTT_CLIENT_ID_BYTES);
+        let (is_tls, _, _, _) = max_valid.validate().unwrap();
+        assert!(!is_tls);
     }
 }

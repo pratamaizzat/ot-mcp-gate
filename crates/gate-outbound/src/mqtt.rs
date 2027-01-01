@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 pub use config::{
-    DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
+    DEFAULT_MQTT_CLIENT_ID_MAX_BYTES, DEFAULT_MQTT_PORT, DEFAULT_MQTTS_PORT,
+    MAX_MQTT_CLIENT_ID_BYTES, MqttAuth, MqttConnectorConfig, MqttMinTlsVersion,
     MqttProtocolVersion, MqttQos, parse_mqtt_endpoint,
 };
 pub use payload::{decode_payload, encode_payload};
