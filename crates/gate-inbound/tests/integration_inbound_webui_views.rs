@@ -15,8 +15,8 @@ mod tests {
     use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
     use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
     use ot_mcp_gate_core::domain::policy::{
-        ApprovalMode, AssetHealth, AssetPolicy, AssetSummary, EndpointUri, Policy, PolicyMode,
-        ProtocolScheme, TagAccess, TagPolicy, TagSummary,
+        ApprovalMode, AssetHealth, AssetHealthStatus, AssetPolicy, AssetSummary, EndpointUri,
+        Policy, PolicyMode, ProtocolScheme, TagAccess, TagPolicy, TagSummary,
     };
     use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
     use ot_mcp_gate_core::ports::future::BoxFuture;
@@ -125,6 +125,9 @@ mod tests {
                         read_only_tag_count: ro,
                         writable_tag_count: rw,
                         breaker_state: "closed".to_owned(),
+                        consecutive_failures: 1,
+                        health_status: AssetHealthStatus::Degraded,
+                        last_success_at_utc_ms: Some(1_700_000_000_000),
                         healthy: true,
                     }
                 })
@@ -252,6 +255,8 @@ mod tests {
                     },
                     read_only_tag_count: 1,
                     writable_tag_count: 1,
+                    health_status: AssetHealthStatus::Degraded,
+                    last_success_at_utc_ms: Some(1_700_000_000_000),
                     healthy: true,
                 },
                 AssetHealth {
@@ -272,6 +277,8 @@ mod tests {
                     },
                     read_only_tag_count: 1,
                     writable_tag_count: 0,
+                    health_status: AssetHealthStatus::Unhealthy,
+                    last_success_at_utc_ms: None,
                     healthy: false,
                 },
             ];

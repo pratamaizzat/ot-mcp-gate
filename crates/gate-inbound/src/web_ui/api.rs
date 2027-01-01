@@ -1367,7 +1367,9 @@ mod tests {
             ClientMetadata, HitlRequest, NewHitlRequest, OperatorId,
         };
         use ot_mcp_gate_core::domain::isa95::Isa95Path;
-        use ot_mcp_gate_core::domain::policy::{AssetHealth, EndpointUri, ProtocolScheme};
+        use ot_mcp_gate_core::domain::policy::{
+            AssetHealth, AssetHealthStatus, EndpointUri, ProtocolScheme,
+        };
         use ot_mcp_gate_core::domain::tag::{TagName, ValueBounds};
 
         let half_open = AssetHealth {
@@ -1388,6 +1390,8 @@ mod tests {
             },
             read_only_tag_count: 2,
             writable_tag_count: 1,
+            health_status: AssetHealthStatus::Unhealthy,
+            last_success_at_utc_ms: Some(1_000),
             healthy: false,
         };
         let health_dto = super::asset_health_dto(&half_open);

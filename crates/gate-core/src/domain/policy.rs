@@ -752,7 +752,11 @@ pub struct AssetHealth {
     pub read_only_tag_count: usize,
     /// Number of writable HITL-gated allowlisted tags.
     pub writable_tag_count: usize,
-    /// Whether the asset circuit breaker is currently `Closed`.
+    /// Derived operational health status (`unknown`, `healthy`, `degraded`, or `unhealthy`).
+    pub health_status: AssetHealthStatus,
+    /// UTC epoch milliseconds of the most recent successful real OT read or write, if any.
+    pub last_success_at_utc_ms: Option<u64>,
+    /// Legacy boolean reflecting only whether the asset circuit breaker is currently `Closed`.
     pub healthy: bool,
 }
 
@@ -775,7 +779,13 @@ pub struct AssetSummary {
     pub writable_tag_count: usize,
     /// Current circuit breaker state label (`closed`, `open`, or `half_open`).
     pub breaker_state: String,
-    /// Whether the asset is healthy (`closed`).
+    /// Consecutive failures since the last success (or `failure_threshold` when open/half-open).
+    pub consecutive_failures: u32,
+    /// Derived operational health status (`unknown`, `healthy`, `degraded`, or `unhealthy`).
+    pub health_status: AssetHealthStatus,
+    /// UTC epoch milliseconds of the most recent successful real OT read or write, if any.
+    pub last_success_at_utc_ms: Option<u64>,
+    /// Legacy boolean reflecting only whether the asset circuit breaker is currently `Closed`.
     pub healthy: bool,
 }
 

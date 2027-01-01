@@ -18,7 +18,8 @@ use crate::domain::error::GateError;
 use crate::domain::hitl::{ApprovalBootId, ApprovalId, HitlRequest, OperatorId};
 use crate::domain::isa95::{Isa95Path, Isa95Prefix};
 use crate::domain::policy::{
-    AssetConnectionPolicy, AssetHealth, AssetSummary, EndpointUri, Policy, PolicyMode, TagSummary,
+    AssetConnectionPolicy, AssetHealth, AssetHealthStatus, AssetSummary, EndpointUri, Policy,
+    PolicyMode, TagSummary,
 };
 use crate::domain::tag::{DataType, TagValue};
 use crate::ports::audit_sink::AuditSink;
@@ -90,8 +91,11 @@ impl fmt::Debug for GateDependencies {
 
 #[derive(Debug)]
 struct AssetRuntime {
+    endpoint: EndpointUri,
+    connection: AssetConnectionPolicy,
     breaker: CircuitBreaker,
     rate_limiter: RateLimiter,
+    last_success_at_utc_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,13 +144,16 @@ impl GateService {
         initial_policy.validate()?;
         let mut runtimes = BTreeMap::new();
         for (path, asset) in &initial_policy.assets {
-            let _ = runtimes.insert(
+            drop(runtimes.insert(
                 path.clone(),
                 AssetRuntime {
+                    endpoint: asset.endpoint.clone(),
+                    connection: asset.connection.clone(),
                     breaker: CircuitBreaker::new(asset.failure_threshold, asset.cooldown_duration)?,
                     rate_limiter: RateLimiter::new(asset.max_polls_per_second, asset.burst)?,
+                    last_success_at_utc_ms: None,
                 },
-            );
+            ));
         }
         let hitl = config
             .approval_boot_id
@@ -181,7 +188,11 @@ impl GateService {
             .map_err(|_poison| GateError::InternalLockPoisoned { context: "policy" })
     }
 
-    fn asset_breaker_state(&self, path: &Isa95Path) -> Result<BreakerState, GateError> {
+    fn asset_runtime_snapshot(
+        &self,
+        path: &Isa95Path,
+        asset: &crate::domain::policy::AssetPolicy,
+    ) -> Result<(BreakerStatusSnapshot, Option<u64>), GateError> {
         let runtimes = self
             .runtimes
             .lock()
@@ -189,10 +200,17 @@ impl GateService {
                 context: "runtimes",
             })?;
         Ok(runtimes.get(path).map_or(
-            BreakerState::Closed {
-                consecutive_failures: 0,
-            },
-            |rt| rt.breaker.state(),
+            (
+                BreakerStatusSnapshot {
+                    state: BreakerState::Closed {
+                        consecutive_failures: 0,
+                    },
+                    failure_threshold: asset.failure_threshold,
+                    cooldown_duration: asset.cooldown_duration,
+                },
+                None,
+            ),
+            |rt| (rt.breaker.snapshot(), rt.last_success_at_utc_ms),
         ))
     }
 
@@ -256,11 +274,17 @@ impl GateService {
         runtime.breaker.begin_call(path.as_str(), now_mono)
     }
 
-    fn record_breaker_success(&self, path: &Isa95Path, permit: CallPermit) -> Option<BreakerState> {
+    fn record_breaker_success(
+        &self,
+        path: &Isa95Path,
+        permit: CallPermit,
+        now_utc_ms: u64,
+    ) -> Option<BreakerState> {
         let mut runtimes = self.runtimes.lock().ok()?;
         let runtime = runtimes.get_mut(path)?;
         let prev = runtime.breaker.state();
         runtime.breaker.record_success(permit);
+        runtime.last_success_at_utc_ms = Some(now_utc_ms);
         let next = runtime.breaker.state();
         (prev != next).then_some(next)
     }
@@ -293,24 +317,32 @@ impl GateService {
                 })?;
         runtimes.retain(|path, _| new_policy.assets.contains_key(path));
         for (path, asset) in &new_policy.assets {
-            if let Some(existing) = runtimes.get_mut(path) {
-                existing
-                    .breaker
-                    .reconfigure(asset.failure_threshold, asset.cooldown_duration)?;
-                existing
-                    .rate_limiter
-                    .reconfigure(asset.max_polls_per_second, asset.burst)?;
+            let target_unchanged = runtimes.get(path).is_some_and(|rt| {
+                rt.endpoint == asset.endpoint && rt.connection == asset.connection
+            });
+            if target_unchanged {
+                if let Some(existing) = runtimes.get_mut(path) {
+                    existing
+                        .breaker
+                        .reconfigure(asset.failure_threshold, asset.cooldown_duration)?;
+                    existing
+                        .rate_limiter
+                        .reconfigure(asset.max_polls_per_second, asset.burst)?;
+                }
             } else {
-                let _ = runtimes.insert(
+                drop(runtimes.insert(
                     path.clone(),
                     AssetRuntime {
+                        endpoint: asset.endpoint.clone(),
+                        connection: asset.connection.clone(),
                         breaker: CircuitBreaker::new(
                             asset.failure_threshold,
                             asset.cooldown_duration,
                         )?,
                         rate_limiter: RateLimiter::new(asset.max_polls_per_second, asset.burst)?,
+                        last_success_at_utc_ms: None,
                     },
-                );
+                ));
             }
         }
         Ok(())
@@ -424,7 +456,7 @@ impl GateService {
     ) -> Result<ReadOutcome, GateError> {
         let now_mono = self.clock.monotonic_now();
         let now_utc = self.clock.now_utc_ms();
-        if let Some(new_state) = self.record_breaker_success(&request.asset_path, permit) {
+        if let Some(new_state) = self.record_breaker_success(&request.asset_path, permit, now_utc) {
             self.notify_best_effort(GateNotification::BreakerStateChanged {
                 asset_path: request.asset_path.clone(),
                 state: new_state,
@@ -680,7 +712,9 @@ impl GateService {
         transport_security: Option<String>,
     ) -> Result<HitlRequest, GateError> {
         let now_utc = self.clock.now_utc_ms();
-        if let Some(new_state) = self.record_breaker_success(&approved_req.asset_path, permit) {
+        if let Some(new_state) =
+            self.record_breaker_success(&approved_req.asset_path, permit, now_utc)
+        {
             self.notify_best_effort(GateNotification::BreakerStateChanged {
                 asset_path: approved_req.asset_path.clone(),
                 state: new_state,
@@ -894,7 +928,10 @@ impl GateInbound for GateService {
             let mut summaries = Vec::new();
             for asset in policy.matching_assets(prefix.as_ref()) {
                 let (read_only_tag_count, writable_tag_count) = asset.access_counts();
-                let state = self.asset_breaker_state(&asset.path)?;
+                let (breaker, last_success_at_utc_ms) =
+                    self.asset_runtime_snapshot(&asset.path, asset)?;
+                let health_status =
+                    AssetHealthStatus::from_breaker(breaker.state, last_success_at_utc_ms);
                 summaries.push(AssetSummary {
                     path: asset.path.clone(),
                     scheme: asset.endpoint.scheme(),
@@ -903,8 +940,11 @@ impl GateInbound for GateService {
                     allow_insecure_plaintext: asset.connection.allow_insecure_plaintext,
                     read_only_tag_count,
                     writable_tag_count,
-                    breaker_state: state.as_str().to_owned(),
-                    healthy: matches!(state, BreakerState::Closed { .. }),
+                    breaker_state: breaker.state.as_str().to_owned(),
+                    consecutive_failures: breaker.consecutive_failures(),
+                    health_status,
+                    last_success_at_utc_ms,
+                    healthy: matches!(breaker.state, BreakerState::Closed { .. }),
                 });
             }
             self.audit(AuditEvent::AssetsListed {
@@ -1330,16 +1370,21 @@ impl GateInbound for GateService {
             let mut snapshots = Vec::with_capacity(policy.assets.len());
             for asset in policy.assets.values() {
                 let (read_only_tag_count, writable_tag_count) = asset.access_counts();
-                let breaker = runtimes.get(&asset.path).map_or(
-                    BreakerStatusSnapshot {
-                        state: BreakerState::Closed {
-                            consecutive_failures: 0,
+                let (breaker, last_success_at_utc_ms) = runtimes.get(&asset.path).map_or(
+                    (
+                        BreakerStatusSnapshot {
+                            state: BreakerState::Closed {
+                                consecutive_failures: 0,
+                            },
+                            failure_threshold: asset.failure_threshold,
+                            cooldown_duration: asset.cooldown_duration,
                         },
-                        failure_threshold: asset.failure_threshold,
-                        cooldown_duration: asset.cooldown_duration,
-                    },
-                    |rt| rt.breaker.snapshot(),
+                        None,
+                    ),
+                    |rt| (rt.breaker.snapshot(), rt.last_success_at_utc_ms),
                 );
+                let health_status =
+                    AssetHealthStatus::from_breaker(breaker.state, last_success_at_utc_ms);
                 let healthy = matches!(breaker.state, BreakerState::Closed { .. });
                 snapshots.push(AssetHealth {
                     path: asset.path.clone(),
@@ -1353,6 +1398,8 @@ impl GateInbound for GateService {
                     breaker,
                     read_only_tag_count,
                     writable_tag_count,
+                    health_status,
+                    last_success_at_utc_ms,
                     healthy,
                 });
             }
@@ -1377,8 +1424,8 @@ mod tests {
     use crate::domain::hitl::{ApprovalId, ClientMetadata, OperatorId};
     use crate::domain::isa95::{Isa95Path, Isa95Prefix};
     use crate::domain::policy::{
-        ApprovalMode, AssetConnectionPolicy, AssetPolicy, EndpointUri, Policy, PolicyMode,
-        TagAccess, TagPolicy,
+        ApprovalMode, AssetConnectionPolicy, AssetHealthStatus, AssetPolicy, EndpointUri, Policy,
+        PolicyMode, TagAccess, TagPolicy,
     };
     use crate::domain::tag::{DataType, TagName, TagValue, ValueBounds};
     use crate::ports::audit_sink::AuditSink;
@@ -2112,6 +2159,115 @@ mod tests {
             block_on(fx.service.current_policy()).unwrap().default_mode,
             PolicyMode::ReadOnly
         );
+    }
+
+    #[test]
+    fn health_status_and_last_success_track_real_calls_and_reload_resets() {
+        let fx = build_fixture(PolicyMode::HitlWrites, 20, 500);
+        let read_req = ReadTagRequest {
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("pv").unwrap(),
+        };
+
+        let s0 = block_on(fx.service.list_assets(None)).unwrap();
+        let h0 = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(s0[0].health_status, AssetHealthStatus::Unknown);
+        assert_eq!(s0[0].consecutive_failures, 0);
+        assert_eq!(s0[0].last_success_at_utc_ms, None);
+        assert!(s0[0].healthy);
+        assert_eq!(h0[0].health_status, AssetHealthStatus::Unknown);
+        assert_eq!(h0[0].last_success_at_utc_ms, None);
+
+        drop(block_on(fx.service.read_tag(read_req.clone())).unwrap());
+        let s1 = block_on(fx.service.list_assets(None)).unwrap();
+        let h1 = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(s1[0].health_status, AssetHealthStatus::Healthy);
+        assert_eq!(s1[0].last_success_at_utc_ms, Some(1_000));
+        assert_eq!(h1[0].health_status, AssetHealthStatus::Healthy);
+        assert_eq!(h1[0].last_success_at_utc_ms, Some(1_000));
+
+        fx.clock.advance(100);
+        let cached = block_on(fx.service.read_tag(read_req.clone())).unwrap();
+        assert!(cached.coalesced);
+        let s_cached = block_on(fx.service.list_assets(None)).unwrap();
+        assert_eq!(s_cached[0].last_success_at_utc_ms, Some(1_000));
+
+        fx.clock.advance(100);
+        let mut write_fut = fx.service.write_tag(WriteTagRequest {
+            client: ClientMetadata {
+                client_id: "c1".to_owned(),
+            },
+            asset_path: Isa95Path::parse("acme/plant1").unwrap(),
+            tag_name: TagName::parse("sp").unwrap(),
+            value: TagValue::float64(42.0).unwrap(),
+            reason: None,
+        });
+        assert_eq!(poll_once(&mut write_fut), Poll::Pending);
+        let pending = block_on(fx.service.list_pending_approvals()).unwrap();
+        drop(
+            block_on(fx.service.approve_write(ApproveWriteRequest {
+                approval_id: pending[0].id.clone(),
+                operator_id: OperatorId::parse("op-1").unwrap(),
+                note: None,
+            }))
+            .unwrap(),
+        );
+        let s_write = block_on(fx.service.list_assets(None)).unwrap();
+        assert_eq!(s_write[0].health_status, AssetHealthStatus::Healthy);
+        assert_eq!(s_write[0].last_success_at_utc_ms, Some(1_200));
+
+        fx.clock.advance(500);
+        fx.connector.fail_reads.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            block_on(fx.service.read_tag(read_req.clone())),
+            Err(GateError::ConnectorError { .. })
+        ));
+        let s_deg = block_on(fx.service.list_assets(None)).unwrap();
+        let h_deg = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(s_deg[0].health_status, AssetHealthStatus::Degraded);
+        assert_eq!(s_deg[0].consecutive_failures, 1);
+        assert_eq!(s_deg[0].last_success_at_utc_ms, Some(1_200));
+        assert!(s_deg[0].healthy);
+        assert_eq!(h_deg[0].health_status, AssetHealthStatus::Degraded);
+        assert!(h_deg[0].healthy);
+
+        let _ = block_on(fx.service.set_policy_mode(SetPolicyModeRequest {
+            mode: PolicyMode::ReadOnly,
+            operator_id: OperatorId::parse("lead").unwrap(),
+        }))
+        .unwrap();
+        let s_mode = block_on(fx.service.list_assets(None)).unwrap();
+        assert_eq!(s_mode[0].health_status, AssetHealthStatus::Degraded);
+        assert_eq!(s_mode[0].consecutive_failures, 1);
+        assert_eq!(s_mode[0].last_success_at_utc_ms, Some(1_200));
+
+        assert!(matches!(
+            block_on(fx.service.read_tag(read_req)),
+            Err(GateError::ConnectorError { .. })
+        ));
+        let s_open = block_on(fx.service.list_assets(None)).unwrap();
+        assert_eq!(s_open[0].health_status, AssetHealthStatus::Unhealthy);
+        assert_eq!(s_open[0].consecutive_failures, 2);
+        assert!(!s_open[0].healthy);
+
+        let mut moved = make_asset("acme/plant1", 5, 20, 500);
+        moved.endpoint = EndpointUri::parse("sim://plant2").unwrap();
+        let reloaded = Policy::from_assets(PolicyMode::ReadOnly, Some(2), vec![moved]).unwrap();
+        drop(
+            block_on(fx.service.update_policy(UpdatePolicyRequest {
+                policy: reloaded,
+                operator_id: OperatorId::parse("lead").unwrap(),
+            }))
+            .unwrap(),
+        );
+        let s_reset = block_on(fx.service.list_assets(None)).unwrap();
+        let h_reset = block_on(fx.service.asset_health()).unwrap();
+        assert_eq!(s_reset[0].health_status, AssetHealthStatus::Unknown);
+        assert_eq!(s_reset[0].consecutive_failures, 0);
+        assert_eq!(s_reset[0].last_success_at_utc_ms, None);
+        assert!(s_reset[0].healthy);
+        assert_eq!(h_reset[0].health_status, AssetHealthStatus::Unknown);
+        assert_eq!(h_reset[0].last_success_at_utc_ms, None);
     }
 
     #[test]
