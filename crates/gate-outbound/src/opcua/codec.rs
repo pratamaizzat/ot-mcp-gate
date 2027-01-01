@@ -1,5 +1,6 @@
 //! Pure-Rust OPC-UA binary encoding and decoding primitives.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ot_mcp_gate_core::domain::error::GateError;
@@ -51,6 +52,7 @@ const VARIANT_TYPE_DOUBLE: u8 = 11;
 const VARIANT_TYPE_STRING: u8 = 12;
 const VARIANT_TYPE_NODE_ID: u8 = 17;
 const VARIANT_TYPE_MASK: u8 = 0x3F;
+const VARIANT_ENCODING_STRING_ARRAY: u8 = 0x8C;
 
 const STATUS_SEVERITY_MASK: u32 = 0xC000_0000;
 const STATUS_CODE_MASK: u32 = 0xFFFF_0000;
@@ -447,14 +449,23 @@ impl<'a> ByteCursor<'a> {
         Ok(StatusCode(self.read_u32()?))
     }
 
-    /// Reads a scalar OPC-UA [`Variant`], rejecting arrays and unsupported type IDs.
+    /// Reads a scalar OPC-UA [`Variant`] or a `StringArray` (`0x8C`), rejecting
+    /// other array/matrix flags and unsupported type IDs.
     ///
     /// # Errors
     ///
-    /// Returns [`GateError::ConnectorError`] for array flags, unsupported type
-    /// IDs, or truncated payloads.
+    /// Returns [`GateError::ConnectorError`] for unsupported array flags,
+    /// oversized arrays/strings, unsupported type IDs, or truncated payloads.
     pub fn read_variant(&mut self) -> Result<Variant, GateError> {
         let encoding = self.read_u8()?;
+        if encoding == VARIANT_ENCODING_STRING_ARRAY {
+            let count = self.read_array_len(MAX_ARRAY_LEN)?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(self.read_ua_string(MAX_STRING_BYTES)?);
+            }
+            return Ok(Variant::StringArray(items));
+        }
         if (encoding & !VARIANT_TYPE_MASK) != 0 {
             return Err(codec_err(format!(
                 "unsupported OPC-UA Variant flags in encoding byte 0x{encoding:02X}"
@@ -805,6 +816,15 @@ impl ByteWriter {
             Variant::Double(v) => self.write_f64(*v),
             Variant::String(v) => self.write_ua_string(v.as_deref())?,
             Variant::NodeId(node_id) => self.write_node_id(node_id)?,
+            Variant::StringArray(items) => {
+                let count = i32::try_from(items.len()).map_err(|err| {
+                    codec_err(format!("OPC-UA StringArray length overflows i32: {err}"))
+                })?;
+                self.write_i32(count);
+                for item in items {
+                    self.write_ua_string(item.as_deref())?;
+                }
+            }
         }
         Ok(())
     }
@@ -926,9 +946,7 @@ impl UaNodeId {
     /// Returns [`GateError::ConnectorError`] for malformed syntax, invalid
     /// namespace indices, empty identifiers, or unknown identifier types.
     pub fn parse(raw: &str) -> Result<Self, GateError> {
-        if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
-            return Err(codec_err(format!("malformed OPC-UA NodeId `{raw}`")));
-        }
+        validate_node_text(raw)?;
         let Some((ns_part, id_part)) = raw.split_once(';') else {
             return Err(codec_err(format!(
                 "OPC-UA NodeId `{raw}` is missing `;` separator"
@@ -939,59 +957,86 @@ impl UaNodeId {
                 "OPC-UA NodeId `{raw}` must start with `ns=`"
             )));
         };
-        if ns_digits.is_empty() || !ns_digits.bytes().all(|b| b.is_ascii_digit()) {
+        let namespace = parse_ns_index(raw, ns_digits)?;
+        let identifier = parse_node_identifier(raw, id_part)?;
+        Ok(identifier.into_node_id(namespace))
+    }
+}
+
+fn validate_node_text(raw: &str) -> Result<(), GateError> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err(codec_err(format!("malformed OPC-UA NodeId `{raw}`")));
+    }
+    Ok(())
+}
+
+fn parse_ns_index(raw: &str, ns_digits: &str) -> Result<u16, GateError> {
+    if ns_digits.is_empty() || !ns_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` has invalid namespace `{ns_digits}`"
+        )));
+    }
+    ns_digits.parse::<u16>().map_err(|err| {
+        codec_err(format!(
+            "OPC-UA NodeId `{raw}` namespace overflows u16: `{ns_digits}` ({err})"
+        ))
+    })
+}
+
+fn parse_node_identifier(raw: &str, id_part: &str) -> Result<UaNodeIdentifier, GateError> {
+    if let Some(id_digits) = id_part.strip_prefix("i=") {
+        if id_digits.is_empty() || !id_digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(codec_err(format!(
-                "OPC-UA NodeId `{raw}` has invalid namespace `{ns_digits}`"
+                "OPC-UA NodeId `{raw}` has invalid numeric identifier `{id_digits}`"
             )));
         }
-        let namespace = ns_digits.parse::<u16>().map_err(|err| {
+        let identifier = id_digits.parse::<u32>().map_err(|err| {
             codec_err(format!(
-                "OPC-UA NodeId `{raw}` namespace overflows u16: `{ns_digits}` ({err})"
+                "OPC-UA NodeId `{raw}` numeric identifier overflows u32: `{id_digits}` ({err})"
             ))
         })?;
-        if let Some(id_digits) = id_part.strip_prefix("i=") {
-            if id_digits.is_empty() || !id_digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(codec_err(format!(
-                    "OPC-UA NodeId `{raw}` has invalid numeric identifier `{id_digits}`"
-                )));
-            }
-            let identifier = id_digits.parse::<u32>().map_err(|err| {
-                codec_err(format!(
-                    "OPC-UA NodeId `{raw}` numeric identifier overflows u32: `{id_digits}` ({err})"
-                ))
-            })?;
-            return Ok(Self::Numeric {
-                namespace,
-                identifier,
-            });
-        }
-        if let Some(id_text) = id_part.strip_prefix("s=") {
-            if id_text.is_empty() {
-                return Err(codec_err(format!(
-                    "OPC-UA NodeId `{raw}` has empty string identifier"
-                )));
-            }
-            return Ok(Self::String {
-                namespace,
-                identifier: id_text.to_owned(),
-            });
-        }
-        if let Some(guid_text) = id_part.strip_prefix("g=") {
-            return Ok(Self::Guid {
-                namespace,
-                identifier: parse_guid(raw, guid_text)?,
-            });
-        }
-        if let Some(b64_text) = id_part.strip_prefix("b=") {
-            return Ok(Self::ByteString {
-                namespace,
-                identifier: decode_base64(raw, b64_text)?,
-            });
-        }
-        Err(codec_err(format!(
-            "OPC-UA NodeId `{raw}` has unsupported identifier type"
-        )))
+        return Ok(UaNodeIdentifier::Numeric(identifier));
     }
+    if let Some(id_text) = id_part.strip_prefix("s=") {
+        if id_text.is_empty() {
+            return Err(codec_err(format!(
+                "OPC-UA NodeId `{raw}` has empty string identifier"
+            )));
+        }
+        return Ok(UaNodeIdentifier::String(id_text.to_owned()));
+    }
+    if let Some(guid_text) = id_part.strip_prefix("g=") {
+        return Ok(UaNodeIdentifier::Guid(parse_guid(raw, guid_text)?));
+    }
+    if let Some(b64_text) = id_part.strip_prefix("b=") {
+        return Ok(UaNodeIdentifier::ByteString(decode_base64(raw, b64_text)?));
+    }
+    Err(codec_err(format!(
+        "OPC-UA NodeId `{raw}` has unsupported identifier type"
+    )))
+}
+
+fn fmt_guid(f: &mut fmt::Formatter<'_>, b: &[u8; 16]) -> fmt::Result {
+    write!(
+        f,
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15],
+    )
 }
 
 impl fmt::Display for UaNodeId {
@@ -1007,31 +1052,262 @@ impl fmt::Display for UaNodeId {
             } => write!(f, "ns={namespace};s={identifier}"),
             Self::Guid {
                 namespace,
-                identifier: b,
-            } => write!(
-                f,
-                "ns={namespace};g={:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                b[0],
-                b[1],
-                b[2],
-                b[3],
-                b[4],
-                b[5],
-                b[6],
-                b[7],
-                b[8],
-                b[9],
-                b[10],
-                b[11],
-                b[12],
-                b[13],
-                b[14],
-                b[15],
-            ),
+                identifier,
+            } => {
+                write!(f, "ns={namespace};g=")?;
+                fmt_guid(f, identifier)
+            }
             Self::ByteString {
                 namespace,
                 identifier,
             } => write!(f, "ns={namespace};b={}", encode_base64(identifier)),
+        }
+    }
+}
+
+/// Namespace-independent portion of an OPC-UA node identifier (`i=`, `s=`, `g=`, `b=`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UaNodeIdentifier {
+    /// Numeric identifier (`i=<u32>`).
+    Numeric(u32),
+    /// Non-empty string identifier (`s=<str>`).
+    String(String),
+    /// GUID identifier (`g=<uuid>`) in canonical RFC-4122 big-endian bytes.
+    Guid([u8; 16]),
+    /// Non-empty opaque byte-string identifier (`b=<base64>`).
+    ByteString(Vec<u8>),
+}
+
+impl UaNodeIdentifier {
+    /// Combines a cloned identifier with a resolved numeric namespace index.
+    #[must_use]
+    pub fn with_namespace(&self, namespace: u16) -> UaNodeId {
+        match self {
+            Self::Numeric(identifier) => UaNodeId::Numeric {
+                namespace,
+                identifier: *identifier,
+            },
+            Self::String(identifier) => UaNodeId::String {
+                namespace,
+                identifier: identifier.clone(),
+            },
+            Self::Guid(identifier) => UaNodeId::Guid {
+                namespace,
+                identifier: *identifier,
+            },
+            Self::ByteString(identifier) => UaNodeId::ByteString {
+                namespace,
+                identifier: identifier.clone(),
+            },
+        }
+    }
+
+    /// Consumes this identifier and combines it with a resolved numeric namespace index.
+    #[must_use]
+    pub fn into_node_id(self, namespace: u16) -> UaNodeId {
+        match self {
+            Self::Numeric(identifier) => UaNodeId::Numeric {
+                namespace,
+                identifier,
+            },
+            Self::String(identifier) => UaNodeId::String {
+                namespace,
+                identifier,
+            },
+            Self::Guid(identifier) => UaNodeId::Guid {
+                namespace,
+                identifier,
+            },
+            Self::ByteString(identifier) => UaNodeId::ByteString {
+                namespace,
+                identifier,
+            },
+        }
+    }
+}
+
+impl fmt::Display for UaNodeIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Numeric(identifier) => write!(f, "i={identifier}"),
+            Self::String(identifier) => write!(f, "s={identifier}"),
+            Self::Guid(identifier) => {
+                f.write_str("g=")?;
+                fmt_guid(f, identifier)
+            }
+            Self::ByteString(identifier) => write!(f, "b={}", encode_base64(identifier)),
+        }
+    }
+}
+
+/// Parsed policy node address supporting both numeric (`ns=`) and URI (`nsu=`) namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UaNodeTarget {
+    /// Concrete indexed node identifier (`ns=<u16>;<id>`).
+    Indexed(UaNodeId),
+    /// Namespace-URI-addressed node (`nsu=<namespace-uri>;<id>`), resolved per session.
+    NamespaceUri {
+        /// Stable OPC-UA namespace URI from the policy `node` field.
+        namespace_uri: String,
+        /// Namespace-independent node identifier (`i=`, `s=`, `g=`, or `b=`).
+        identifier: UaNodeIdentifier,
+    },
+}
+
+impl UaNodeTarget {
+    /// Parses `"ns=<u16>;<id>"` or `"nsu=<namespace-uri>;<id>"` strictly.
+    ///
+    /// Splits once on `;` so string identifiers containing embedded semicolons
+    /// are preserved intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] for empty, untrimmed, control-character,
+    /// missing-separator, invalid-prefix, empty/whitespace URI, or malformed
+    /// identifier inputs.
+    pub fn parse(raw: &str) -> Result<Self, GateError> {
+        validate_node_text(raw)?;
+        let Some((ns_part, id_part)) = raw.split_once(';') else {
+            return Err(codec_err(format!(
+                "OPC-UA NodeId `{raw}` is missing `;` separator"
+            )));
+        };
+        if let Some(ns_digits) = ns_part.strip_prefix("ns=") {
+            let namespace = parse_ns_index(raw, ns_digits)?;
+            let identifier = parse_node_identifier(raw, id_part)?;
+            return Ok(Self::Indexed(identifier.into_node_id(namespace)));
+        }
+        if let Some(uri) = ns_part.strip_prefix("nsu=") {
+            if uri.is_empty() || uri.chars().any(char::is_whitespace) {
+                return Err(codec_err(format!(
+                    "OPC-UA NodeId `{raw}` has empty or whitespace namespace URI"
+                )));
+            }
+            let identifier = parse_node_identifier(raw, id_part)?;
+            return Ok(Self::NamespaceUri {
+                namespace_uri: uri.to_owned(),
+                identifier,
+            });
+        }
+        Err(codec_err(format!(
+            "OPC-UA NodeId `{raw}` must start with `ns=` or `nsu=`"
+        )))
+    }
+}
+
+impl fmt::Display for UaNodeTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Indexed(node_id) => fmt::Display::fmt(node_id, f),
+            Self::NamespaceUri {
+                namespace_uri,
+                identifier,
+            } => write!(f, "nsu={namespace_uri};{identifier}"),
+        }
+    }
+}
+
+/// Validated per-session mapping from OPC-UA namespace URIs to numeric indexes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceTable {
+    uri_to_index: BTreeMap<String, u16>,
+}
+
+impl NamespaceTable {
+    /// Builds a validated [`NamespaceTable`] from a decoded `NamespaceArray` [`Variant`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if `variant` is not a
+    /// [`Variant::StringArray`] or fails entry validation.
+    pub fn from_variant(variant: &Variant) -> Result<Self, GateError> {
+        match variant {
+            Variant::StringArray(entries) => Self::from_entries(entries),
+            Variant::Boolean(_)
+            | Variant::SByte(_)
+            | Variant::Byte(_)
+            | Variant::Int16(_)
+            | Variant::UInt16(_)
+            | Variant::Int32(_)
+            | Variant::UInt32(_)
+            | Variant::Int64(_)
+            | Variant::UInt64(_)
+            | Variant::Float(_)
+            | Variant::Double(_)
+            | Variant::String(_)
+            | Variant::NodeId(_) => Err(codec_err(format!(
+                "OPC-UA NamespaceArray returned non-StringArray variant type ID {}",
+                variant.type_id()
+            ))),
+        }
+    }
+
+    /// Validates and indexes raw `NamespaceArray` string entries strictly.
+    ///
+    /// Rejects empty arrays, null entries, empty/whitespace/control-character
+    /// URIs, indexes exceeding `u16::MAX`, and duplicate/ambiguous URIs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] on any invalid or ambiguous table.
+    pub fn from_entries(entries: &[Option<String>]) -> Result<Self, GateError> {
+        if entries.is_empty() {
+            return Err(codec_err("OPC-UA NamespaceArray is empty"));
+        }
+        let mut uri_to_index = BTreeMap::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            let ns_index = u16::try_from(idx).map_err(|err| {
+                codec_err(format!(
+                    "OPC-UA NamespaceArray index {idx} overflows u16: {err}"
+                ))
+            })?;
+            let Some(uri) = entry.as_deref() else {
+                return Err(codec_err(format!(
+                    "OPC-UA NamespaceArray contains null entry at index {ns_index}"
+                )));
+            };
+            if uri.is_empty() || uri.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                return Err(codec_err(format!(
+                    "OPC-UA NamespaceArray contains malformed URI `{uri}` at index {ns_index}"
+                )));
+            }
+            if let Some(prev_index) = uri_to_index.insert(uri.to_owned(), ns_index) {
+                return Err(codec_err(format!(
+                    "OPC-UA NamespaceArray contains ambiguous duplicate URI `{uri}` at indices {prev_index} and {ns_index}"
+                )));
+            }
+        }
+        Ok(Self { uri_to_index })
+    }
+
+    /// Resolves an exact namespace URI to its numeric index in this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if `uri` is absent.
+    pub fn resolve_uri(&self, uri: &str) -> Result<u16, GateError> {
+        self.uri_to_index.get(uri).copied().ok_or_else(|| {
+            codec_err(format!(
+                "OPC-UA namespace URI `{uri}` not found in server NamespaceArray"
+            ))
+        })
+    }
+
+    /// Resolves a [`UaNodeTarget`] to a concrete [`UaNodeId`] using this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::ConnectorError`] if a `nsu=` URI is missing.
+    pub fn resolve_target(&self, target: &UaNodeTarget) -> Result<UaNodeId, GateError> {
+        match target {
+            UaNodeTarget::Indexed(node_id) => Ok(node_id.clone()),
+            UaNodeTarget::NamespaceUri {
+                namespace_uri,
+                identifier,
+            } => {
+                let namespace = self.resolve_uri(namespace_uri)?;
+                Ok(identifier.with_namespace(namespace))
+            }
         }
     }
 }
@@ -1491,10 +1767,14 @@ pub enum Variant {
     String(Option<String>),
     /// OPC-UA `NodeId` value (type ID 17), used when reading `AttributeId::DataType`.
     NodeId(UaNodeId),
+    /// One-dimensional OPC-UA UTF-8 string array (encoding byte `0x8C`), used
+    /// when reading `Server_NamespaceArray` (`ns=0;i=2255`).
+    StringArray(Vec<Option<String>>),
 }
 
 impl Variant {
-    /// Returns the OPC-UA built-in type ID byte for this variant.
+    /// Returns the OPC-UA built-in type ID byte (including the `0x80` array
+    /// flag for [`Variant::StringArray`]).
     #[must_use]
     pub const fn type_id(&self) -> u8 {
         match self {
@@ -1511,10 +1791,12 @@ impl Variant {
             Self::Double(_) => VARIANT_TYPE_DOUBLE,
             Self::String(_) => VARIANT_TYPE_STRING,
             Self::NodeId(_) => VARIANT_TYPE_NODE_ID,
+            Self::StringArray(_) => VARIANT_ENCODING_STRING_ARRAY,
         }
     }
 
-    /// Returns the scalar [`OpcuaScalarType`] for scalar variants, or `None` for `NodeId`.
+    /// Returns the scalar [`OpcuaScalarType`] for scalar variants, or `None`
+    /// for `NodeId` and `StringArray`.
     #[must_use]
     pub const fn scalar_type(&self) -> Option<OpcuaScalarType> {
         match self {
@@ -1530,7 +1812,7 @@ impl Variant {
             Self::Float(_) => Some(OpcuaScalarType::Float),
             Self::Double(_) => Some(OpcuaScalarType::Double),
             Self::String(_) => Some(OpcuaScalarType::String),
-            Self::NodeId(_) => None,
+            Self::NodeId(_) | Self::StringArray(_) => None,
         }
     }
 
@@ -1541,7 +1823,7 @@ impl Variant {
     ///
     /// Returns [`GateError::NonFiniteFloat`] for `NaN`/infinite floats, or
     /// [`GateError::ConnectorError`] for `UInt64 > i64::MAX`, a null string
-    /// variant, or a non-scalar `NodeId` variant.
+    /// variant, a `NodeId` variant, or a `StringArray` variant.
     pub fn to_tag_value(&self) -> Result<TagValue, GateError> {
         match self {
             Self::Boolean(v) => Ok(TagValue::Bool(*v)),
@@ -1560,6 +1842,9 @@ impl Variant {
             Self::String(Some(text)) => Ok(TagValue::String(text.clone())),
             Self::String(None) => Err(codec_err("OPC-UA string variant is null")),
             Self::NodeId(_) => Err(codec_err("OPC-UA NodeId variant is not a scalar tag value")),
+            Self::StringArray(_) => Err(codec_err(
+                "OPC-UA StringArray variant is not a scalar tag value",
+            )),
         }
     }
 
@@ -2414,6 +2699,233 @@ mod tests {
             assert!(
                 !alive.is_dead_session_or_channel(),
                 "expected {alive} not to be classified as dead session/channel"
+            );
+        }
+    }
+
+    #[test]
+    fn string_array_variant_roundtrips_and_rejects_invalid_encodings() {
+        let arr = Variant::StringArray(vec![
+            Some("http://opcfoundation.org/UA/".to_owned()),
+            None,
+            Some("urn:plant:filler".to_owned()),
+        ]);
+        assert_eq!(arr.type_id(), 0x8C);
+        assert_eq!(arr.scalar_type(), None);
+        assert!(matches!(
+            arr.to_tag_value(),
+            Err(GateError::ConnectorError { reason }) if reason.contains("StringArray")
+        ));
+
+        let mut writer = ByteWriter::new();
+        writer.write_variant(&arr).unwrap();
+        let mut cursor = ByteCursor::new(writer.as_slice());
+        assert_eq!(cursor.read_variant().unwrap(), arr);
+        assert_eq!(cursor.remaining(), 0);
+
+        let empty = Variant::StringArray(Vec::new());
+        let mut empty_w = ByteWriter::new();
+        empty_w.write_variant(&empty).unwrap();
+        assert_eq!(
+            ByteCursor::new(empty_w.as_slice()).read_variant().unwrap(),
+            empty
+        );
+
+        let mut null_arr = vec![0x8C];
+        null_arr.extend_from_slice(&(-1_i32).to_le_bytes());
+        assert_eq!(
+            ByteCursor::new(&null_arr).read_variant().unwrap(),
+            Variant::StringArray(Vec::new())
+        );
+
+        let over_len = i32::try_from(super::MAX_ARRAY_LEN.saturating_add(1)).unwrap();
+        let mut too_many = vec![0x8C];
+        too_many.extend_from_slice(&over_len.to_le_bytes());
+        assert!(matches!(
+            ByteCursor::new(&too_many).read_variant(),
+            Err(GateError::ConnectorError { .. })
+        ));
+
+        for unsupported in [0x81_u8, 0x86, 0xCC, 0x4C] {
+            assert!(matches!(
+                ByteCursor::new(&[unsupported, 0x00]).read_variant(),
+                Err(GateError::ConnectorError { .. })
+            ));
+        }
+
+        let mut truncated = vec![0x8C];
+        truncated.extend_from_slice(&2_i32.to_le_bytes());
+        let mut first = ByteWriter::new();
+        first.write_ua_string(Some("only-one")).unwrap();
+        truncated.extend_from_slice(first.as_slice());
+        assert!(matches!(
+            ByteCursor::new(&truncated).read_variant(),
+            Err(GateError::ConnectorError { .. })
+        ));
+    }
+
+    #[test]
+    fn node_target_parses_ns_and_nsu_across_all_identifier_kinds() {
+        use super::{UaNodeIdentifier, UaNodeTarget};
+
+        let cases = [
+            (
+                "ns=2;s=TankLevel",
+                UaNodeTarget::Indexed(UaNodeId::parse("ns=2;s=TankLevel").unwrap()),
+            ),
+            (
+                "ns=0;i=2255",
+                UaNodeTarget::Indexed(UaNodeId::numeric(0, 2255)),
+            ),
+            (
+                "nsu=urn:plant:filler;s=Line1;Tag=Speed",
+                UaNodeTarget::NamespaceUri {
+                    namespace_uri: "urn:plant:filler".to_owned(),
+                    identifier: UaNodeIdentifier::String("Line1;Tag=Speed".to_owned()),
+                },
+            ),
+            (
+                "nsu=http://opcfoundation.org/UA/;i=2255",
+                UaNodeTarget::NamespaceUri {
+                    namespace_uri: "http://opcfoundation.org/UA/".to_owned(),
+                    identifier: UaNodeIdentifier::Numeric(2255),
+                },
+            ),
+            (
+                "nsu=urn:plant:guid;g=72962b91-fa75-4ae6-8d28-b404dc7daf63",
+                UaNodeTarget::NamespaceUri {
+                    namespace_uri: "urn:plant:guid".to_owned(),
+                    identifier: UaNodeIdentifier::Guid([
+                        0x72, 0x96, 0x2b, 0x91, 0xfa, 0x75, 0x4a, 0xe6, 0x8d, 0x28, 0xb4, 0x04,
+                        0xdc, 0x7d, 0xaf, 0x63,
+                    ]),
+                },
+            ),
+            (
+                "nsu=urn:plant:opaque;b=AQIDBA==",
+                UaNodeTarget::NamespaceUri {
+                    namespace_uri: "urn:plant:opaque".to_owned(),
+                    identifier: UaNodeIdentifier::ByteString(vec![1, 2, 3, 4]),
+                },
+            ),
+        ];
+        for (raw, expected) in cases {
+            let parsed = UaNodeTarget::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+        }
+
+        let id = UaNodeIdentifier::String("Tag".to_owned());
+        assert_eq!(
+            id.with_namespace(3),
+            UaNodeId::String {
+                namespace: 3,
+                identifier: "Tag".to_owned(),
+            }
+        );
+        assert_eq!(
+            id.into_node_id(4),
+            UaNodeId::String {
+                namespace: 4,
+                identifier: "Tag".to_owned(),
+            }
+        );
+        assert_eq!(
+            UaNodeIdentifier::Numeric(7).with_namespace(1),
+            UaNodeId::numeric(1, 7)
+        );
+        assert_eq!(
+            UaNodeIdentifier::Guid([0xAA; 16]).with_namespace(2),
+            UaNodeId::guid(2, [0xAA; 16])
+        );
+        assert_eq!(
+            UaNodeIdentifier::ByteString(vec![9]).with_namespace(5),
+            UaNodeId::byte_string(5, vec![9])
+        );
+    }
+
+    #[test]
+    fn node_target_rejects_malformed_nsu_and_ns_inputs() {
+        use super::UaNodeTarget;
+
+        for bad in [
+            "",
+            " nsu=urn:a;s=X",
+            "nsu=urn:a;s=X\n",
+            "nsu=urn:a;s=X\t",
+            "nsu=urn:a",
+            "nsu=;s=Tag",
+            "nsu=urn:a b;s=Tag",
+            "nsu=urn:a;x=Tag",
+            "nsu=urn:a;s=",
+            "nsu=urn:a;i=",
+            "nsu=urn:a;g=1234",
+            "nsu=urn:a;b=",
+            "svr=1;nsu=urn:a;s=Tag",
+            "x=1;s=Tag",
+        ] {
+            assert!(
+                matches!(
+                    UaNodeTarget::parse(bad),
+                    Err(GateError::ConnectorError { .. })
+                ),
+                "expected error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_table_resolves_unique_uris_and_fails_closed() {
+        use super::{NamespaceTable, UaNodeTarget};
+
+        let table = NamespaceTable::from_variant(&Variant::StringArray(vec![
+            Some("http://opcfoundation.org/UA/".to_owned()),
+            Some("urn:server".to_owned()),
+            Some("urn:plant:filler".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(
+            table.resolve_uri("http://opcfoundation.org/UA/").unwrap(),
+            0
+        );
+        assert_eq!(table.resolve_uri("urn:plant:filler").unwrap(), 2);
+
+        let target = UaNodeTarget::parse("nsu=urn:plant:filler;s=Speed").unwrap();
+        assert_eq!(
+            table.resolve_target(&target).unwrap(),
+            UaNodeId::parse("ns=2;s=Speed").unwrap()
+        );
+        let indexed = UaNodeTarget::parse("ns=5;i=10").unwrap();
+        assert_eq!(
+            table.resolve_target(&indexed).unwrap(),
+            UaNodeId::numeric(5, 10)
+        );
+        assert!(matches!(
+            table.resolve_uri("urn:missing"),
+            Err(GateError::ConnectorError { reason }) if reason.contains("not found")
+        ));
+
+        for invalid in [
+            Variant::StringArray(Vec::new()),
+            Variant::StringArray(vec![Some("http://opcfoundation.org/UA/".to_owned()), None]),
+            Variant::StringArray(vec![Some(String::new())]),
+            Variant::StringArray(vec![Some("urn:bad uri".to_owned())]),
+            Variant::StringArray(vec![Some("urn:bad\turi".to_owned())]),
+            Variant::StringArray(vec![Some("urn:bad\x07uri".to_owned())]),
+            Variant::StringArray(vec![
+                Some("http://opcfoundation.org/UA/".to_owned()),
+                Some("urn:dup".to_owned()),
+                Some("urn:dup".to_owned()),
+            ]),
+            Variant::String(Some("urn:not-array".to_owned())),
+            Variant::Int32(42),
+        ] {
+            assert!(
+                matches!(
+                    NamespaceTable::from_variant(&invalid),
+                    Err(GateError::ConnectorError { .. })
+                ),
+                "expected error for {invalid:?}"
             );
         }
     }

@@ -93,6 +93,9 @@ pub const NODE_USERNAME_IDENTITY_TOKEN: u32 = 324;
 /// Standard OPC-UA binary encoding `NodeId` for `X509IdentityToken`.
 pub const NODE_X509_IDENTITY_TOKEN: u32 = 327;
 
+/// Standard OPC-UA numeric `NodeId` (`ns=0;i=2255`) for `Server_NamespaceArray`.
+pub const NODE_SERVER_NAMESPACE_ARRAY: u32 = 2255;
+
 /// Standard OPC-UA `Value` attribute identifier.
 pub const ATTRIBUTE_ID_VALUE: u32 = 13;
 

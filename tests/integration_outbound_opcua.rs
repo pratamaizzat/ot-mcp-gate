@@ -2155,4 +2155,345 @@ mod tests {
         connector_r.shutdown().await;
         srv_r.abort();
     }
+
+    fn make_ns_array(entries: &[Option<&str>]) -> Variant {
+        Variant::StringArray(entries.iter().map(|opt| opt.map(str::to_owned)).collect())
+    }
+
+    fn sample_nsu_nodes() -> std::collections::BTreeMap<UaNodeId, Variant> {
+        let mut nodes = std::collections::BTreeMap::new();
+        drop(nodes.insert(
+            UaNodeId::numeric(
+                0,
+                ot_mcp_gate_outbound::opcua::protocol::NODE_SERVER_NAMESPACE_ARRAY,
+            ),
+            make_ns_array(&[
+                Some("http://opcfoundation.org/UA/"),
+                Some("urn:server"),
+                Some("urn:plant:filler"),
+            ]),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;s=Line1;Tag=Speed").unwrap(),
+            Variant::Float(12.5),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;s=ValveSP").unwrap(),
+            Variant::Int32(10),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;i=1001").unwrap(),
+            Variant::UInt32(250),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;g=72962b91-fa75-4ae6-8d28-b404dc7daf63").unwrap(),
+            Variant::Int64(404),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;b=AQIDBA==").unwrap(),
+            Variant::Double(19.5),
+        ));
+        nodes
+    }
+
+    #[tokio::test]
+    async fn nsu_roundtrips_all_id_forms_embedded_semicolon_and_strict_widths() {
+        let cfg = MockServerConfig::new(sample_nsu_nodes(), None).with_strict_write_types(true);
+        let (uri, server) = spawn_mock_server(cfg).await;
+        let connector = OpcuaConnector::default();
+
+        connector
+            .write(
+                &uri,
+                "nsu=urn:plant:filler;s=Line1;Tag=Speed",
+                &TagValue::float64(88.25).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(
+                    &uri,
+                    "nsu=urn:plant:filler;s=Line1;Tag=Speed",
+                    DataType::Float64
+                )
+                .await
+                .unwrap(),
+            TagValue::float64(88.25).unwrap()
+        );
+
+        connector
+            .write(&uri, "nsu=urn:plant:filler;s=ValveSP", &TagValue::Int64(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=ValveSP", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(42)
+        );
+
+        connector
+            .write(&uri, "nsu=urn:plant:filler;i=1001", &TagValue::Int64(900))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;i=1001", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(900)
+        );
+
+        let guid = "nsu=urn:plant:filler;g=72962b91-fa75-4ae6-8d28-b404dc7daf63";
+        connector
+            .write(&uri, guid, &TagValue::Int64(505))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector.read(&uri, guid, DataType::Int64).await.unwrap(),
+            TagValue::Int64(505)
+        );
+
+        let opaque = "nsu=urn:plant:filler;b=AQIDBA==";
+        connector
+            .write(&uri, opaque, &TagValue::float64(25.75).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, opaque, DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(25.75).unwrap()
+        );
+
+        connector.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nsu_re_resolves_after_shutdown_when_namespace_array_reorders() {
+        use ot_mcp_gate_outbound::opcua::protocol::NODE_SERVER_NAMESPACE_ARRAY;
+
+        let mut nodes = std::collections::BTreeMap::new();
+        let ns_node = UaNodeId::numeric(0, NODE_SERVER_NAMESPACE_ARRAY);
+        drop(nodes.insert(
+            ns_node.clone(),
+            make_ns_array(&[
+                Some("http://opcfoundation.org/UA/"),
+                Some("urn:server"),
+                Some("urn:plant:filler"),
+            ]),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=2;s=SharedTag").unwrap(),
+            Variant::Int32(222),
+        ));
+        drop(nodes.insert(
+            UaNodeId::parse("ns=3;s=SharedTag").unwrap(),
+            Variant::Float(333.5),
+        ));
+
+        let cfg = MockServerConfig::new(nodes, None).with_strict_write_types(true);
+        let shared = std::sync::Arc::clone(&cfg.nodes);
+        let (uri, server) = spawn_mock_server(cfg).await;
+        let connector = OpcuaConnector::default();
+
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=SharedTag", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(222)
+        );
+        connector
+            .write(
+                &uri,
+                "nsu=urn:plant:filler;s=SharedTag",
+                &TagValue::Int64(225),
+            )
+            .await
+            .unwrap();
+        connector.shutdown().await;
+
+        drop(shared.lock().unwrap().insert(
+            ns_node,
+            make_ns_array(&[
+                Some("http://opcfoundation.org/UA/"),
+                Some("urn:server"),
+                Some("urn:other"),
+                Some("urn:plant:filler"),
+            ]),
+        ));
+
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=SharedTag", DataType::Float64)
+                .await
+                .unwrap(),
+            TagValue::float64(333.5).unwrap()
+        );
+        connector
+            .write(
+                &uri,
+                "nsu=urn:plant:filler;s=SharedTag",
+                &TagValue::float64(444.25).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        connector.shutdown().await;
+        server.abort();
+
+        let store = shared.lock().unwrap();
+        assert_eq!(
+            store.get(&UaNodeId::parse("ns=2;s=SharedTag").unwrap()),
+            Some(&Variant::Int32(225))
+        );
+        assert_eq!(
+            store.get(&UaNodeId::parse("ns=3;s=SharedTag").unwrap()),
+            Some(&Variant::Float(444.25))
+        );
+        drop(store);
+    }
+
+    #[tokio::test]
+    async fn nsu_fail_closed_invalid_namespace_tables_perform_zero_writes() {
+        use ot_mcp_gate_outbound::opcua::protocol::NODE_SERVER_NAMESPACE_ARRAY;
+
+        let ns_node = UaNodeId::numeric(0, NODE_SERVER_NAMESPACE_ARRAY);
+        let invalid_cases: Vec<(Option<Variant>, &str)> = vec![
+            (None, "0x80340000"),
+            (
+                Some(make_ns_array(&[Some("http://opcfoundation.org/UA/")])),
+                "not found",
+            ),
+            (
+                Some(make_ns_array(&[Some("http://opcfoundation.org/UA/"), None])),
+                "null entry",
+            ),
+            (Some(make_ns_array(&[])), "empty"),
+            (Some(make_ns_array(&[Some("urn:bad uri")])), "malformed URI"),
+            (
+                Some(make_ns_array(&[
+                    Some("http://opcfoundation.org/UA/"),
+                    Some("urn:dup"),
+                    Some("urn:dup"),
+                ])),
+                "ambiguous duplicate URI",
+            ),
+        ];
+
+        for (ns_entry, expected_fragment) in invalid_cases {
+            let mut nodes = sample_nodes();
+            if let Some(variant) = ns_entry {
+                drop(nodes.insert(ns_node.clone(), variant));
+            }
+            let cfg = MockServerConfig::new(nodes, None).with_strict_write_types(true);
+            let shared = std::sync::Arc::clone(&cfg.nodes);
+            let (uri, server) = spawn_mock_server(cfg).await;
+            let connector = OpcuaConnector::default();
+
+            let err = connector
+                .write(
+                    &uri,
+                    "nsu=urn:missing;s=ValveSetpoint",
+                    &TagValue::Int64(999),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, GateError::ConnectorError { ref reason } if reason.contains(expected_fragment)),
+                "expected `{expected_fragment}`, got {err:?}"
+            );
+            assert_eq!(
+                shared
+                    .lock()
+                    .unwrap()
+                    .get(&UaNodeId::parse("ns=2;s=ValveSetpoint").unwrap()),
+                Some(&Variant::Int64(10))
+            );
+            connector.shutdown().await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn nsu_roundtrips_over_secured_basic256sha256_channel() {
+        use ot_mcp_gate_outbound::opcua::{OpcuaSecurityMode, OpcuaSecurityPolicy};
+
+        let client = build_ephemeral_identity("urn:ot-mcp-gate:client");
+        let server = build_ephemeral_identity("urn:ot-mcp-gate:server");
+        let mut cfg = base_secure_mock_cfg(
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            &server,
+            &client,
+        );
+        cfg.nodes = std::sync::Arc::new(std::sync::Mutex::new(sample_nsu_nodes()));
+        let (uri, srv) = spawn_secure_mock_server(cfg).await;
+        let connector = make_secure_anon_connector(
+            &client,
+            server.cert_der,
+            OpcuaSecurityPolicy::Basic256Sha256,
+            OpcuaSecurityMode::SignAndEncrypt,
+            None,
+        );
+
+        connector
+            .write(&uri, "nsu=urn:plant:filler;s=ValveSP", &TagValue::Int64(77))
+            .await
+            .unwrap();
+        assert_eq!(
+            connector
+                .read(&uri, "nsu=urn:plant:filler;s=ValveSP", DataType::Int64)
+                .await
+                .unwrap(),
+            TagValue::Int64(77)
+        );
+        connector.shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn nsu_post_send_write_drop_returns_outcome_unknown_without_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri =
+            EndpointUri::parse(&format!("opcua://{}", listener.local_addr().unwrap())).unwrap();
+        let drop_armed = Arc::new(AtomicBool::new(true));
+        let writes_seen = Arc::new(AtomicUsize::new(0));
+        let cfg = MockServerConfig::new(sample_nsu_nodes(), None).with_strict_write_types(true);
+        let drop_srv = Arc::clone(&drop_armed);
+        let writes_srv = Arc::clone(&writes_seen);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _res = serve_connection_dropping_after_svc(
+                    stream,
+                    cfg.clone(),
+                    NODE_WRITE_REQUEST,
+                    Arc::clone(&drop_srv),
+                    Arc::clone(&writes_srv),
+                )
+                .await;
+            }
+        });
+
+        let connector = OpcuaConnector::default();
+        let err = connector
+            .write(&uri, "nsu=urn:plant:filler;s=ValveSP", &TagValue::Int64(55))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GateError::WriteOutcomeUnknown { .. }));
+        assert_eq!(writes_seen.load(Ordering::SeqCst), 1);
+        connector.shutdown().await;
+        srv.abort();
+    }
 }
