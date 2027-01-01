@@ -160,6 +160,35 @@
     return el("span", "breaker-badge breaker-neutral", "UNKNOWN");
   }
 
+  function normalizeHealthStatus(rawStatus) {
+    const lower = String(rawStatus || "").toLowerCase();
+    if (lower === "healthy" || lower === "degraded" || lower === "unhealthy") {
+      return lower;
+    }
+    return "unknown";
+  }
+
+  function createHealthBadge(rawStatus) {
+    const normalized = normalizeHealthStatus(rawStatus);
+    if (normalized === "healthy") {
+      return el("span", "status-pill pill-safe", "HEALTHY");
+    }
+    if (normalized === "degraded") {
+      return el("span", "status-pill pill-warn", "DEGRADED");
+    }
+    if (normalized === "unhealthy") {
+      return el("span", "status-pill pill-danger", "UNHEALTHY");
+    }
+    return el("span", "status-pill pill-neutral", "UNKNOWN");
+  }
+
+  function formatLastSuccess(epochMs) {
+    if (typeof epochMs === "number" && epochMs > 0) {
+      return "Last OK: " + formatUtcTimestamp(epochMs);
+    }
+    return "Last OK: never";
+  }
+
   function createStatePill(rawState) {
     const lower = String(rawState || "pending").toLowerCase();
     if (lower === "executed" || lower === "approved") {
@@ -559,6 +588,7 @@
 
     let openCount = 0;
     let halfOpenCount = 0;
+    let degradedCount = 0;
     assets.forEach((a) => {
       const b = normalizeBreakerState(a.breaker_state);
       if (b === "open") {
@@ -566,16 +596,20 @@
       } else if (b === "half_open") {
         halfOpenCount += 1;
       }
+      if (normalizeHealthStatus(a.health_status) === "degraded") {
+        degradedCount += 1;
+      }
     });
     if (breakersVal && breakersSub) {
       if (openCount === 0 && halfOpenCount === 0) {
         breakersVal.textContent = "ALL CLOSED";
-        breakersVal.className = "kpi-value mono tone-safe";
+        breakersVal.className = degradedCount > 0 ? "kpi-value mono tone-warn" : "kpi-value mono tone-safe";
       } else {
         breakersVal.textContent = String(openCount) + " OPEN / " + String(halfOpenCount) + " PROBE";
         breakersVal.className = openCount > 0 ? "kpi-value mono tone-danger" : "kpi-value mono tone-warn";
       }
-      breakersSub.textContent = String(assets.length) + " monitored outbound endpoints";
+      const baseSub = String(assets.length) + " monitored outbound endpoints";
+      breakersSub.textContent = degradedCount > 0 ? baseSub + " \u00b7 " + String(degradedCount) + " degraded" : baseSub;
     }
 
     if (hitlVal && hitlSub) {
@@ -592,7 +626,7 @@
       if (assets.length === 0) {
         const tr = el("tr");
         const td = el("td", "empty-cell", "No allowlisted assets reported.");
-        td.setAttribute("colspan", "5");
+        td.setAttribute("colspan", "6");
         tr.appendChild(td);
         tbody.appendChild(tr);
       } else {
@@ -605,6 +639,12 @@
           const burst = asset.burst !== undefined ? String(asset.burst) : "-";
           const coalesce = asset.coalesce_window_ms !== undefined ? String(asset.coalesce_window_ms) : "-";
           tr.appendChild(el("td", "mono", rps + " req/s (burst " + burst + ", coalesce " + coalesce + "ms)"));
+          const tdHealth = el("td");
+          const healthWrap = el("div", "health-cell");
+          healthWrap.appendChild(createHealthBadge(asset.health_status));
+          healthWrap.appendChild(el("span", "health-last-ok mono", formatLastSuccess(asset.last_success_at_utc_ms)));
+          tdHealth.appendChild(healthWrap);
+          tr.appendChild(tdHealth);
           const tdBreaker = el("td");
           tdBreaker.appendChild(createBreakerBadge(asset.breaker_state));
           tr.appendChild(tdBreaker);
@@ -990,9 +1030,10 @@
       const leaf = segments.length > 0 ? segments.slice(Math.min(2, segments.length - 1)).join("/") : pathStr;
       row.appendChild(el("span", "tree-row-path", leaf + "  (" + pathStr + ")"));
       const brk = normalizeBreakerState(asset.breaker_state).toUpperCase();
+      const hlth = normalizeHealthStatus(asset.health_status).toUpperCase();
       const ro = asset.read_only_tag_count !== undefined ? String(asset.read_only_tag_count) : "0";
       const rw = asset.writable_tag_count !== undefined ? String(asset.writable_tag_count) : "0";
-      row.appendChild(el("span", "tree-row-meta", "[" + String(asset.scheme || "ot") + " \u00b7 " + brk + "] RO:" + ro + " W:" + rw));
+      row.appendChild(el("span", "tree-row-meta", "[" + String(asset.scheme || "ot") + " \u00b7 " + hlth + " \u00b7 " + brk + "] RO:" + ro + " W:" + rw));
 
       row.addEventListener("click", () => {
         selectAsset(pathStr);
@@ -1004,6 +1045,7 @@
   function renderSelectedAssetDetail() {
     const pathEl = byId("selected-asset-path");
     const metaEl = byId("selected-asset-meta");
+    const healthEl = byId("selected-asset-health");
     const breakerEl = byId("selected-asset-breaker");
     const tagCountEl = byId("selected-tag-count");
     const tbody = byId("browser-tags-tbody");
@@ -1015,6 +1057,10 @@
       }
       if (metaEl) {
         metaEl.textContent = "Click an asset node on the left to inspect its allowlisted tags.";
+      }
+      if (healthEl) {
+        healthEl.className = "status-pill pill-neutral";
+        healthEl.textContent = "UNKNOWN";
       }
       if (breakerEl) {
         breakerEl.className = "breaker-badge breaker-neutral";
@@ -1046,7 +1092,15 @@
         parts.push(String(ovAsset.max_polls_per_second) + " req/s (burst " + String(ovAsset.burst) + ")");
         parts.push("coalesce " + String(ovAsset.coalesce_window_ms) + "ms");
       }
+      const fails = asset.consecutive_failures !== undefined ? String(asset.consecutive_failures) : "0";
+      parts.push("failures " + fails);
+      parts.push(formatLastSuccess(asset.last_success_at_utc_ms));
       metaEl.textContent = parts.join(" | ");
+    }
+    if (healthEl) {
+      const replacementHealth = createHealthBadge(asset.health_status);
+      healthEl.className = replacementHealth.className;
+      healthEl.textContent = replacementHealth.textContent;
     }
     if (breakerEl) {
       const replacement = createBreakerBadge(asset.breaker_state);

@@ -304,6 +304,7 @@ mod tests {
 
     struct TestGate {
         gate: Arc<GateService>,
+        connector: Arc<FakeConnector>,
         clock: Arc<TestClock>,
         audit: Arc<MemoryAudit>,
         notifier: Arc<RecordingNotifier>,
@@ -339,6 +340,7 @@ mod tests {
         );
         TestGate {
             gate,
+            connector,
             clock,
             audit,
             notifier,
@@ -1024,6 +1026,7 @@ mod tests {
         );
         TestGate {
             gate,
+            connector,
             clock,
             audit,
             notifier,
@@ -1124,5 +1127,77 @@ mod tests {
         .unwrap();
         assert_eq!(reverse["isError"], true);
         assert_eq!(reverse["structuredContent"]["code"], "type_mismatch");
+    }
+
+    async fn query_acme_asset(gate: &Arc<dyn GateInbound>) -> Value {
+        let resp = call_tool(
+            Arc::clone(gate),
+            "list_assets",
+            args(&json!({ "prefix": "acme" })),
+            "c",
+        )
+        .await
+        .unwrap();
+        resp["structuredContent"]["assets"][0].clone()
+    }
+
+    async fn read_acme_temp(gate: &Arc<dyn GateInbound>, expect_err: bool) {
+        let resp = call_tool(
+            Arc::clone(gate),
+            "read_tag",
+            args(&json!({ "asset_path": "acme/plant1/line1", "tag": "temp" })),
+            "c",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["isError"], expect_err);
+    }
+
+    #[tokio::test]
+    async fn list_assets_exposes_health_status_failures_last_success_and_clarifies_healthy() {
+        let descriptors = ot_mcp_gate_inbound::mcp::tools::tool_descriptors();
+        let desc = descriptors
+            .iter()
+            .find(|item| item["name"] == "list_assets")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.contains("healthy"));
+        assert!(desc.contains("health_status"));
+        assert!(desc.contains("circuit breaker"));
+
+        let env = make_gate(PolicyMode::ReadOnly, 4);
+        let gate_dyn: Arc<dyn GateInbound> = env.gate;
+
+        let a0 = query_acme_asset(&gate_dyn).await;
+        assert_eq!(a0["health_status"], "unknown");
+        assert_eq!(a0["consecutive_failures"], 0);
+        assert!(a0["last_success_at_utc_ms"].is_null());
+        assert_eq!(a0["breaker_state"], "closed");
+        assert_eq!(a0["healthy"], true);
+
+        read_acme_temp(&gate_dyn, false).await;
+        let a1 = query_acme_asset(&gate_dyn).await;
+        assert_eq!(a1["health_status"], "healthy");
+        assert_eq!(a1["consecutive_failures"], 0);
+        assert_eq!(a1["last_success_at_utc_ms"], 10_000);
+        assert_eq!(a1["healthy"], true);
+
+        env.connector.fail_reads.store(true, Ordering::SeqCst);
+        read_acme_temp(&gate_dyn, true).await;
+        let a2 = query_acme_asset(&gate_dyn).await;
+        assert_eq!(a2["health_status"], "degraded");
+        assert_eq!(a2["consecutive_failures"], 1);
+        assert_eq!(a2["last_success_at_utc_ms"], 10_000);
+        assert_eq!(a2["healthy"], true);
+
+        read_acme_temp(&gate_dyn, true).await;
+        read_acme_temp(&gate_dyn, true).await;
+        let a3 = query_acme_asset(&gate_dyn).await;
+        assert_eq!(a3["health_status"], "unhealthy");
+        assert_eq!(a3["consecutive_failures"], 3);
+        assert_eq!(a3["last_success_at_utc_ms"], 10_000);
+        assert_eq!(a3["breaker_state"], "open");
+        assert_eq!(a3["healthy"], false);
     }
 }

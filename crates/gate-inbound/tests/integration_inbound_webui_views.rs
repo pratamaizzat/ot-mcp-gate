@@ -15,8 +15,8 @@ mod tests {
     use ot_mcp_gate_core::domain::hitl::{ApprovalId, HitlRequest};
     use ot_mcp_gate_core::domain::isa95::{Isa95Path, Isa95Prefix};
     use ot_mcp_gate_core::domain::policy::{
-        ApprovalMode, AssetHealth, AssetPolicy, AssetSummary, EndpointUri, Policy, PolicyMode,
-        ProtocolScheme, TagAccess, TagPolicy, TagSummary,
+        ApprovalMode, AssetHealth, AssetHealthStatus, AssetPolicy, AssetSummary, EndpointUri,
+        Policy, PolicyMode, ProtocolScheme, TagAccess, TagPolicy, TagSummary,
     };
     use ot_mcp_gate_core::domain::tag::{DataType, TagName, TagValue, ValueBounds};
     use ot_mcp_gate_core::ports::future::BoxFuture;
@@ -125,6 +125,9 @@ mod tests {
                         read_only_tag_count: ro,
                         writable_tag_count: rw,
                         breaker_state: "closed".to_owned(),
+                        consecutive_failures: 1,
+                        health_status: AssetHealthStatus::Degraded,
+                        last_success_at_utc_ms: Some(1_700_000_000_000),
                         healthy: true,
                     }
                 })
@@ -252,6 +255,8 @@ mod tests {
                     },
                     read_only_tag_count: 1,
                     writable_tag_count: 1,
+                    health_status: AssetHealthStatus::Degraded,
+                    last_success_at_utc_ms: Some(1_700_000_000_000),
                     healthy: true,
                 },
                 AssetHealth {
@@ -272,6 +277,8 @@ mod tests {
                     },
                     read_only_tag_count: 1,
                     writable_tag_count: 0,
+                    health_status: AssetHealthStatus::Unhealthy,
+                    last_success_at_utc_ms: None,
                     healthy: false,
                 },
             ];
@@ -447,7 +454,15 @@ mod tests {
         assert_eq!(overview["recent_audit"].as_array().unwrap().len(), 3);
         assert_eq!(overview["assets"][0]["breaker_state"], "closed");
         assert_eq!(overview["assets"][0]["consecutive_failures"], 1);
+        assert_eq!(overview["assets"][0]["health_status"], "degraded");
+        assert_eq!(
+            overview["assets"][0]["last_success_at_utc_ms"],
+            1_700_000_000_000_u64
+        );
+        assert_eq!(overview["assets"][0]["healthy"], true);
         assert_eq!(overview["assets"][1]["breaker_state"], "open");
+        assert_eq!(overview["assets"][1]["health_status"], "unhealthy");
+        assert!(overview["assets"][1]["last_success_at_utc_ms"].is_null());
         assert_eq!(overview["assets"][1]["healthy"], false);
 
         let (assets_status, assets) = send_json(
@@ -462,6 +477,13 @@ mod tests {
         assert_eq!(assets_status, StatusCode::OK);
         assert_eq!(assets["items"].as_array().unwrap().len(), 1);
         assert_eq!(assets["items"][0]["path"], "acme/plant1/line1");
+        assert_eq!(assets["items"][0]["health_status"], "degraded");
+        assert_eq!(assets["items"][0]["consecutive_failures"], 1);
+        assert_eq!(
+            assets["items"][0]["last_success_at_utc_ms"],
+            1_700_000_000_000_u64
+        );
+        assert_eq!(assets["items"][0]["healthy"], true);
 
         let (bad_prefix_status, _) = send_json(
             router.clone(),
@@ -701,5 +723,51 @@ mod tests {
         assert_eq!(verify_status, StatusCode::OK);
         assert_eq!(verify_json["verified"], false);
         assert_eq!(verify_json["failing_line"], 3);
+    }
+
+    #[tokio::test]
+    async fn embedded_ui_assets_include_health_status_badges_and_last_ok_markers() {
+        let services = WebUiServices {
+            gate: Arc::new(ViewsFakeGate::new()),
+            yaml_codec: Arc::new(ViewsYamlCodec),
+            audit_query: Arc::new(ViewsAuditQuery {
+                chain_verified: Mutex::new(true),
+            }),
+            event_hub: Arc::new(WebUiEventHub::default()),
+        };
+        let router = build_web_ui_router(WebUiConfig::default(), services);
+
+        let fetch_text = |uri: &'static str| {
+            let router = router.clone();
+            async move {
+                let resp = router
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::HOST, "127.0.0.1:8787")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+
+        let html = fetch_text("/").await;
+        assert!(html.contains("<th>HEALTH</th>"));
+        assert!(html.contains("selected-asset-health"));
+        assert!(html.contains("colspan=\"6\""));
+
+        let js = fetch_text("/app.js").await;
+        assert!(js.contains("createHealthBadge"));
+        assert!(js.contains("Last OK:"));
+        assert!(js.contains("pill-neutral"));
+
+        let css = fetch_text("/app.css").await;
+        assert!(css.contains(".pill-neutral"));
+        assert!(css.contains(".health-cell"));
     }
 }

@@ -39,7 +39,7 @@ fn descriptor(name: &str, description: &str, schema: Value) -> Value {
 fn list_assets_descriptor() -> Value {
     descriptor(
         "list_assets",
-        "List allowlisted ISA-95 assets matching an optional prefix filter.",
+        "List allowlisted ISA-95 assets matching an optional prefix filter. Note: `healthy` is a legacy boolean reflecting only whether the circuit breaker is closed; inspect `health_status` (`unknown`, `healthy`, `degraded`, `unhealthy`), `consecutive_failures`, and `last_success_at_utc_ms` for operational health.",
         json!({
             "type": "object",
             "properties": {
@@ -464,6 +464,9 @@ fn asset_summary_json(asset: &AssetSummary) -> Value {
         "read_only_tag_count": asset.read_only_tag_count,
         "writable_tag_count": asset.writable_tag_count,
         "breaker_state": asset.breaker_state,
+        "consecutive_failures": asset.consecutive_failures,
+        "health_status": asset.health_status.as_str(),
+        "last_success_at_utc_ms": asset.last_success_at_utc_ms,
         "healthy": asset.healthy,
     })
 }

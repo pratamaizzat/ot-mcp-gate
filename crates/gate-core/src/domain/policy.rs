@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use super::circuit_breaker::BreakerStatusSnapshot;
+use super::circuit_breaker::{BreakerState, BreakerStatusSnapshot};
 use super::error::GateError;
 use super::isa95::{Isa95Path, Isa95Prefix};
 use super::tag::{DataType, TagName, ValueBounds};
@@ -676,6 +676,57 @@ impl Policy {
     }
 }
 
+/// Operational asset health status derived from circuit breaker state and last success time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetHealthStatus {
+    /// No real OT read or write call has succeeded or failed yet (or state was reset).
+    Unknown,
+    /// The circuit breaker is closed with zero consecutive failures after at least one success.
+    Healthy,
+    /// The circuit breaker is still closed but consecutive failures are non-zero.
+    Degraded,
+    /// The circuit breaker is open or half-open.
+    Unhealthy,
+}
+
+impl AssetHealthStatus {
+    /// Derives operational health status from the breaker state and optional last success time.
+    #[must_use]
+    pub const fn from_breaker(state: BreakerState, last_success_at_utc_ms: Option<u64>) -> Self {
+        match state {
+            BreakerState::Open { .. } | BreakerState::HalfOpen { .. } => Self::Unhealthy,
+            BreakerState::Closed {
+                consecutive_failures,
+            } => {
+                if consecutive_failures > 0 {
+                    Self::Degraded
+                } else if last_success_at_utc_ms.is_some() {
+                    Self::Healthy
+                } else {
+                    Self::Unknown
+                }
+            }
+        }
+    }
+
+    /// Returns the canonical lowercase status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+impl fmt::Display for AssetHealthStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Read-only asset health projection exposing rate budget and breaker telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetHealth {
@@ -701,7 +752,11 @@ pub struct AssetHealth {
     pub read_only_tag_count: usize,
     /// Number of writable HITL-gated allowlisted tags.
     pub writable_tag_count: usize,
-    /// Whether the asset circuit breaker is currently `Closed`.
+    /// Derived operational health status (`unknown`, `healthy`, `degraded`, or `unhealthy`).
+    pub health_status: AssetHealthStatus,
+    /// UTC epoch milliseconds of the most recent successful real OT read or write, if any.
+    pub last_success_at_utc_ms: Option<u64>,
+    /// Legacy boolean reflecting only whether the asset circuit breaker is currently `Closed`.
     pub healthy: bool,
 }
 
@@ -724,7 +779,13 @@ pub struct AssetSummary {
     pub writable_tag_count: usize,
     /// Current circuit breaker state label (`closed`, `open`, or `half_open`).
     pub breaker_state: String,
-    /// Whether the asset is healthy (`closed`).
+    /// Consecutive failures since the last success (or `failure_threshold` when open/half-open).
+    pub consecutive_failures: u32,
+    /// Derived operational health status (`unknown`, `healthy`, `degraded`, or `unhealthy`).
+    pub health_status: AssetHealthStatus,
+    /// UTC epoch milliseconds of the most recent successful real OT read or write, if any.
+    pub last_success_at_utc_ms: Option<u64>,
+    /// Legacy boolean reflecting only whether the asset circuit breaker is currently `Closed`.
     pub healthy: bool,
 }
 
@@ -752,10 +813,11 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ApprovalMode, AssetConnectionPolicy, AssetPolicy, ConnectionProfileName,
+        ApprovalMode, AssetConnectionPolicy, AssetHealthStatus, AssetPolicy, ConnectionProfileName,
         DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, DEFAULT_MAX_READ_BATCH_SIZE,
         EndpointUri, Policy, PolicyMode, ProtocolScheme, TagAccess, TagPolicy,
     };
+    use crate::domain::circuit_breaker::{BreakerState, MonotonicMillis};
     use crate::domain::error::GateError;
     use crate::domain::isa95::{Isa95Path, Isa95Prefix};
     use crate::domain::tag::{DataType, TagName, ValueBounds};
@@ -1074,5 +1136,55 @@ mod tests {
             )
             .unwrap(),
         );
+    }
+
+    #[test]
+    fn asset_health_status_derives_from_breaker_and_last_success() {
+        let closed_zero = BreakerState::Closed {
+            consecutive_failures: 0,
+        };
+        let closed_failing = BreakerState::Closed {
+            consecutive_failures: 1,
+        };
+        let open = BreakerState::Open {
+            opened_at: MonotonicMillis::new(50),
+        };
+        let half_open = BreakerState::HalfOpen {
+            probe_in_flight: true,
+        };
+
+        assert_eq!(
+            AssetHealthStatus::from_breaker(closed_zero, None),
+            AssetHealthStatus::Unknown
+        );
+        assert_eq!(
+            AssetHealthStatus::from_breaker(closed_zero, Some(1_000)),
+            AssetHealthStatus::Healthy
+        );
+        assert_eq!(
+            AssetHealthStatus::from_breaker(closed_failing, None),
+            AssetHealthStatus::Degraded
+        );
+        assert_eq!(
+            AssetHealthStatus::from_breaker(closed_failing, Some(1_000)),
+            AssetHealthStatus::Degraded
+        );
+        assert_eq!(
+            AssetHealthStatus::from_breaker(open, Some(1_000)),
+            AssetHealthStatus::Unhealthy
+        );
+        assert_eq!(
+            AssetHealthStatus::from_breaker(half_open, None),
+            AssetHealthStatus::Unhealthy
+        );
+
+        assert_eq!(AssetHealthStatus::Unknown.as_str(), "unknown");
+        assert_eq!(AssetHealthStatus::Healthy.as_str(), "healthy");
+        assert_eq!(AssetHealthStatus::Degraded.as_str(), "degraded");
+        assert_eq!(AssetHealthStatus::Unhealthy.as_str(), "unhealthy");
+        assert_eq!(AssetHealthStatus::Unknown.to_string(), "unknown");
+        assert_eq!(AssetHealthStatus::Healthy.to_string(), "healthy");
+        assert_eq!(AssetHealthStatus::Degraded.to_string(), "degraded");
+        assert_eq!(AssetHealthStatus::Unhealthy.to_string(), "unhealthy");
     }
 }
