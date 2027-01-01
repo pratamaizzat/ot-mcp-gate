@@ -131,13 +131,14 @@
                       <th>ISA-95 PATH</th>
                       <th>ADAPTER / ENDPOINT</th>
                       <th>RATE BUDGET</th>
+                      <th>HEALTH</th>
                       <th>BREAKER STATE</th>
                       <th>FAILURES / COOLDOWN</th>
                     </tr>
                   </thead>
                   <tbody id="overview-assets-tbody">
                     <tr>
-                      <td colspan="5" class="empty-cell">No allowlisted assets reported.</td>
+                      <td colspan="6" class="empty-cell">No allowlisted assets reported.</td>
                     </tr>
                   </tbody>
                 </table>
@@ -233,7 +234,10 @@
                     <div id="selected-asset-path" class="asset-path-title mono">Select an ISA-95 asset</div>
                     <div id="selected-asset-meta" class="asset-meta mono">Click an asset node on the left to inspect its allowlisted tags.</div>
                   </div>
-                  <span id="selected-asset-breaker" class="breaker-badge breaker-neutral">NO ASSET</span>
+                  <div class="top-status-cluster">
+                    <span id="selected-asset-health" class="status-pill pill-neutral">UNKNOWN</span>
+                    <span id="selected-asset-breaker" class="breaker-badge breaker-neutral">NO ASSET</span>
+                  </div>
                 </section>
 
                 <section class="panel-card">

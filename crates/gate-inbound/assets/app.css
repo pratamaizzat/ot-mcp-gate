@@ -205,6 +205,25 @@ body {
   border-color: rgba(147, 197, 253, 0.28);
 }
 
+.pill-neutral {
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  border-color: var(--border-hairline);
+}
+
+.health-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+
+.health-last-ok {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .global-alert-stack {
   display: flex;
   flex-direction: column;
