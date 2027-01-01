@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use axum::Router;
 use ot_mcp_gate_core::application::gate_service::{GateConfig, GateDependencies, GateService};
+use ot_mcp_gate_core::domain::hitl::ApprovalBootId;
 use ot_mcp_gate_core::domain::policy::Policy;
 use ot_mcp_gate_core::ports::audit_sink::AuditSink;
 use ot_mcp_gate_core::ports::inbound::GateInbound;
@@ -107,7 +108,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         Arc::new(raw_audit),
         Arc::clone(&event_hub),
     ));
-    let gate_config = GateConfig::new(config.hitl_timeout).map_err(|err| err.to_string())?;
+    let gate_config = build_gate_config(config.hitl_timeout)?;
     let ot_connector: Arc<dyn ot_mcp_gate_core::ports::ot_connector::OtConnector> =
         Arc::<CompositeOtConnector>::clone(&connector);
     let gate: Arc<dyn GateInbound> = Arc::new(
@@ -158,6 +159,20 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
         demo_sim,
         stdio: config.stdio,
     })
+}
+
+fn build_gate_config(hitl_timeout: Duration) -> Result<GateConfig, String> {
+    let approval_boot_id = generate_approval_boot_id()?;
+    Ok(GateConfig::new(hitl_timeout)
+        .map_err(|err| err.to_string())?
+        .with_approval_boot_id(approval_boot_id))
+}
+
+fn generate_approval_boot_id() -> Result<ApprovalBootId, String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| format!("failed to generate HITL approval boot ID: {err}"))?;
+    Ok(ApprovalBootId::from_bytes(bytes))
 }
 
 /// Runs the composition root end-to-end until `shutdown` resolves or stdio hits EOF.
@@ -718,5 +733,14 @@ mod tests {
             .await
             .expect("demo tick task should stop on shutdown")
             .unwrap();
+    }
+
+    #[test]
+    fn generate_approval_boot_id_returns_distinct_values() {
+        let first = super::generate_approval_boot_id().unwrap();
+        let second = super::generate_approval_boot_id().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.to_string().len(), 32);
+        assert_eq!(second.to_string().len(), 32);
     }
 }
