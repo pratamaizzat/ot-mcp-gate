@@ -1,11 +1,10 @@
 //! Small manual-DI adapter bridges wiring `ot-mcp-gate-core`, `ot-mcp-gate-outbound`, and `ot-mcp-gate-inbound`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
 use ot_mcp_gate_core::domain::error::GateError;
-use ot_mcp_gate_core::domain::policy::{EndpointUri, Policy};
+use ot_mcp_gate_core::domain::policy::Policy;
 use ot_mcp_gate_core::domain::tag::TagValue;
 use ot_mcp_gate_core::ports::audit_sink::AuditSink;
 use ot_mcp_gate_core::ports::future::BoxFuture;
@@ -15,7 +14,7 @@ use ot_mcp_gate_inbound::web_ui::{PolicyYamlCodec, WebUiEventHub, WebUiSseEvent}
 use ot_mcp_gate_outbound::policy_store::{parse_policy_yaml, serialize_policy_yaml};
 use serde_json::json;
 
-use super::connector::extract_mqtt_topics;
+use super::connector::{CompositeOtConnector, extract_mqtt_topics};
 use crate::connections::ConnectionsConfig;
 
 /// Bridges [`ApprovalNotifier`] events into the Web UI SSE [`WebUiEventHub`].
@@ -177,21 +176,21 @@ impl PolicyStore for MemoryPolicyStore {
 /// Wraps a [`PolicyStore`] and validates/refreshes connection and MQTT topic bindings on save.
 pub(crate) struct SyncingPolicyStore {
     inner: Arc<dyn PolicyStore>,
-    policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
+    connector: Arc<CompositeOtConnector>,
     connections: Arc<ConnectionsConfig>,
 }
 
 impl SyncingPolicyStore {
-    /// Creates a syncing wrapper updating `policy_topics` after successful saves.
+    /// Creates a syncing wrapper refreshing live MQTT connectors after successful saves.
     #[must_use]
     pub(crate) fn new(
         inner: Arc<dyn PolicyStore>,
-        policy_topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>>,
+        connector: Arc<CompositeOtConnector>,
         connections: Arc<ConnectionsConfig>,
     ) -> Self {
         Self {
             inner,
-            policy_topics,
+            connector,
             connections,
         }
     }
@@ -207,22 +206,15 @@ impl PolicyStore for SyncingPolicyStore {
             self.connections.validate_against_policy(policy)?;
             self.inner.save(policy).await?;
             let next_topics = extract_mqtt_topics(policy);
-            let mut guard =
-                self.policy_topics
-                    .write()
-                    .map_err(|_poison| GateError::InternalLockPoisoned {
-                        context: "mqtt_policy_topics",
-                    })?;
-            *guard = next_topics;
-            Ok(())
+            self.connector.sync_mqtt_topics(next_topics).await
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::{Arc, RwLock};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use ot_mcp_gate_core::domain::audit::{AuditEvent, AuditReceipt};
     use ot_mcp_gate_core::domain::circuit_breaker::{BreakerState, MonotonicMillis};
@@ -380,14 +372,16 @@ mod tests {
         let roundtripped = codec.parse_yaml(&serialized).unwrap();
         assert_eq!(roundtripped.assets.len(), 1);
 
-        let topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> =
-            Arc::new(RwLock::new(BTreeMap::new()));
-        let inner = Arc::new(MemoryPolicyStore::new(demo_policy().unwrap()));
-        let store = SyncingPolicyStore::new(
-            inner,
-            topics,
-            Arc::new(crate::connections::ConnectionsConfig::default()),
-        );
+        let initial_policy = demo_policy().unwrap();
+        let conn_cfg = Arc::new(crate::connections::ConnectionsConfig::default());
+        let connector = Arc::new(crate::bootstrap::connector::CompositeOtConnector::new(
+            Arc::new(ot_mcp_gate_outbound::sim::SimConnector::new()),
+            &initial_policy,
+            Arc::clone(&conn_cfg),
+            [0x01, 0x02, 0x03, 0x04, 0x05],
+        ));
+        let inner = Arc::new(MemoryPolicyStore::new(initial_policy));
+        let store = SyncingPolicyStore::new(inner, connector, conn_cfg);
 
         let mut updated = store.load().await.unwrap();
         updated.default_mode = PolicyMode::HitlWrites;
@@ -419,9 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn syncing_policy_store_rejects_unauthorized_connection_redirection() {
-        let topics: Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> =
-            Arc::new(RwLock::new(BTreeMap::new()));
-        let inner = Arc::new(MemoryPolicyStore::new(demo_policy().unwrap()));
+        let initial_policy = demo_policy().unwrap();
         let conn_cfg = Arc::new(
             crate::connections::ConnectionsConfig::parse_for_test(
                 "egress:\n  allow_loopback: false\n",
@@ -430,7 +422,14 @@ mod tests {
             )
             .unwrap(),
         );
-        let store = SyncingPolicyStore::new(inner, topics, conn_cfg);
+        let connector = Arc::new(crate::bootstrap::connector::CompositeOtConnector::new(
+            Arc::new(ot_mcp_gate_outbound::sim::SimConnector::new()),
+            &initial_policy,
+            Arc::clone(&conn_cfg),
+            [0x01, 0x02, 0x03, 0x04, 0x05],
+        ));
+        let inner = Arc::new(MemoryPolicyStore::new(initial_policy));
+        let store = SyncingPolicyStore::new(inner, connector, conn_cfg);
 
         let redirected = ot_mcp_gate_outbound::policy_store::parse_policy_yaml(
             "assets:\n  - path: acme/p1\n    endpoint: modbus://127.0.0.1:502/1\n    allow_insecure_plaintext: true\n    max_polls_per_second: 1\n    tags: []\n",
@@ -438,5 +437,227 @@ mod tests {
         .unwrap();
         let err = store.save(&redirected).await.unwrap_err();
         assert!(err.to_string().contains("egress check failed"));
+    }
+
+    async fn spawn_topic_refresh_broker() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _conn_n = stream.read(&mut buf).await.unwrap();
+            stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            let _sub1_n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(&[0x90, 0x03, 0x00, 0x01, 0x01])
+                .await
+                .unwrap();
+            let pub_a = [
+                0x30, 13, 0x00, 7, b'p', b'l', b'a', b'n', b't', b'/', b'a', b'1', b'0', b'.', b'0',
+            ];
+            stream.write_all(&pub_a).await.unwrap();
+            handle_topic_refresh_loop(&mut stream).await;
+        });
+        (addr, task)
+    }
+
+    async fn handle_topic_refresh_loop(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut read_buf = bytes::BytesMut::new();
+        let mut seen_sub_b = false;
+        let mut unsub_count = 0_usize;
+        while unsub_count < 2 {
+            match rumqttc::mqttbytes::v4::Packet::read(&mut read_buf, 4096) {
+                Ok(rumqttc::mqttbytes::v4::Packet::Subscribe(sub)) => {
+                    let codes = vec![
+                        rumqttc::mqttbytes::v4::SubscribeReasonCode::Success(
+                            rumqttc::mqttbytes::QoS::AtLeastOnce,
+                        );
+                        sub.filters.len()
+                    ];
+                    let mut out = bytes::BytesMut::new();
+                    let _n = rumqttc::mqttbytes::v4::Packet::SubAck(
+                        rumqttc::mqttbytes::v4::SubAck::new(sub.pkid, codes),
+                    )
+                    .write(&mut out, 4096)
+                    .unwrap();
+                    stream.write_all(&out).await.unwrap();
+                    if sub.filters.iter().any(|f| f.path == "plant/b") {
+                        seen_sub_b = true;
+                        let mut pub_b = bytes::BytesMut::new();
+                        let _p = rumqttc::mqttbytes::v4::Packet::Publish(
+                            rumqttc::mqttbytes::v4::Publish::new(
+                                "plant/b",
+                                rumqttc::mqttbytes::QoS::AtMostOnce,
+                                b"20.5".to_vec(),
+                            ),
+                        )
+                        .write(&mut pub_b, 4096)
+                        .unwrap();
+                        stream.write_all(&pub_b).await.unwrap();
+                    }
+                }
+                Ok(rumqttc::mqttbytes::v4::Packet::Unsubscribe(unsub)) => {
+                    unsub_count = unsub_count.saturating_add(1);
+                    let mut out = bytes::BytesMut::new();
+                    let _n = rumqttc::mqttbytes::v4::Packet::UnsubAck(
+                        rumqttc::mqttbytes::v4::UnsubAck::new(unsub.pkid),
+                    )
+                    .write(&mut out, 4096)
+                    .unwrap();
+                    stream.write_all(&out).await.unwrap();
+                }
+                Ok(rumqttc::mqttbytes::v4::Packet::Disconnect) => break,
+                Ok(_) => {}
+                Err(rumqttc::mqttbytes::Error::InsufficientBytes(_)) => {
+                    if stream.read_buf(&mut read_buf).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+                Err(err) => panic!("broker decode error: {err}"),
+            }
+        }
+        assert!(seen_sub_b);
+    }
+
+    fn make_mqtt_policy(
+        path: &Isa95Path,
+        endpoint: &EndpointUri,
+        topics: &[(&str, &str)],
+    ) -> ot_mcp_gate_core::domain::policy::Policy {
+        use ot_mcp_gate_core::domain::policy::{
+            ApprovalMode, AssetConnectionPolicy, AssetPolicy, Policy, TagAccess, TagPolicy,
+        };
+        use ot_mcp_gate_core::domain::tag::{DataType, TagName, ValueBounds};
+
+        if topics.is_empty() {
+            return Policy::from_assets(PolicyMode::ReadOnly, None, Vec::new()).unwrap();
+        }
+        let tags = topics
+            .iter()
+            .map(|(name, node)| TagPolicy {
+                name: TagName::parse(name).unwrap(),
+                node: (*node).to_owned(),
+                data_type: DataType::Float64,
+                access: TagAccess::Read,
+                approval: ApprovalMode::None,
+                units: None,
+                bounds: ValueBounds::default(),
+            })
+            .collect();
+        let asset = AssetPolicy::from_tags_with_connection(
+            path.clone(),
+            endpoint.clone(),
+            AssetConnectionPolicy::insecure_plaintext(),
+            1,
+            None,
+            0,
+            tags,
+        )
+        .unwrap();
+        Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap()
+    }
+
+    async fn wait_for_float(
+        connector: &crate::bootstrap::connector::CompositeOtConnector,
+        target: &ot_mcp_gate_core::ports::ot_connector::AssetTarget<'_>,
+        node: &str,
+        expected: f64,
+    ) {
+        use ot_mcp_gate_core::domain::tag::{DataType, TagValue};
+        use ot_mcp_gate_core::ports::ot_connector::OtConnector;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(val) = connector.read_asset(target, node, DataType::Float64).await {
+                    assert_eq!(val, TagValue::float64(expected).unwrap());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn syncing_policy_store_refreshes_live_mqtt_subscriptions_and_evicts_removed_topics() {
+        use ot_mcp_gate_core::domain::isa95::Isa95Path;
+        use ot_mcp_gate_core::domain::policy::AssetConnectionPolicy;
+        use ot_mcp_gate_core::domain::tag::DataType;
+        use ot_mcp_gate_core::ports::ot_connector::{AssetTarget, OtConnector};
+        use ot_mcp_gate_outbound::sim::SimConnector;
+
+        let (addr, server) = spawn_topic_refresh_broker().await;
+        let endpoint = EndpointUri::parse(&format!("mqtt://{addr}")).unwrap();
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let insecure = AssetConnectionPolicy::insecure_plaintext();
+        let initial = make_mqtt_policy(&path, &endpoint, &[("a", "plant/a")]);
+        let conn_cfg = Arc::new(crate::connections::ConnectionsConfig {
+            egress: crate::connections::egress::EgressPolicy {
+                allow_loopback: true,
+                allowed_cidrs: Vec::new(),
+            },
+            profiles: BTreeMap::new(),
+        });
+        let connector = Arc::new(crate::bootstrap::connector::CompositeOtConnector::new(
+            Arc::new(SimConnector::new()),
+            &initial,
+            Arc::clone(&conn_cfg),
+            [0x01, 0x02, 0x03, 0x04, 0x05],
+        ));
+        let store = SyncingPolicyStore::new(
+            Arc::new(MemoryPolicyStore::new(initial)),
+            Arc::clone(&connector),
+            conn_cfg,
+        );
+        let target = AssetTarget {
+            asset_path: &path,
+            endpoint: &endpoint,
+            connection: &insecure,
+        };
+
+        wait_for_float(&connector, &target, "plant/a", 10.0).await;
+        let err_b = connector
+            .read_asset(&target, "plant/b", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(err_b.to_string().contains("allowlist"));
+
+        store
+            .save(&make_mqtt_policy(
+                &path,
+                &endpoint,
+                &[("a", "plant/a"), ("b", "plant/b")],
+            ))
+            .await
+            .unwrap();
+        wait_for_float(&connector, &target, "plant/b", 20.5).await;
+
+        store
+            .save(&make_mqtt_policy(&path, &endpoint, &[("b", "plant/b")]))
+            .await
+            .unwrap();
+        let err_a = connector
+            .read_asset(&target, "plant/a", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(err_a.to_string().contains("allowlist"));
+
+        store
+            .save(&make_mqtt_policy(&path, &endpoint, &[]))
+            .await
+            .unwrap();
+        let err_empty = connector
+            .read_asset(&target, "plant/b", DataType::Float64)
+            .await
+            .unwrap_err();
+        assert!(err_empty.to_string().contains("allowlisted MQTT topics"));
+        assert!(connector.mqtt_clients_is_empty().await);
+        server.await.unwrap();
     }
 }

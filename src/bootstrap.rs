@@ -94,7 +94,7 @@ pub(crate) async fn prepare_servers(mut config: RuntimeConfig) -> Result<BoundSe
     let event_hub = Arc::new(WebUiEventHub::default());
     let policy_store: Arc<dyn PolicyStore> = Arc::new(SyncingPolicyStore::new(
         base_policy_store,
-        connector.policy_topics(),
+        Arc::clone(&connector),
         connections,
     ));
     let audit_sink: Arc<dyn AuditSink> = Arc::new(NotifyingAuditSink::new(

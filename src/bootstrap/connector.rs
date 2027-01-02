@@ -65,10 +65,77 @@ impl CompositeOtConnector {
         }
     }
 
-    /// Returns a shared handle to the policy topic map for live sync on saves.
+    /// Returns a shared handle to the policy topic map for tests.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn policy_topics(&self) -> Arc<RwLock<BTreeMap<EndpointUri, BTreeSet<String>>>> {
         Arc::clone(&self.policy_topics)
+    }
+
+    /// Returns whether no cached MQTT connectors are currently active.
+    #[cfg(test)]
+    pub(crate) async fn mqtt_clients_is_empty(&self) -> bool {
+        self.mqtt_clients.lock().await.is_empty()
+    }
+
+    /// Updates `policy_topics` and refreshes live cached MQTT connectors in place
+    /// under the `mqtt_clients` lock so policy saves cannot race with lazy connects.
+    ///
+    /// Connectors whose endpoint is removed or has no remaining topics have their
+    /// allowlist and cache cleared, are evicted from `mqtt_clients`, and are shut
+    /// down only when no concurrent caller still holds an `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::InternalLockPoisoned`] if the `policy_topics` lock is poisoned.
+    pub(crate) async fn sync_mqtt_topics(
+        &self,
+        next_topics: BTreeMap<EndpointUri, BTreeSet<String>>,
+    ) -> Result<(), GateError> {
+        let mut guard = self.mqtt_clients.lock().await;
+        {
+            let mut topics_guard =
+                self.policy_topics
+                    .write()
+                    .map_err(|_poison| GateError::InternalLockPoisoned {
+                        context: "mqtt_policy_topics",
+                    })?;
+            *topics_guard = next_topics.clone();
+        }
+        let mut evicted_keys = Vec::new();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, client) in guard.iter() {
+            let desired = next_topics.get(&key.0).cloned().unwrap_or_default();
+            if desired.is_empty() {
+                evicted_keys.push(key.clone());
+            }
+            let endpoint = key.0.clone();
+            let client = Arc::clone(client);
+            drop(join_set.spawn(async move { (endpoint, client.update_topics(desired).await) }));
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_endpoint, Ok(()))) => {}
+                Ok((endpoint, Err(err))) => {
+                    tracing::warn!(
+                        endpoint = %endpoint,
+                        error = %err,
+                        "live MQTT topic refresh failed; policy remains persisted and removed topics evicted"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "live MQTT topic refresh task failed");
+                }
+            }
+        }
+        for key in evicted_keys {
+            if let Some(client) = guard.remove(&key)
+                && let Ok(owned) = Arc::try_unwrap(client)
+            {
+                owned.shutdown().await;
+            }
+        }
+        Ok(())
     }
 
     /// Gracefully shuts down all lazily established MQTT and OPC-UA connections.
@@ -1100,5 +1167,82 @@ profiles:
                 "expected lowercase hex suffix, got `{id}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sync_mqtt_topics_tolerates_stopped_cached_connector() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _connect_n = stream.read(&mut buf).await.unwrap();
+            stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            let _sub_n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(&[0x90, 0x03, 0x00, 0x01, 0x01])
+                .await
+                .unwrap();
+            let _disc_n = stream.read(&mut buf).await;
+        });
+
+        let endpoint = EndpointUri::parse(&format!("mqtt://{addr}")).unwrap();
+        let path = Isa95Path::parse("acme/site-1").unwrap();
+        let insecure = AssetConnectionPolicy::insecure_plaintext();
+        let asset = AssetPolicy::from_tags_with_connection(
+            path.clone(),
+            endpoint.clone(),
+            insecure.clone(),
+            1,
+            None,
+            0,
+            vec![TagPolicy {
+                name: TagName::parse("speed").unwrap(),
+                node: "acme/site-1/speed".to_owned(),
+                data_type: DataType::Float64,
+                access: TagAccess::Read,
+                approval: ApprovalMode::None,
+                units: None,
+                bounds: ValueBounds::default(),
+            }],
+        )
+        .unwrap();
+        let policy = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap();
+        let composite = CompositeOtConnector::new(
+            Arc::new(SimConnector::new()),
+            &policy,
+            loopback_connections(),
+            [0x11, 0x22, 0x33, 0x44, 0x55],
+        );
+        let target = AssetTarget {
+            asset_path: &path,
+            endpoint: &endpoint,
+            connection: &insecure,
+        };
+        let _err = composite
+            .read_asset(&target, "acme/site-1/speed", DataType::Float64)
+            .await
+            .unwrap_err();
+        {
+            let guard = composite.mqtt_clients.lock().await;
+            let client = guard.values().next().unwrap();
+            client.shutdown().await;
+        }
+        let mut next_topics = BTreeMap::new();
+        let mut set = std::collections::BTreeSet::new();
+        let _ins = set.insert("acme/site-1/other".to_owned());
+        let _prev = next_topics.insert(endpoint.clone(), set);
+        composite.sync_mqtt_topics(next_topics).await.unwrap();
+        assert_eq!(
+            composite.policy_topics().read().unwrap().get(&endpoint),
+            Some(&std::collections::BTreeSet::from([
+                "acme/site-1/other".to_owned()
+            ]))
+        );
+        composite.shutdown().await;
+        server.await.unwrap();
     }
 }
