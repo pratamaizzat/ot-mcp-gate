@@ -136,6 +136,7 @@ mod tests {
                 approval: ApprovalMode::HitlRequired,
                 units: Some("C".to_owned()),
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();

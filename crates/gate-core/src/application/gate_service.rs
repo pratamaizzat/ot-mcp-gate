@@ -1668,6 +1668,7 @@ mod tests {
                         approval: ApprovalMode::None,
                         units: Some("C".to_owned()),
                         bounds: ValueBounds::default(),
+                        history: false,
                     },
                 ),
                 (
@@ -1684,11 +1685,14 @@ mod tests {
                             max: Some(100.0),
                             ..ValueBounds::default()
                         },
+                        history: false,
                     },
                 ),
             ]
             .into_iter()
             .collect(),
+            history: None,
+            alarms: None,
         }
     }
 
@@ -2368,6 +2372,7 @@ mod tests {
                             allowed_values: None,
                             max_string_len: None,
                         },
+                        history: false,
                     },
                 ),
                 (
@@ -2388,6 +2393,7 @@ mod tests {
                             ]),
                             max_string_len: None,
                         },
+                        history: false,
                     },
                 ),
                 (
@@ -2400,11 +2406,14 @@ mod tests {
                         approval: ApprovalMode::HitlRequired,
                         units: None,
                         bounds: ValueBounds::default(),
+                        history: false,
                     },
                 ),
             ]
             .into_iter()
             .collect(),
+            history: None,
+            alarms: None,
         };
         let policy = Policy::from_assets(PolicyMode::HitlWrites, Some(2), vec![asset]).unwrap();
         let clock = Arc::new(MockClock::new(1_000));

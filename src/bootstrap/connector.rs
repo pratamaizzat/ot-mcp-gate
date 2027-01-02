@@ -642,6 +642,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -659,6 +660,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -687,6 +689,7 @@ mod tests {
                 approval: ApprovalMode::HitlRequired,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -796,6 +799,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -869,6 +873,7 @@ profiles:
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -1207,6 +1212,7 @@ profiles:
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();

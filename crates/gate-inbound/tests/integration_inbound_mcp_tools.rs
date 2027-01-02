@@ -222,6 +222,7 @@ mod tests {
                     allowed_values: None,
                     max_string_len: None,
                 },
+                history: false,
             },
             TagPolicy {
                 name: TagName::parse("sp_temp").unwrap(),
@@ -236,6 +237,7 @@ mod tests {
                     allowed_values: None,
                     max_string_len: None,
                 },
+                history: false,
             },
             TagPolicy {
                 name: TagName::parse("count").unwrap(),
@@ -245,6 +247,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             },
             TagPolicy {
                 name: TagName::parse("enabled").unwrap(),
@@ -254,6 +257,7 @@ mod tests {
                 approval: ApprovalMode::HitlRequired,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             },
             TagPolicy {
                 name: TagName::parse("mode").unwrap(),
@@ -271,6 +275,7 @@ mod tests {
                     ]),
                     max_string_len: Some(16),
                 },
+                history: false,
             },
         ];
         let asset_a = AssetPolicy::from_tags(
@@ -296,6 +301,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();
@@ -975,6 +981,7 @@ mod tests {
                         allowed_values: None,
                         max_string_len: None,
                     },
+                    history: false,
                 },
                 TagPolicy {
                     name: TagName::parse("sp_big").unwrap(),
@@ -984,6 +991,7 @@ mod tests {
                     approval: ApprovalMode::HitlRequired,
                     units: None,
                     bounds: ValueBounds::default(),
+                    history: false,
                 },
                 TagPolicy {
                     name: TagName::parse("sp_count").unwrap(),
@@ -993,6 +1001,7 @@ mod tests {
                     approval: ApprovalMode::HitlRequired,
                     units: None,
                     bounds: ValueBounds::default(),
+                    history: false,
                 },
             ],
         )
