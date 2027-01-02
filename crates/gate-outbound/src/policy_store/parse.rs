@@ -201,6 +201,8 @@ fn parse_asset(
         cooldown_duration,
         coalesce_window_ms,
         tags,
+        history: None,
+        alarms: None,
     };
     asset.validate()?;
     Ok(asset)
@@ -259,6 +261,7 @@ fn parse_tag(map: &YamlHash, context: &str) -> Result<TagPolicy, GateError> {
         approval,
         units,
         bounds,
+        history: false,
     };
     tag.validate()?;
     Ok(tag)

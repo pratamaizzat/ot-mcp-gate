@@ -547,6 +547,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             })
             .collect();
         let asset = AssetPolicy::from_tags_with_connection(

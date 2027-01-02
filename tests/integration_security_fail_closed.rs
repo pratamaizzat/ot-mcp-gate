@@ -137,6 +137,7 @@ mod tests {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             }],
         )
         .unwrap();

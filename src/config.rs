@@ -260,6 +260,7 @@ fn read_tag(name: &str, data_type: DataType, units: Option<&str>) -> Result<TagP
         approval: ApprovalMode::None,
         units: units.map(str::to_owned),
         bounds: ValueBounds::default(),
+        history: false,
     })
 }
 
@@ -277,6 +278,7 @@ fn write_tag(
         approval: ApprovalMode::HitlRequired,
         units: units.map(str::to_owned),
         bounds,
+        history: false,
     })
 }
 

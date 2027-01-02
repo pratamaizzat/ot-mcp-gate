@@ -229,6 +229,7 @@ fn setup_with_boot_id(boot_id: Option<ApprovalBootId>) -> Harness {
                     approval: ApprovalMode::None,
                     units: None,
                     bounds: ValueBounds::default(),
+                    history: false,
                 },
             ),
             (
@@ -245,11 +246,14 @@ fn setup_with_boot_id(boot_id: Option<ApprovalBootId>) -> Harness {
                         max: Some(100.0),
                         ..ValueBounds::default()
                     },
+                    history: false,
                 },
             ),
         ]
         .into_iter()
         .collect(),
+        history: None,
+        alarms: None,
     };
     let policy = Policy::from_assets(PolicyMode::HitlWrites, None, vec![asset]).unwrap();
     let clock = Arc::new(MockClock::new(1_000));

@@ -281,6 +281,7 @@ mod tests {
                     approval: ApprovalMode::HitlRequired,
                     units: Some("C".to_owned()),
                     bounds: ValueBounds::default(),
+                    history: false,
                 }],
             )?;
             Policy::from_assets(PolicyMode::HitlWrites, Some(16), vec![asset])

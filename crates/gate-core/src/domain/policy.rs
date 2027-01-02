@@ -1,11 +1,13 @@
 //! Fail-closed allowlist policy model and summary projections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use super::alarm::{AlarmLimit, MinSeverity};
 use super::circuit_breaker::{BreakerState, BreakerStatusSnapshot};
 use super::error::GateError;
+use super::history::{HistoryAggregate, HistoryInterval, MaxPoints};
 use super::isa95::{Isa95Path, Isa95Prefix};
 use super::tag::{DataType, TagName, ValueBounds};
 
@@ -203,6 +205,8 @@ pub struct TagPolicy {
     pub units: Option<String>,
     /// Optional value constraints enforced prior to HITL enqueue.
     pub bounds: ValueBounds,
+    /// Explicit opt-in to historian queries (`false` means history is denied).
+    pub history: bool,
 }
 
 impl TagPolicy {
@@ -327,6 +331,88 @@ impl AssetConnectionPolicy {
     }
 }
 
+/// Opt-in guardrails for read-only historian queries against an [`AssetPolicy`].
+///
+/// The historian endpoint is independent of the live PLC endpoint. Point limits above
+/// [`crate::domain::history::MAX_HISTORY_POINTS_CEILING`] are unrepresentable in [`MaxPoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPolicy {
+    /// Validated historian endpoint URI.
+    pub endpoint: EndpointUri,
+    /// Outbound connection security profile reference or explicit plaintext opt-in.
+    pub connection: AssetConnectionPolicy,
+    /// Longest permitted query window (at least `min_interval`).
+    pub max_window: Duration,
+    /// Smallest permitted aggregation bucket width.
+    pub min_interval: HistoryInterval,
+    /// Maximum number of points permitted per query.
+    pub max_points: MaxPoints,
+    /// Permitted aggregate functions (empty denies every aggregate).
+    pub allowed_aggregates: BTreeSet<HistoryAggregate>,
+    /// Maximum number of tags permitted per query (`1..=max_points`).
+    pub max_tags_per_query: usize,
+}
+
+impl HistoryPolicy {
+    fn validate(&self, subject: &str) -> Result<(), GateError> {
+        validate_query_endpoint(subject, &self.endpoint, &self.connection)?;
+        if self.max_window < self.min_interval.as_duration() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "{subject} max_window must be at least min_interval ({})",
+                    self.min_interval
+                ),
+            });
+        }
+        if self.max_tags_per_query == 0 || self.max_tags_per_query > self.max_points.value() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "{subject} max_tags_per_query must be within 1..={} (max_points)",
+                    self.max_points
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Opt-in guardrails for read-only alarm and event queries against an [`AssetPolicy`].
+///
+/// The alarm endpoint is independent of the live PLC endpoint. Event limits above
+/// [`crate::domain::alarm::MAX_ALARM_LIMIT_CEILING`] are unrepresentable in [`AlarmLimit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlarmPolicy {
+    /// Validated alarm server endpoint URI.
+    pub endpoint: EndpointUri,
+    /// Outbound connection security profile reference or explicit plaintext opt-in.
+    pub connection: AssetConnectionPolicy,
+    /// Protocol-specific notifier node that emits this asset's events.
+    pub source_node: String,
+    /// Longest permitted alarm history window.
+    pub max_window: Duration,
+    /// Maximum number of events permitted per query.
+    pub max_events: AlarmLimit,
+    /// Lowest severity that may be queried.
+    pub min_severity: MinSeverity,
+}
+
+impl AlarmPolicy {
+    fn validate(&self, subject: &str) -> Result<(), GateError> {
+        validate_query_endpoint(subject, &self.endpoint, &self.connection)?;
+        if self.source_node.trim().is_empty() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("{subject} source_node must not be empty"),
+            });
+        }
+        if self.max_window.is_zero() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("{subject} max_window must be non-zero"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Policy configuration for a single allowlisted ISA-95 asset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssetPolicy {
@@ -348,6 +434,10 @@ pub struct AssetPolicy {
     pub coalesce_window_ms: u64,
     /// Deterministic allowlist map of tags belonging to this asset.
     pub tags: BTreeMap<TagName, TagPolicy>,
+    /// Historian query guardrails (`None` means history is denied).
+    pub history: Option<HistoryPolicy>,
+    /// Alarm query guardrails (`None` means alarms are denied).
+    pub alarms: Option<AlarmPolicy>,
 }
 
 impl AssetPolicy {
@@ -415,12 +505,14 @@ impl AssetPolicy {
             cooldown_duration: DEFAULT_COOLDOWN_DURATION,
             coalesce_window_ms,
             tags,
+            history: None,
+            alarms: None,
         };
         policy.validate()?;
         Ok(policy)
     }
 
-    /// Validates rate-limit, breaker, and tag invariants for this asset.
+    /// Validates rate-limit, breaker, history, alarm, and tag invariants for this asset.
     ///
     /// # Errors
     ///
@@ -452,61 +544,19 @@ impl AssetPolicy {
                 reason: format!("asset `{}` cooldown_duration must be non-zero", self.path),
             });
         }
-        self.validate_connection()?;
+        validate_connection(
+            &format!("asset `{}`", self.path),
+            &self.endpoint,
+            &self.connection,
+        )?;
+        if let Some(history) = &self.history {
+            history.validate(&format!("asset `{}` history", self.path))?;
+        }
+        if let Some(alarms) = &self.alarms {
+            alarms.validate(&format!("asset `{}` alarms", self.path))?;
+        }
         for tag in self.tags.values() {
             tag.validate()?;
-        }
-        Ok(())
-    }
-
-    fn validate_connection(&self) -> Result<(), GateError> {
-        match self.endpoint.scheme() {
-            ProtocolScheme::Sim => {
-                if self.connection.profile.is_some() {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "sim:// asset `{}` must not declare connection_profile",
-                            self.path
-                        ),
-                    });
-                }
-            }
-            ProtocolScheme::Opcua | ProtocolScheme::Mqtt | ProtocolScheme::Modbus => {
-                if self.connection.profile.is_none() && !self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "asset `{}` ({}) requires connection_profile or explicit allow_insecure_plaintext: true",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-                if self.connection.profile.is_some() && self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "asset `{}` cannot combine connection_profile with allow_insecure_plaintext: true",
-                            self.path
-                        ),
-                    });
-                }
-            }
-            ProtocolScheme::Mqtts | ProtocolScheme::Modbuss => {
-                if self.connection.profile.is_none() {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "TLS asset `{}` ({}) requires connection_profile",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-                if self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "TLS asset `{}` ({}) must not set allow_insecure_plaintext: true",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-            }
         }
         Ok(())
     }
@@ -523,6 +573,71 @@ impl AssetPolicy {
             }
         }
         (read_only, writable)
+    }
+}
+
+fn validate_connection(
+    subject: &str,
+    endpoint: &EndpointUri,
+    connection: &AssetConnectionPolicy,
+) -> Result<(), GateError> {
+    match endpoint.scheme() {
+        ProtocolScheme::Sim => {
+            if connection.profile.is_some() {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("sim:// {subject} must not declare connection_profile"),
+                });
+            }
+        }
+        ProtocolScheme::Opcua | ProtocolScheme::Mqtt | ProtocolScheme::Modbus => {
+            if connection.profile.is_none() && !connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "{subject} ({endpoint}) requires connection_profile or explicit allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+            if connection.profile.is_some() && connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "{subject} cannot combine connection_profile with allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+        }
+        ProtocolScheme::Mqtts | ProtocolScheme::Modbuss => {
+            if connection.profile.is_none() {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("TLS {subject} ({endpoint}) requires connection_profile"),
+                });
+            }
+            if connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "TLS {subject} ({endpoint}) must not set allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_endpoint(
+    subject: &str,
+    endpoint: &EndpointUri,
+    connection: &AssetConnectionPolicy,
+) -> Result<(), GateError> {
+    match endpoint.scheme() {
+        ProtocolScheme::Sim | ProtocolScheme::Opcua => {
+            validate_connection(subject, endpoint, connection)
+        }
+        scheme @ (ProtocolScheme::Modbus
+        | ProtocolScheme::Modbuss
+        | ProtocolScheme::Mqtt
+        | ProtocolScheme::Mqtts) => Err(GateError::PolicyInvalid {
+            reason: format!("{subject} endpoint scheme `{scheme}` is not supported"),
+        }),
     }
 }
 
@@ -664,6 +779,52 @@ impl Policy {
             });
         }
         Ok((asset, tag_policy))
+    }
+
+    /// Verifies that historian queries for `(path, tag)` are permitted.
+    ///
+    /// History is read-only, so the global [`PolicyMode`] does not affect this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::UnknownAsset`]/[`GateError::UnknownTag`] on misses, or
+    /// [`GateError::PolicyDenied`] when the asset has no history section or the tag
+    /// has not opted in.
+    pub fn authorize_history(
+        &self,
+        path: &Isa95Path,
+        tag: &TagName,
+    ) -> Result<(&HistoryPolicy, &TagPolicy), GateError> {
+        let (asset, tag_policy) = self.lookup_tag(path, tag)?;
+        let history = asset
+            .history
+            .as_ref()
+            .ok_or_else(|| GateError::PolicyDenied {
+                reason: format!("asset `{path}` has no history policy"),
+            })?;
+        if !tag_policy.history {
+            return Err(GateError::PolicyDenied {
+                reason: format!("tag `{tag}` on `{path}` has not opted in to history"),
+            });
+        }
+        Ok((history, tag_policy))
+    }
+
+    /// Verifies that alarm queries for `path` are permitted.
+    ///
+    /// Alarm queries are read-only, so the global [`PolicyMode`] does not affect this lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::UnknownAsset`] on a miss, or [`GateError::PolicyDenied`]
+    /// when the asset has no alarms section.
+    pub fn authorize_alarms(&self, path: &Isa95Path) -> Result<&AlarmPolicy, GateError> {
+        self.lookup_asset(path)?
+            .alarms
+            .as_ref()
+            .ok_or_else(|| GateError::PolicyDenied {
+                reason: format!("asset `{path}` has no alarms policy"),
+            })
     }
 
     /// Lists allowlisted assets matching an optional ISA-95 prefix filter.
@@ -810,15 +971,19 @@ pub struct TagSummary {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use super::{
-        ApprovalMode, AssetConnectionPolicy, AssetHealthStatus, AssetPolicy, ConnectionProfileName,
-        DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD, DEFAULT_MAX_READ_BATCH_SIZE,
-        EndpointUri, Policy, PolicyMode, ProtocolScheme, TagAccess, TagPolicy,
+        AlarmPolicy, ApprovalMode, AssetConnectionPolicy, AssetHealthStatus, AssetPolicy,
+        ConnectionProfileName, DEFAULT_COOLDOWN_DURATION, DEFAULT_FAILURE_THRESHOLD,
+        DEFAULT_MAX_READ_BATCH_SIZE, EndpointUri, HistoryPolicy, Policy, PolicyMode,
+        ProtocolScheme, TagAccess, TagPolicy,
     };
+    use crate::domain::alarm::{AlarmLimit, MinSeverity};
     use crate::domain::circuit_breaker::{BreakerState, MonotonicMillis};
     use crate::domain::error::GateError;
+    use crate::domain::history::{HistoryAggregate, HistoryInterval, MaxPoints};
     use crate::domain::isa95::{Isa95Path, Isa95Prefix};
     use crate::domain::tag::{DataType, TagName, ValueBounds};
 
@@ -831,6 +996,7 @@ mod tests {
             approval,
             units: Some("C".to_owned()),
             bounds: ValueBounds::default(),
+            history: false,
         }
     }
 
@@ -844,6 +1010,259 @@ mod tests {
             tags,
         )
         .unwrap()
+    }
+
+    fn sample_history() -> HistoryPolicy {
+        HistoryPolicy {
+            endpoint: EndpointUri::parse("opc.tcp://historian:4840").unwrap(),
+            connection: AssetConnectionPolicy::insecure_plaintext(),
+            max_window: Duration::from_secs(3_600),
+            min_interval: HistoryInterval::from_millis(1_000).unwrap(),
+            max_points: MaxPoints::new(100).unwrap(),
+            allowed_aggregates: BTreeSet::from([HistoryAggregate::Average]),
+            max_tags_per_query: 4,
+        }
+    }
+
+    fn sample_alarms() -> AlarmPolicy {
+        AlarmPolicy {
+            endpoint: EndpointUri::parse("opc.tcp://alarms:4840").unwrap(),
+            connection: AssetConnectionPolicy::insecure_plaintext(),
+            source_node: "ns=0;i=2253".to_owned(),
+            max_window: Duration::from_secs(3_600),
+            max_events: AlarmLimit::new(50).unwrap(),
+            min_severity: MinSeverity::from_raw(500).unwrap(),
+        }
+    }
+
+    fn single_asset_policy(asset: AssetPolicy) -> Policy {
+        Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap()
+    }
+
+    #[test]
+    fn history_and_alarms_default_to_denied() {
+        let tag = sample_tag("pv", TagAccess::Read, ApprovalMode::None);
+        let asset = sample_asset("acme/p1", vec![tag.clone()]);
+        assert_eq!(asset.history, None);
+        assert_eq!(asset.alarms, None);
+        let path = asset.path.clone();
+        let policy = single_asset_policy(asset);
+
+        assert!(matches!(
+            policy.authorize_history(&path, &tag.name),
+            Err(GateError::PolicyDenied { reason }) if reason.contains("history")
+        ));
+        assert!(matches!(
+            policy.authorize_alarms(&path),
+            Err(GateError::PolicyDenied { reason }) if reason.contains("alarms")
+        ));
+    }
+
+    #[test]
+    fn authorize_history_requires_section_and_tag_opt_in() {
+        let opted_in = TagPolicy {
+            history: true,
+            ..sample_tag("pv", TagAccess::Read, ApprovalMode::None)
+        };
+        let opted_out = sample_tag("raw", TagAccess::Read, ApprovalMode::None);
+        let mut asset = sample_asset("acme/p1", vec![opted_in.clone(), opted_out.clone()]);
+        let path = asset.path.clone();
+
+        let without_section = single_asset_policy(asset.clone());
+        assert!(matches!(
+            without_section.authorize_history(&path, &opted_in.name),
+            Err(GateError::PolicyDenied { .. })
+        ));
+
+        asset.history = Some(sample_history());
+        let policy = single_asset_policy(asset);
+        let (history, tag) = policy.authorize_history(&path, &opted_in.name).unwrap();
+        assert_eq!(history, &sample_history());
+        assert_eq!(tag, &opted_in);
+        assert!(matches!(
+            policy.authorize_history(&path, &opted_out.name),
+            Err(GateError::PolicyDenied { reason }) if reason.contains("raw")
+        ));
+        assert!(matches!(
+            policy.authorize_history(&path, &TagName::parse("ghost").unwrap()),
+            Err(GateError::UnknownTag { .. })
+        ));
+        assert!(matches!(
+            policy.authorize_history(&Isa95Path::parse("acme/p2").unwrap(), &opted_in.name),
+            Err(GateError::UnknownAsset { .. })
+        ));
+        assert!(matches!(
+            policy.authorize_alarms(&path),
+            Err(GateError::PolicyDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn read_only_mode_allows_history_and_alarm_lookups_but_not_writes() {
+        let setpoint = TagPolicy {
+            history: true,
+            ..sample_tag("sp", TagAccess::Write, ApprovalMode::HitlRequired)
+        };
+        let mut asset = sample_asset("acme/p1", vec![setpoint.clone()]);
+        asset.history = Some(sample_history());
+        asset.alarms = Some(sample_alarms());
+        let path = asset.path.clone();
+        let policy = single_asset_policy(asset);
+
+        let _authorized = policy.authorize_history(&path, &setpoint.name).unwrap();
+        assert_eq!(policy.authorize_alarms(&path).unwrap(), &sample_alarms());
+        assert!(matches!(
+            policy.authorize_alarms(&Isa95Path::parse("acme/p2").unwrap()),
+            Err(GateError::UnknownAsset { .. })
+        ));
+        assert_eq!(
+            policy.authorize_write(&path, &setpoint.name),
+            Err(GateError::ReadOnlyMode)
+        );
+    }
+
+    fn assert_sections_valid(history: HistoryPolicy, alarms: AlarmPolicy) {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.history = Some(history);
+        asset.alarms = Some(alarms);
+        asset.validate().unwrap();
+    }
+
+    fn history_error(history: HistoryPolicy) -> String {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.history = Some(history);
+        let err = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap_err();
+        assert!(matches!(err, GateError::PolicyInvalid { .. }));
+        err.to_string()
+    }
+
+    fn alarms_error(alarms: AlarmPolicy) -> String {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.alarms = Some(alarms);
+        let err = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap_err();
+        assert!(matches!(err, GateError::PolicyInvalid { .. }));
+        err.to_string()
+    }
+
+    #[test]
+    fn history_and_alarm_endpoints_follow_transport_rules() {
+        let profile =
+            AssetConnectionPolicy::profile(ConnectionProfileName::parse("historian").unwrap());
+        let plaintext = AssetConnectionPolicy::insecure_plaintext();
+        let conflicting = AssetConnectionPolicy {
+            allow_insecure_plaintext: true,
+            ..profile.clone()
+        };
+        let none = AssetConnectionPolicy::default();
+        let with = |uri: &str, connection: &AssetConnectionPolicy| {
+            let endpoint = EndpointUri::parse(uri).unwrap();
+            (
+                HistoryPolicy {
+                    endpoint: endpoint.clone(),
+                    connection: connection.clone(),
+                    ..sample_history()
+                },
+                AlarmPolicy {
+                    endpoint,
+                    connection: connection.clone(),
+                    ..sample_alarms()
+                },
+            )
+        };
+
+        for (uri, connection) in [
+            ("opc.tcp://historian:4840", &profile),
+            ("opc.tcp://historian:4840", &plaintext),
+            ("sim://historian", &none),
+        ] {
+            let (history, alarms) = with(uri, connection);
+            assert_sections_valid(history, alarms);
+        }
+
+        for (uri, connection, expected) in [
+            ("modbus://plc:502/1", &plaintext, "not supported"),
+            ("modbuss://plc:802/1", &profile, "not supported"),
+            ("mqtt://broker:1883", &plaintext, "not supported"),
+            ("mqtts://broker:8883", &profile, "not supported"),
+            (
+                "opc.tcp://historian:4840",
+                &none,
+                "requires connection_profile",
+            ),
+            ("opc.tcp://historian:4840", &conflicting, "cannot combine"),
+            ("sim://historian", &profile, "must not declare"),
+        ] {
+            let (history, alarms) = with(uri, connection);
+            let history_err = history_error(history);
+            assert!(history_err.contains(expected), "{history_err}");
+            assert!(
+                history_err.contains("asset `acme/p1` history"),
+                "{history_err}"
+            );
+            let alarms_err = alarms_error(alarms);
+            assert!(alarms_err.contains(expected), "{alarms_err}");
+            assert!(
+                alarms_err.contains("asset `acme/p1` alarms"),
+                "{alarms_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_and_alarm_limits_are_enforced_at_boundaries() {
+        let max_points = MaxPoints::new(5_000).unwrap();
+        let max_events = AlarmLimit::new(1_000).unwrap();
+        let _over_points = MaxPoints::new(5_001).unwrap_err();
+        let _over_events = AlarmLimit::new(1_001).unwrap_err();
+
+        assert_sections_valid(
+            HistoryPolicy {
+                max_points,
+                max_tags_per_query: max_points.value(),
+                max_window: sample_history().min_interval.as_duration(),
+                allowed_aggregates: BTreeSet::new(),
+                ..sample_history()
+            },
+            AlarmPolicy {
+                max_events,
+                max_window: Duration::from_millis(1),
+                ..sample_alarms()
+            },
+        );
+        assert_sections_valid(
+            HistoryPolicy {
+                max_tags_per_query: 1,
+                ..sample_history()
+            },
+            sample_alarms(),
+        );
+
+        for max_window in [Duration::ZERO, Duration::from_millis(999)] {
+            let err = history_error(HistoryPolicy {
+                max_window,
+                ..sample_history()
+            });
+            assert!(err.contains("max_window"), "{err}");
+        }
+        for max_tags_per_query in [0, 101] {
+            let err = history_error(HistoryPolicy {
+                max_tags_per_query,
+                ..sample_history()
+            });
+            assert!(err.contains("max_tags_per_query"), "{err}");
+        }
+        let window_err = alarms_error(AlarmPolicy {
+            max_window: Duration::ZERO,
+            ..sample_alarms()
+        });
+        assert!(window_err.contains("max_window"), "{window_err}");
+        for source_node in ["", "  "] {
+            let err = alarms_error(AlarmPolicy {
+                source_node: source_node.to_owned(),
+                ..sample_alarms()
+            });
+            assert!(err.contains("source_node"), "{err}");
+        }
     }
 
     #[test]

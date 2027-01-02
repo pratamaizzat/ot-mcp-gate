@@ -132,6 +132,7 @@ fn build() -> (GateService, Arc<RecordingAudit>) {
                 approval: ApprovalMode::None,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             },
             TagPolicy {
                 name: TagName::parse("sp").unwrap(),
@@ -145,6 +146,7 @@ fn build() -> (GateService, Arc<RecordingAudit>) {
                     max: Some(10.0),
                     ..ValueBounds::default()
                 },
+                history: false,
             },
         ],
     )

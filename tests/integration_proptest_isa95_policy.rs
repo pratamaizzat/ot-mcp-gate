@@ -129,6 +129,7 @@ mod tests {
                 approval,
                 units: None,
                 bounds: ValueBounds::default(),
+                history: false,
             };
             let asset_res = AssetPolicy::from_tags(
                 Isa95Path::parse("acme/plant1").unwrap(),

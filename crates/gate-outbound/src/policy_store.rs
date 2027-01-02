@@ -321,6 +321,7 @@ assets:
                     allowed_values: Some(vec![TagValue::float64(50.0).unwrap()]),
                     max_string_len: None,
                 },
+                history: false,
             },
         ));
         let mut assets = BTreeMap::new();
@@ -336,6 +337,8 @@ assets:
                 cooldown_duration: Duration::from_nanos(500),
                 coalesce_window_ms: 0,
                 tags,
+                history: None,
+                alarms: None,
             },
         ));
         let policy = Policy {

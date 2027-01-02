@@ -49,6 +49,7 @@ mod tests {
                     allowed_values: Some(vec![TagValue::Bool(true), TagValue::Bool(false)]),
                     ..ValueBounds::default()
                 },
+                history: false,
             },
         );
         insert_tag(
@@ -66,6 +67,7 @@ mod tests {
                     allowed_values: Some(vec![TagValue::Int64(0), TagValue::Int64(500)]),
                     max_string_len: None,
                 },
+                history: false,
             },
         );
         insert_tag(
@@ -87,6 +89,7 @@ mod tests {
                     ]),
                     max_string_len: None,
                 },
+                history: false,
             },
         );
         insert_tag(
@@ -109,6 +112,7 @@ mod tests {
                     max_string_len: Some(16),
                     ..ValueBounds::default()
                 },
+                history: false,
             },
         );
         tags
@@ -130,6 +134,8 @@ mod tests {
                 cooldown_duration: Duration::from_millis(12_500),
                 coalesce_window_ms: 250,
                 tags: plant_a_tags(),
+                history: None,
+                alarms: None,
             },
         ));
         let path_b = Isa95Path::parse("acme/plant-b").unwrap();
@@ -151,6 +157,8 @@ mod tests {
                     cooldown_duration: DEFAULT_COOLDOWN_DURATION,
                     coalesce_window_ms: 0,
                     tags: BTreeMap::new(),
+                    history: None,
+                    alarms: None,
                 },
             ),
         );

@@ -61,6 +61,7 @@ mod tests {
                             allowed_values: None,
                             max_string_len: None,
                         },
+                        history: false,
                     },
                     TagPolicy {
                         name: TagName::parse("temp_sp").unwrap(),
@@ -75,6 +76,7 @@ mod tests {
                             allowed_values: None,
                             max_string_len: None,
                         },
+                        history: false,
                     },
                 ],
             )
@@ -94,6 +96,7 @@ mod tests {
                     approval: ApprovalMode::None,
                     units: None,
                     bounds: ValueBounds::default(),
+                    history: false,
                 }],
             )
             .unwrap();
