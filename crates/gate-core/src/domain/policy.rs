@@ -341,7 +341,7 @@ pub struct HistoryPolicy {
     pub endpoint: EndpointUri,
     /// Outbound connection security profile reference or explicit plaintext opt-in.
     pub connection: AssetConnectionPolicy,
-    /// Longest permitted query window.
+    /// Longest permitted query window (at least `min_interval`).
     pub max_window: Duration,
     /// Smallest permitted aggregation bucket width.
     pub min_interval: HistoryInterval,
@@ -349,8 +349,31 @@ pub struct HistoryPolicy {
     pub max_points: MaxPoints,
     /// Permitted aggregate functions (empty denies every aggregate).
     pub allowed_aggregates: BTreeSet<HistoryAggregate>,
-    /// Maximum number of tags permitted per query.
+    /// Maximum number of tags permitted per query (`1..=max_points`).
     pub max_tags_per_query: usize,
+}
+
+impl HistoryPolicy {
+    fn validate(&self, subject: &str) -> Result<(), GateError> {
+        validate_query_endpoint(subject, &self.endpoint, &self.connection)?;
+        if self.max_window < self.min_interval.as_duration() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "{subject} max_window must be at least min_interval ({})",
+                    self.min_interval
+                ),
+            });
+        }
+        if self.max_tags_per_query == 0 || self.max_tags_per_query > self.max_points.value() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!(
+                    "{subject} max_tags_per_query must be within 1..={} (max_points)",
+                    self.max_points
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Opt-in guardrails for read-only alarm and event queries against an [`AssetPolicy`].
@@ -371,6 +394,23 @@ pub struct AlarmPolicy {
     pub max_events: AlarmLimit,
     /// Lowest severity that may be queried.
     pub min_severity: MinSeverity,
+}
+
+impl AlarmPolicy {
+    fn validate(&self, subject: &str) -> Result<(), GateError> {
+        validate_query_endpoint(subject, &self.endpoint, &self.connection)?;
+        if self.source_node.trim().is_empty() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("{subject} source_node must not be empty"),
+            });
+        }
+        if self.max_window.is_zero() {
+            return Err(GateError::PolicyInvalid {
+                reason: format!("{subject} max_window must be non-zero"),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Policy configuration for a single allowlisted ISA-95 asset.
@@ -472,7 +512,7 @@ impl AssetPolicy {
         Ok(policy)
     }
 
-    /// Validates rate-limit, breaker, and tag invariants for this asset.
+    /// Validates rate-limit, breaker, history, alarm, and tag invariants for this asset.
     ///
     /// # Errors
     ///
@@ -504,61 +544,19 @@ impl AssetPolicy {
                 reason: format!("asset `{}` cooldown_duration must be non-zero", self.path),
             });
         }
-        self.validate_connection()?;
+        validate_connection(
+            &format!("asset `{}`", self.path),
+            &self.endpoint,
+            &self.connection,
+        )?;
+        if let Some(history) = &self.history {
+            history.validate(&format!("asset `{}` history", self.path))?;
+        }
+        if let Some(alarms) = &self.alarms {
+            alarms.validate(&format!("asset `{}` alarms", self.path))?;
+        }
         for tag in self.tags.values() {
             tag.validate()?;
-        }
-        Ok(())
-    }
-
-    fn validate_connection(&self) -> Result<(), GateError> {
-        match self.endpoint.scheme() {
-            ProtocolScheme::Sim => {
-                if self.connection.profile.is_some() {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "sim:// asset `{}` must not declare connection_profile",
-                            self.path
-                        ),
-                    });
-                }
-            }
-            ProtocolScheme::Opcua | ProtocolScheme::Mqtt | ProtocolScheme::Modbus => {
-                if self.connection.profile.is_none() && !self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "asset `{}` ({}) requires connection_profile or explicit allow_insecure_plaintext: true",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-                if self.connection.profile.is_some() && self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "asset `{}` cannot combine connection_profile with allow_insecure_plaintext: true",
-                            self.path
-                        ),
-                    });
-                }
-            }
-            ProtocolScheme::Mqtts | ProtocolScheme::Modbuss => {
-                if self.connection.profile.is_none() {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "TLS asset `{}` ({}) requires connection_profile",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-                if self.connection.allow_insecure_plaintext {
-                    return Err(GateError::PolicyInvalid {
-                        reason: format!(
-                            "TLS asset `{}` ({}) must not set allow_insecure_plaintext: true",
-                            self.path, self.endpoint
-                        ),
-                    });
-                }
-            }
         }
         Ok(())
     }
@@ -575,6 +573,71 @@ impl AssetPolicy {
             }
         }
         (read_only, writable)
+    }
+}
+
+fn validate_connection(
+    subject: &str,
+    endpoint: &EndpointUri,
+    connection: &AssetConnectionPolicy,
+) -> Result<(), GateError> {
+    match endpoint.scheme() {
+        ProtocolScheme::Sim => {
+            if connection.profile.is_some() {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("sim:// {subject} must not declare connection_profile"),
+                });
+            }
+        }
+        ProtocolScheme::Opcua | ProtocolScheme::Mqtt | ProtocolScheme::Modbus => {
+            if connection.profile.is_none() && !connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "{subject} ({endpoint}) requires connection_profile or explicit allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+            if connection.profile.is_some() && connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "{subject} cannot combine connection_profile with allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+        }
+        ProtocolScheme::Mqtts | ProtocolScheme::Modbuss => {
+            if connection.profile.is_none() {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!("TLS {subject} ({endpoint}) requires connection_profile"),
+                });
+            }
+            if connection.allow_insecure_plaintext {
+                return Err(GateError::PolicyInvalid {
+                    reason: format!(
+                        "TLS {subject} ({endpoint}) must not set allow_insecure_plaintext: true"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_endpoint(
+    subject: &str,
+    endpoint: &EndpointUri,
+    connection: &AssetConnectionPolicy,
+) -> Result<(), GateError> {
+    match endpoint.scheme() {
+        ProtocolScheme::Sim | ProtocolScheme::Opcua => {
+            validate_connection(subject, endpoint, connection)
+        }
+        scheme @ (ProtocolScheme::Modbus
+        | ProtocolScheme::Modbuss
+        | ProtocolScheme::Mqtt
+        | ProtocolScheme::Mqtts) => Err(GateError::PolicyInvalid {
+            reason: format!("{subject} endpoint scheme `{scheme}` is not supported"),
+        }),
     }
 }
 
@@ -1056,6 +1119,150 @@ mod tests {
             policy.authorize_write(&path, &setpoint.name),
             Err(GateError::ReadOnlyMode)
         );
+    }
+
+    fn assert_sections_valid(history: HistoryPolicy, alarms: AlarmPolicy) {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.history = Some(history);
+        asset.alarms = Some(alarms);
+        asset.validate().unwrap();
+    }
+
+    fn history_error(history: HistoryPolicy) -> String {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.history = Some(history);
+        let err = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap_err();
+        assert!(matches!(err, GateError::PolicyInvalid { .. }));
+        err.to_string()
+    }
+
+    fn alarms_error(alarms: AlarmPolicy) -> String {
+        let mut asset = sample_asset("acme/p1", vec![]);
+        asset.alarms = Some(alarms);
+        let err = Policy::from_assets(PolicyMode::ReadOnly, None, vec![asset]).unwrap_err();
+        assert!(matches!(err, GateError::PolicyInvalid { .. }));
+        err.to_string()
+    }
+
+    #[test]
+    fn history_and_alarm_endpoints_follow_transport_rules() {
+        let profile =
+            AssetConnectionPolicy::profile(ConnectionProfileName::parse("historian").unwrap());
+        let plaintext = AssetConnectionPolicy::insecure_plaintext();
+        let conflicting = AssetConnectionPolicy {
+            allow_insecure_plaintext: true,
+            ..profile.clone()
+        };
+        let none = AssetConnectionPolicy::default();
+        let with = |uri: &str, connection: &AssetConnectionPolicy| {
+            let endpoint = EndpointUri::parse(uri).unwrap();
+            (
+                HistoryPolicy {
+                    endpoint: endpoint.clone(),
+                    connection: connection.clone(),
+                    ..sample_history()
+                },
+                AlarmPolicy {
+                    endpoint,
+                    connection: connection.clone(),
+                    ..sample_alarms()
+                },
+            )
+        };
+
+        for (uri, connection) in [
+            ("opc.tcp://historian:4840", &profile),
+            ("opc.tcp://historian:4840", &plaintext),
+            ("sim://historian", &none),
+        ] {
+            let (history, alarms) = with(uri, connection);
+            assert_sections_valid(history, alarms);
+        }
+
+        for (uri, connection, expected) in [
+            ("modbus://plc:502/1", &plaintext, "not supported"),
+            ("modbuss://plc:802/1", &profile, "not supported"),
+            ("mqtt://broker:1883", &plaintext, "not supported"),
+            ("mqtts://broker:8883", &profile, "not supported"),
+            (
+                "opc.tcp://historian:4840",
+                &none,
+                "requires connection_profile",
+            ),
+            ("opc.tcp://historian:4840", &conflicting, "cannot combine"),
+            ("sim://historian", &profile, "must not declare"),
+        ] {
+            let (history, alarms) = with(uri, connection);
+            let history_err = history_error(history);
+            assert!(history_err.contains(expected), "{history_err}");
+            assert!(
+                history_err.contains("asset `acme/p1` history"),
+                "{history_err}"
+            );
+            let alarms_err = alarms_error(alarms);
+            assert!(alarms_err.contains(expected), "{alarms_err}");
+            assert!(
+                alarms_err.contains("asset `acme/p1` alarms"),
+                "{alarms_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_and_alarm_limits_are_enforced_at_boundaries() {
+        let max_points = MaxPoints::new(5_000).unwrap();
+        let max_events = AlarmLimit::new(1_000).unwrap();
+        let _over_points = MaxPoints::new(5_001).unwrap_err();
+        let _over_events = AlarmLimit::new(1_001).unwrap_err();
+
+        assert_sections_valid(
+            HistoryPolicy {
+                max_points,
+                max_tags_per_query: max_points.value(),
+                max_window: sample_history().min_interval.as_duration(),
+                allowed_aggregates: BTreeSet::new(),
+                ..sample_history()
+            },
+            AlarmPolicy {
+                max_events,
+                max_window: Duration::from_millis(1),
+                ..sample_alarms()
+            },
+        );
+        assert_sections_valid(
+            HistoryPolicy {
+                max_tags_per_query: 1,
+                ..sample_history()
+            },
+            sample_alarms(),
+        );
+
+        for max_window in [Duration::ZERO, Duration::from_millis(999)] {
+            let err = history_error(HistoryPolicy {
+                max_window,
+                ..sample_history()
+            });
+            assert!(err.contains("max_window"), "{err}");
+        }
+        for max_tags_per_query in [0, 101] {
+            let err = history_error(HistoryPolicy {
+                max_tags_per_query,
+                ..sample_history()
+            });
+            assert!(err.contains("max_tags_per_query"), "{err}");
+        }
+        let window_err = alarms_error(AlarmPolicy {
+            max_window: Duration::ZERO,
+            ..sample_alarms()
+        });
+        assert!(window_err.contains("max_window"), "{window_err}");
+        for source_node in ["", "  "] {
+            let err = alarms_error(AlarmPolicy {
+                source_node: source_node.to_owned(),
+                ..sample_alarms()
+            });
+            assert!(err.contains("source_node"), "{err}");
+        }
     }
 
     #[test]
